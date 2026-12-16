@@ -14,7 +14,7 @@ Call `list_agents` (pass the workspace `cwd` when known). Read `commanderEnabled
 `defaultPermission`, `defaultAgentId`, `autoWorktree`, the installed workers with their live
 `models`, any active tasks, and `pendingApprovals`. If the user references a workflow or a
 `workflowId` (`wf_...`), also call `manage_workflow({ workflowId, action: "status" })` to read its
-nodes, gates, pending approvals, usage totals, and scheduling snapshot. The 11 existing single-task
+nodes, gates, pending approvals, usage totals, and scheduling snapshot. The 12 existing single-task
 tools remain backward compatible alongside the 4 workflow tools (`dispatch_workflow`,
 `wait_workflow`, `manage_workflow`, `merge_workflow`).
 

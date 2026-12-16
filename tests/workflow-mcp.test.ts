@@ -386,6 +386,7 @@ describe('Workflow & scheduling MCP tools', () => {
       'inspect_task_diff',
       'merge_task',
       'discard_task',
+      'manage_worktree',
       'open_commander_panel',
       'dispatch_workflow',
       'wait_workflow',
@@ -453,7 +454,14 @@ describe('Workflow & scheduling MCP tools', () => {
     const mergeTaskProps = (
       mergeTaskTool?.inputSchema as unknown as { properties?: Record<string, unknown> }
     ).properties;
-    expect(Object.keys(mergeTaskProps ?? {}).sort()).toEqual(['strategy', 'taskId']);
+    expect(Object.keys(mergeTaskProps ?? {}).sort()).toEqual([
+      'commitMessage',
+      'files',
+      'keepBranch',
+      'keepWorktree',
+      'strategy',
+      'taskId',
+    ]);
     const mergeTaskText = JSON.stringify(mergeTaskTool);
     expect(mergeTaskText).not.toContain('dryRun');
   });

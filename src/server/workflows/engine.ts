@@ -1339,7 +1339,7 @@ export class WorkflowEngine {
 
     let task: TaskRecord;
     try {
-      task = await this.taskManager.dispatchTask({
+      const dispatchInput: Parameters<TaskManager['dispatchTask']>[0] = {
         prompt: renderedPrompt,
         cwd: workflow.cwd,
         agentId: target.agentId,
@@ -1359,7 +1359,16 @@ export class WorkflowEngine {
         maxAttempts,
         ...(history.length > 0 ? { fallbackHistory: structuredClone(history) } : {}),
         waitMs: 0,
-      });
+      };
+      task = await this.taskManager.dispatchTask(dispatchInput);
+      if (task.requiresDirtyDecision) {
+        // Workflow nodes run unattended and cannot answer an interactive dirty
+        // decision, so fall back to a clean HEAD worktree instead of stalling.
+        task = await this.taskManager.dispatchTask({
+          ...dispatchInput,
+          worktreeOptions: { ...(dispatchInput.worktreeOptions ?? {}), dirtyPolicy: 'head' },
+        });
+      }
     } catch (error) {
       await this.handleNodeFailure(workflow, node, undefined, errorMessage(error), attempt);
       return;

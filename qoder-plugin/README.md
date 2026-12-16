@@ -77,7 +77,7 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 ## 多任务编排（Workflow）
 
-在保留全部 11 个既有单任务工具（100% 向后兼容）的基础上，新增 4 个模型可见工作流工具，共 15 个模型可见工具，并附带若干向后兼容的批量能力扩展：
+在保留全部 12 个既有单任务工具（100% 向后兼容）的基础上，新增 4 个模型可见工作流工具，共 16 个模型可见工具，并附带若干向后兼容的批量能力扩展：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -88,9 +88,11 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 **向后兼容的工具增强**：
 
-- `dispatch_task`：新增可选 `priority` 与 `timeoutMs`。
+- `dispatch_task`：新增可选 `priority`、`timeoutMs` 与 `worktreeOptions`（`dirtyPolicy`、`baseRef`、`branchName`、`reuseFromTaskId`、`copyFiles`、`symlinkDirs`、`setupCommands`）；默认 `dirtyPolicy: "ask"` 在主工作区有未提交改动时返回 `requiresDirtyDecision` 与 `dirtyFiles`，不会创建 Worktree 或启动 Worker。
 - `wait_task`：除单个 `taskId` 外，也接受 `taskIds: string[]` 与 `waitMode: "any" | "all"` 批量等待并行派发任务。
 - `resolve_approval`：除单个 `approvalId` 外，也接受 `approvalIds: string[]` 或 `workflowId`，对并行 Worker 批量允许/拒绝。
+- `merge_task`：新增 `strategy`（`apply` / `merge_commit` / `squash` / `keep_branch`）、选择性 `files`、`commitMessage`、`keepBranch` 与 `keepWorktree`。
+- `manage_worktree`：新增 Worktree 生命周期治理工具，支持 `action: "list" | "preflight" | "sync" | "prune"`。
 
 **调度、容错与断点恢复**：
 

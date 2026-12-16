@@ -28,8 +28,8 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
     - `opencode-acp` — OpenCode ACP (`opencode acp`)
   - Plus custom ACP/CLI agent registration via the control panel UI.
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation; pending approvals can be resolved individually or in batches by `approvalIds` or `workflowId`.
-- **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks, supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), 3-way patch or merge-commit integration (`merge_task`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority` and `timeoutMs`.
-- **Multi-Task Workflow Orchestration**: Keeps all 11 existing single-task tools 100% backward compatible and adds 4 model-visible workflow tools (15 model-visible tools total):
+- **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks with configurable dirty policies (`dirtyPolicy`: `ask` / `snapshot-dirty` / `head` / `fail`), asset hydration (`copyFiles`, `symlinkDirs`, `setupCommands`), custom base refs/branches, and cross-task worktree reuse (`reuseFromTaskId`); supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), multi-strategy integration (`merge_task`: `apply` / `merge_commit` / `squash` / `keep_branch`, selective `files`, `commitMessage`, `keepBranch`, `keepWorktree`), lifecycle governance (`manage_worktree`: `list` / `preflight` / `sync` / `prune`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority`, `timeoutMs`, and `worktreeOptions`.
+- **Multi-Task Workflow Orchestration**: Keeps all 12 existing single-task tools 100% backward compatible and adds 4 model-visible workflow tools (16 model-visible tools total):
   - `dispatch_workflow` — dynamic DAGs (`nodes` with `dependsOn`) or high-level patterns (`pattern`: `dag` / `maker_checker` / `best_of_n` / `map_reduce`). Supports per-node `workspaceMode` (`isolated` / `inherit` / `integrate` / `none`), dependency prompt templates (`{{deps.<nodeId>.output}}`, `{{deps.<nodeId>.diffStat}}`, `{{deps.<nodeId>.changedFiles}}`, `{{deps.<nodeId>.diff}}`, `{{item.*}}`), `onNodeError` (`continue_independent` / `fail_fast` / `pause_for_commander`), workflow `budget` (`maxTotalTokens`, `maxTotalCost`, `maxDurationMs`, `onExceed`: `pause` / `warn`), and per-node `timeoutMs`, `maxRetries`, `fallbackChain`, `priority`, plus human gate nodes.
   - `wait_workflow` — event-driven waiting (`mode`: `any_event` / `all_done`, `waitMs`) that yields immediately on pending approvals, gate pauses, budget pauses, failures, or completion.
   - `manage_workflow` — unified runtime control (`action`: `status`, `add_nodes`, `approve_gate`, `retry_node`, `resume`, `pause`, `cancel`, `select_winner`, `spawn_conflict_resolver`, `prune_worktrees`).
@@ -244,20 +244,21 @@ In the control panel header and tabs:
 
 ## MCP Tools
 
-The server exposes 15 model-visible tools (11 existing single-task tools plus 4 workflow tools); panel-only operations are handled by app-only helper tools.
+The server exposes 16 model-visible tools (12 existing single-task tools plus 4 workflow tools); panel-only operations are handled by app-only helper tools.
 
 | Tool | Description |
 | --- | --- |
 | `list_agents` | Inspect commander status, default settings, active tasks, approvals, and live agent models/reasoning options. |
 | `get_usage_stats` | Read-only usage, cost, speed/TTFT, live RPM/TPM, per-agent quota status, per-model breakdown, and 14-day series (`range`: `today` / `7d` / `30d` / `all`). |
-| `dispatch_task` | Dispatch a task to an external agent (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`) with optional `priority` and `timeoutMs`. |
+| `dispatch_task` | Dispatch a task to an external agent (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`) with optional `priority`, `timeoutMs`, and `worktreeOptions` (dirty policy, base ref/branch, reuse, asset hydration, setup commands). |
 | `wait_task` | Wait for a running or resumed task, or batch-wait parallel tasks via `taskIds` with `waitMode` (`any` or `all`). |
 | `get_task_status` | Query status and pending approvals for a specific task or all tracked tasks. |
 | `cancel_task` | Cancel a running task. |
 | `resolve_approval` | Allow once or deny pending approval request(s) via `approvalId`, `approvalIds`, or all pending approvals of a `workflowId`. |
 | `inspect_task_diff` | Review `changedFiles` and unified diff output for a task. |
-| `merge_task` | Merge a completed worktree task into the main workspace (`apply` 3-way patch or `merge_commit`). |
+| `merge_task` | Merge a completed worktree task into the main workspace (`apply` 3-way patch, `merge_commit`, `squash`, or `keep_branch`, with optional selective `files`, `commitMessage`, `keepBranch`, and `keepWorktree`). |
 | `discard_task` | Discard a task's worktree changes and clean up the worktree. |
+| `manage_worktree` | Inventory, zero-write preflight conflict check, sync (`rebase` / `merge`) or prune managed and orphan worktrees (`action`: `list` / `preflight` / `sync` / `prune`). |
 | `open_commander_panel` | Open the Agent Commander control panel UI (`workers`, `agents`, or `usage` tab). |
 | `dispatch_workflow` | Submit a dynamic DAG or collaboration pattern (`dag`, `maker_checker`, `best_of_n`, `map_reduce`) with `dependsOn`, `workspaceMode`, `promptTemplate`, `onNodeError`, `budget`, gates, and per-node `timeoutMs` / `maxRetries` / `fallbackChain` / `priority`. |
 | `wait_workflow` | Event-driven workflow wait (`mode`: `all_done` or `any_event`, `waitMs`), yielding on approvals, gates, budget pauses, failures, or completion. |

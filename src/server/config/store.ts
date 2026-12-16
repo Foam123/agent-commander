@@ -13,6 +13,7 @@ import type {
   FallbackTarget,
   PermissionTier,
   SchedulingSettings,
+  WorktreeDefaultsConfig,
 } from '../../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
 
@@ -97,6 +98,17 @@ export type SchedulingSettingsPatch = Omit<Partial<SchedulingSettings>, 'default
   defaultTaskTimeoutMs?: number | null;
 };
 
+export const WorktreeDefaultsConfigSchema = z.object({
+  dirtyPolicy: z.enum(['ask', 'snapshot-dirty', 'head', 'fail']).optional(),
+  copyFiles: z.array(z.string().min(1)).optional(),
+  symlinkDirs: z.array(z.string().min(1)).optional(),
+  setupCommands: z.array(z.string().min(1)).optional(),
+  trustedSetupRepos: z.array(z.string().min(1)).optional(),
+  autoPruneHours: z.number().finite().min(0).max(8760).optional(),
+  gitTimeoutMs: z.number().int().min(1000).max(300000).optional(),
+  setupCommandTimeoutMs: z.number().int().min(1000).max(600000).optional(),
+});
+
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
@@ -108,6 +120,7 @@ const CommanderSettingsSchema = z.object({
   agents: z.array(AgentConfigSchema).default([]),
   quotas: z.record(z.string(), AgentQuotaConfigSchema).optional(),
   scheduling: SchedulingSettingsSchema.optional(),
+  worktreeDefaults: WorktreeDefaultsConfigSchema.optional(),
 });
 
 export interface ResolveDefaultDataDirOptions {
@@ -302,6 +315,7 @@ export interface SettingsUpdatePatch {
   autoWorktree?: boolean;
   defaultWaitMs?: number;
   scheduling?: SchedulingSettingsPatch;
+  worktreeDefaults?: WorktreeDefaultsConfig | null;
 }
 
 function cloneFallbackTarget(target: FallbackTarget): FallbackTarget {
@@ -375,10 +389,12 @@ export class ConfigStore {
       const defaultAgentExists = mergedAgents.some((a) => a.id === validated.defaultAgentId);
       const quotas = validated.quotas;
       const scheduling = validated.scheduling;
+      const worktreeDefaults = validated.worktreeDefaults;
       this.settings = {
         ...validated,
         ...(quotas ? { quotas } : {}),
         ...(scheduling ? { scheduling } : {}),
+        ...(worktreeDefaults ? { worktreeDefaults } : {}),
         defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
         agents: mergedAgents,
       };
@@ -433,6 +449,16 @@ export class ConfigStore {
       delete next.defaultReasoningEffort;
     } else if (patch.defaultReasoningEffort !== undefined) {
       next.defaultReasoningEffort = patch.defaultReasoningEffort;
+    }
+
+    if (patch.worktreeDefaults === null) {
+      delete next.worktreeDefaults;
+    } else if (patch.worktreeDefaults !== undefined) {
+      const mergedDefaults = WorktreeDefaultsConfigSchema.parse({
+        ...(this.settings.worktreeDefaults ?? {}),
+        ...patch.worktreeDefaults,
+      });
+      next.worktreeDefaults = mergedDefaults;
     }
 
     if (!next.agents.some((a) => a.id === next.defaultAgentId)) {

@@ -10,6 +10,7 @@ import {
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type {
   AgentQuotaStatus,
+  ManageWorktreeResult,
   TaskRecord,
   UsageDashboardSummary,
 } from '../../shared/types.js';
@@ -33,6 +34,7 @@ import {
   GetUsageStatsInputSchema,
   InspectTaskDiffInputSchema,
   ListAgentsInputSchema,
+  ManageWorktreeInputSchema,
   MergeTaskInputSchema,
   OpenCommanderPanelInputSchema,
   ResolveApprovalInputSchema,
@@ -102,9 +104,31 @@ function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
           branch: task.worktree.branch,
           worktreePath: task.worktree.worktreePath,
           repoRoot: task.worktree.repoRoot,
+          ...(task.worktree.subdirRel ? { subdirRel: task.worktree.subdirRel } : {}),
+          ...(task.worktree.effectiveCwd ? { effectiveCwd: task.worktree.effectiveCwd } : {}),
+          ...(task.worktree.baselineSha ? { baselineSha: task.worktree.baselineSha } : {}),
+          ...(task.worktree.customBranch ? { customBranch: task.worktree.customBranch } : {}),
+          ...(task.worktree.dirtyPolicy ? { dirtyPolicy: task.worktree.dirtyPolicy } : {}),
+          ...(task.worktree.hydratedCopies ? { hydratedCopies: task.worktree.hydratedCopies } : {}),
+          ...(task.worktree.hydratedLinks ? { hydratedLinks: task.worktree.hydratedLinks } : {}),
+          ...(task.worktree.executedSetupCommands
+            ? { executedSetupCommands: task.worktree.executedSetupCommands }
+            : {}),
+          ...(task.worktree.skippedSetupCommands
+            ? { skippedSetupCommands: task.worktree.skippedSetupCommands }
+            : {}),
+          ...(task.worktree.mergedFiles ? { mergedFiles: task.worktree.mergedFiles } : {}),
         }
       : undefined,
     worktreeState: task.worktreeState,
+    ...(task.requiresDirtyDecision && task.dirtyDecision
+      ? {
+          requiresDirtyDecision: true,
+          dirtyFiles: task.dirtyDecision.dirtyFiles,
+          dirtyDecision: task.dirtyDecision,
+          suggestedOptions: task.dirtyDecision.suggestedOptions,
+        }
+      : {}),
     outputText:
       task.outputText.length > 24000
         ? `${task.outputText.slice(0, 24000)}\n... [output truncated for trajectory limit]`
@@ -219,18 +243,35 @@ function formatUsageSummaryText(summary: UsageDashboardSummary): string {
 }
 
 function summarizeTaskText(task: TaskRecord): string {
+  if (task.requiresDirtyDecision && task.dirtyDecision) {
+    const decision = task.dirtyDecision;
+    const filesText = decision.dirtyFiles
+      .slice(0, 20)
+      .map((f) => `${f.status}:${f.path}`)
+      .join(', ');
+    return [
+      `Dirty workspace decision required before creating worktree (${decision.repoRoot}, branch=${decision.baseBranch}):`,
+      `Uncommitted files (${decision.dirtyFiles.length}): ${filesText}${decision.dirtyFiles.length > 20 ? ', ...' : ''}`,
+      `No worktree was created and no worker was started. Re-dispatch with worktreeOptions.dirtyPolicy="snapshot-dirty" (carry current edits as baseline; merge only worker delta) or worktreeOptions.dirtyPolicy="head" (clean HEAD).`,
+    ].join('\n');
+  }
+
   const header = `[${task.taskId}] agent=${task.agentId} status=${task.status}${
     task.sessionId ? ` session=${task.sessionId}` : ''
   }`;
+  const skippedSetupNote =
+    task.worktree?.skippedSetupCommands && task.worktree.skippedSetupCommands.length > 0
+      ? `\nSkipped untrusted repo setupCommands: ${task.worktree.skippedSetupCommands.join(' ; ')} (add repo to worktreeDefaults.trustedSetupRepos or pass worktreeOptions.allowRepoSetupCommands=true to execute).`
+      : '';
   if (task.status === 'waiting_approval' && task.pendingApprovals.length > 0) {
     const first = task.pendingApprovals[0]!;
-    return `${header}\nApproval required (${first.approvalId}): ${first.summary}\nReason: ${first.reason}\nCall resolve_approval(approvalId="${first.approvalId}", decision="allow"|"deny") or approve in Agent Commander panel.`;
+    return `${header}${skippedSetupNote}\nApproval required (${first.approvalId}): ${first.summary}\nReason: ${first.reason}\nCall resolve_approval(approvalId="${first.approvalId}", decision="allow"|"deny") or approve in Agent Commander panel.`;
   }
   if (task.status === 'running') {
-    return `${header}\nStill running in background at ${task.effectiveCwd}. Call wait_task(taskId="${task.taskId}") to collect results or dispatch other workers in parallel.`;
+    return `${header}${skippedSetupNote}\nStill running in background at ${task.effectiveCwd}. Call wait_task(taskId="${task.taskId}") to collect results or dispatch other workers in parallel.`;
   }
   if (task.status === 'failed') {
-    return `${header}\nFailed: ${task.error ?? 'Unknown error'}`;
+    return `${header}${skippedSetupNote}\nFailed: ${task.error ?? 'Unknown error'}`;
   }
   const filesInfo =
     task.diffSummary && task.diffSummary.changedFiles.length > 0
@@ -240,7 +281,36 @@ function summarizeTaskText(task: TaskRecord): string {
       : '';
   const body = task.outputText ? `\n\n${task.outputText.slice(0, 12000)}` : '';
   const usageLine = formatTaskUsageLine(task);
-  return `${header}${filesInfo}${body}${usageLine ? `\n${usageLine}` : ''}`;
+  return `${header}${skippedSetupNote}${filesInfo}${body}${usageLine ? `\n${usageLine}` : ''}`;
+}
+
+function formatManageWorktreeText(res: ManageWorktreeResult): string {
+  switch (res.action) {
+    case 'list': {
+      const lines = [
+        res.summary,
+        ...res.worktrees.map(
+          (w) =>
+            `- [${w.state}${w.isOrphan ? '/orphan' : ''}] ${w.worktreePath} branch=${w.branch ?? 'detached'} tasks=[${w.taskIds.join(',')}] changed=${w.changedFileCount} unmerged=${w.hasUnmergedChanges}${
+              w.activeWriterTaskId ? ` writer=${w.activeWriterTaskId}` : ''
+            }${w.activeReaderTaskIds.length > 0 ? ` readers=${w.activeReaderTaskIds.length}` : ''}${
+              w.midOperation ? ` midOp=${w.midOperation}` : ''
+            }`,
+        ),
+      ];
+      return lines.join('\n');
+    }
+    case 'preflight':
+      return res.report.summary;
+    case 'sync': {
+      const r = res.result;
+      if (r.aborted) return r.note ?? `Aborted sync for ${r.taskId}.`;
+      if (r.synced) return r.note ?? `Synced ${r.taskId} onto ${r.targetRef}.`;
+      return `${r.error ?? 'Sync conflict'}${r.note ? `\n${r.note}` : ''}`;
+    }
+    case 'prune':
+      return res.result.note;
+  }
 }
 
 async function resolvePanelHtml(): Promise<string> {
@@ -335,6 +405,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         defaultModel: settings.defaultModel,
         defaultReasoningEffort: settings.defaultReasoningEffort,
         autoWorktree: settings.autoWorktree,
+        ...(settings.worktreeDefaults ? { worktreeDefaults: settings.worktreeDefaults } : {}),
         agents,
         activeTasks,
         pendingApprovals,
@@ -597,10 +668,20 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       inputSchema: MergeTaskInputSchema,
     },
     async (args) => {
-      const res = await taskManager.mergeTask(args.taskId, args.strategy);
+      const res = await taskManager.mergeTask(args.taskId, {
+        strategy: args.strategy,
+        files: args.files,
+        commitMessage: args.commitMessage,
+        keepBranch: args.keepBranch,
+        keepWorktree: args.keepWorktree,
+      });
+      const conflictSuffix =
+        res.conflictFiles && res.conflictFiles.length > 0
+          ? ` Conflict files: ${res.conflictFiles.join(', ')}.`
+          : '';
       const summary = res.merged
         ? `Merged task ${args.taskId} (${res.changedFiles.length} file(s)). ${res.note ?? ''}`
-        : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}`;
+        : `Merge blocked for task ${args.taskId}: ${res.error ?? 'conflict'}${conflictSuffix}`;
       return {
         content: [{ type: 'text', text: summary }],
         structuredContent: {
@@ -623,6 +704,23 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       return {
         content: [{ type: 'text', text: `Discarded worktree for task ${args.taskId}.` }],
         structuredContent: compactTaskForModel(task),
+      };
+    },
+  );
+
+  server.registerTool(
+    'manage_worktree',
+    {
+      title: 'Manage Git Worktrees',
+      description:
+        'Inventory, preflight conflict-check, sync (rebase/merge from main), or prune managed and orphan Git worktrees.',
+      inputSchema: ManageWorktreeInputSchema,
+    },
+    async (args) => {
+      const result = await taskManager.manageWorktree(args);
+      return {
+        content: [{ type: 'text', text: formatManageWorktreeText(result) }],
+        structuredContent: result as unknown as Record<string, unknown>,
       };
     },
   );
@@ -884,7 +982,13 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const mergeResult = await taskManager.mergeTask(args.taskId, args.strategy);
+      const mergeResult = await taskManager.mergeTask(args.taskId, {
+        strategy: args.strategy,
+        files: args.files,
+        commitMessage: args.commitMessage,
+        keepBranch: args.keepBranch,
+        keepWorktree: args.keepWorktree,
+      });
       const state = await taskManager.getDashboardState();
       return {
         content: [{ type: 'text', text: mergeResult.merged ? 'Merged' : mergeResult.error ?? 'Failed' }],
@@ -1038,6 +1142,29 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
   );
 
   registerWorkflowMcpTools(server, { configStore, taskManager, workflowEngine });
+
+  registerAppTool(
+    server,
+    'app_manage_worktree',
+    {
+      title: 'App Manage Worktrees',
+      description:
+        'List, preflight, sync, or prune managed and orphan Git worktrees from the control panel.',
+      inputSchema: ManageWorktreeInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const result = await taskManager.manageWorktree(args);
+      const state = await taskManager.getDashboardState();
+      return {
+        content: [{ type: 'text', text: formatManageWorktreeText(result) }],
+        structuredContent: {
+          result,
+          state,
+        },
+      };
+    },
+  );
 
   return server;
 }

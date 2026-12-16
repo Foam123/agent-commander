@@ -28,8 +28,8 @@
     - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
   - 支持在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
 - **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”；待审批项支持按单个 `approvalId`、`approvalIds` 批量或按 `workflowId` 整条工作流统一处理。
-- **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持异步并行派发（`waitMs: 0`）并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量等待、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、三路补丁或合并提交入库（`merge_task`）以及一键丢弃清理（`discard_task`）。`dispatch_task` 还支持可选 `priority` 与 `timeoutMs`。
-- **多任务工作流编排**：完整保留全部 11 个既有单任务工具（100% 向后兼容），新增 4 个模型可见工作流工具（共 15 个模型可见工具）：
+- **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持可配置的脏工作区策略（`dirtyPolicy`：`ask` / `snapshot-dirty` / `head` / `fail`）、资源复制与链接（`copyFiles`、`symlinkDirs`、`setupCommands`）、自定义基准引用/分支与跨任务 Worktree 复用（`reuseFromTaskId`）；支持异步并行派发（`waitMs: 0`）并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量等待、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、多策略整合（`merge_task`：`apply` / `merge_commit` / `squash` / `keep_branch`，支持选择性 `files`、`commitMessage`、`keepBranch`、`keepWorktree`）、Worktree 生命周期治理（`manage_worktree`：`list` / `preflight` / `sync` / `prune`）以及一键丢弃清理（`discard_task`）。`dispatch_task` 还支持可选 `priority`、`timeoutMs` 与 `worktreeOptions`。
+- **多任务工作流编排**：完整保留全部 12 个既有单任务工具（100% 向后兼容），新增 4 个模型可见工作流工具（共 16 个模型可见工具）：
   - `dispatch_workflow`：提交动态 DAG（`nodes` 通过 `dependsOn` 声明依赖）或高层协作模式（`pattern` 取 `dag` / `maker_checker` / `best_of_n` / `map_reduce`）。支持节点级 `workspaceMode`（`isolated` / `inherit` / `integrate` / `none`）、依赖提示词模板（`{{deps.<nodeId>.output}}`、`{{deps.<nodeId>.diffStat}}`、`{{deps.<nodeId>.changedFiles}}`、`{{deps.<nodeId>.diff}}` 与 `{{item.*}}`）、`onNodeError`（`continue_independent` / `fail_fast` / `pause_for_commander`）、工作流 `budget`（`maxTotalTokens`、`maxTotalCost`、`maxDurationMs`、`onExceed` 取 `pause` 或 `warn`），以及节点级 `timeoutMs`、`maxRetries`、`fallbackChain`、`priority` 和人工门禁节点。
   - `wait_workflow`：事件驱动等待（`mode` 取 `any_event` 或 `all_done`，配合 `waitMs`），在待审批、门禁暂停、预算暂停、失败或完成时立即返回。
   - `manage_workflow`：统一的运行时编排控制（`action` 支持 `status`、`add_nodes`、`approve_gate`、`retry_node`、`resume`、`pause`、`cancel`、`select_winner`、`spawn_conflict_resolver`、`prune_worktrees`）。
@@ -244,20 +244,21 @@ npm run smoke:qoder
 
 ## MCP 工具一览
 
-服务端共暴露 15 个模型可见工具（11 个既有单任务工具 + 4 个工作流工具）；控制面板专用操作由仅应用可见的辅助工具提供。
+服务端共暴露 16 个模型可见工具（12 个既有单任务工具 + 4 个工作流工具）；控制面板专用操作由仅应用可见的辅助工具提供。
 
 | 工具名 | 说明 |
 | --- | --- |
 | `list_agents` | 检查指挥模式状态、默认设置、当前任务与待审批项，并探测外部 Agent 及其可用模型/推理强度。 |
 | `get_usage_stats` | 只读查询用量、费用、速度/TTFT、实时 RPM/TPM、单 Agent 配额状态、按模型明细与 14 天趋势（`range`：`today` / `7d` / `30d` / `all`）。 |
-| `dispatch_task` | 向外部 Agent 派发新任务（或传入 `sessionId` 继续原会话），支持 `waitMs: 0` 异步并行启动，以及可选 `priority` 与 `timeoutMs`。 |
+| `dispatch_task` | 向外部 Agent 派发新任务（或传入 `sessionId` 继续原会话），支持 `waitMs: 0` 异步并行启动，以及可选 `priority`、`timeoutMs` 与 `worktreeOptions`（脏工作区策略、基准引用/分支、Worktree 复用、资源复制与初始化命令）。 |
 | `wait_task` | 持续等待运行中或恢复中的任务完成，或在触发审批时返回 `waiting_approval`；也支持 `taskIds` 配合 `waitMode`（`any` 或 `all`）批量等待并行任务。 |
 | `get_task_status` | 查询指定任务或全部受管任务的最新状态及待审批请求。 |
 | `cancel_task` | 取消正在运行的任务。 |
 | `resolve_approval` | 对指定待审批操作执行“允许一次（`allow`）”或“拒绝（`deny`）”，支持单个 `approvalId`、批量 `approvalIds` 或按 `workflowId` 处理整条工作流。 |
 | `inspect_task_diff` | 查看任务产生的 `changedFiles` 列表及统一 Diff 预览。 |
-| `merge_task` | 将已完成 Worktree 任务的改动合并回主工作区（支持 `apply` 三路补丁或 `merge_commit`）。 |
+| `merge_task` | 将已完成 Worktree 任务的改动合并回主工作区（支持 `apply` 三路补丁、`merge_commit`、`squash` 或 `keep_branch`，可选选择性 `files`、`commitMessage`、`keepBranch` 与 `keepWorktree`）。 |
 | `discard_task` | 丢弃指定任务在 Worktree 中的更改并清理临时分支与目录。 |
+| `manage_worktree` | 盘点、零写入冲突预检、同步（`rebase` / `merge`）或清理受管与孤儿 Worktree（`action`：`list` / `preflight` / `sync` / `prune`）。 |
 | `open_commander_panel` | 打开 Agent Commander 交互式控制面板（可指定 `workers`、`agents` 或 `usage` 分页）。 |
 | `dispatch_workflow` | 提交动态 DAG 或协作模式（`dag`、`maker_checker`、`best_of_n`、`map_reduce`），支持 `dependsOn`、`workspaceMode`、`promptTemplate`、`onNodeError`、`budget`、人工门禁，以及节点级 `timeoutMs` / `maxRetries` / `fallbackChain` / `priority`。 |
 | `wait_workflow` | 事件驱动等待工作流（`mode` 取 `all_done` 或 `any_event`，配合 `waitMs`），在审批、门禁、预算暂停、失败或完成时返回。 |

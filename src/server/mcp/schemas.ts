@@ -3,6 +3,31 @@ import { z } from 'zod';
 export const PermissionTierSchema = z.enum(['read-only', 'workspace-write', 'full-access']);
 export const IsolationModeSchema = z.enum(['auto', 'worktree', 'none']);
 export const UsageTimeRangeSchema = z.enum(['today', '7d', '30d', 'all']);
+export const DirtyWorkspacePolicySchema = z.enum(['ask', 'snapshot-dirty', 'head', 'fail']);
+export const WorktreeMergeStrategySchema = z.enum(['apply', 'merge_commit', 'squash', 'keep_branch']);
+export const WorktreeSyncModeSchema = z.enum(['rebase', 'merge']);
+
+export const WorktreeDispatchOptionsSchema = z.object({
+  baseRef: z.string().min(1).optional().describe('Optional base Git ref (branch, tag, or commit) to branch the worktree from.'),
+  branchName: z.string().min(1).optional().describe('Optional custom Git branch name for the worktree.'),
+  dirtyPolicy: DirtyWorkspacePolicySchema.optional().describe('How to handle uncommitted changes in the main workspace: ask (default), snapshot-dirty, head, or fail.'),
+  reuseFromTaskId: z.string().min(1).optional().describe('Existing taskId whose active worktree should be reused across tasks or agents.'),
+  copyFiles: z.array(z.string().min(1)).optional().describe('Relative file paths to copy from the main repository into the worktree (auto-excluded from git).'),
+  symlinkDirs: z.array(z.string().min(1)).optional().describe('Relative directory paths to symlink/junction from the main repository into the worktree (auto-excluded from git).'),
+  setupCommands: z.array(z.string().min(1)).optional().describe('Post-create setup commands to run inside the worktree effectiveCwd.'),
+  allowRepoSetupCommands: z.boolean().optional().describe('Explicitly allow executing setupCommands declared in repository .agent-commander.json.'),
+});
+
+export const WorktreeDefaultsInputSchema = z.object({
+  dirtyPolicy: DirtyWorkspacePolicySchema.optional(),
+  copyFiles: z.array(z.string().min(1)).optional(),
+  symlinkDirs: z.array(z.string().min(1)).optional(),
+  setupCommands: z.array(z.string().min(1)).optional(),
+  trustedSetupRepos: z.array(z.string().min(1)).optional(),
+  autoPruneHours: z.number().finite().min(0).max(8760).optional(),
+  gitTimeoutMs: z.number().int().min(1000).max(300000).optional(),
+  setupCommandTimeoutMs: z.number().int().min(1000).max(600000).optional(),
+});
 
 export const ListAgentsInputSchema = z.object({
   cwd: z.string().optional().describe('Optional absolute workspace path used when probing ACP agents.'),
@@ -25,6 +50,9 @@ export const DispatchTaskInputSchema = z.object({
     .boolean()
     .optional()
     .describe('Bypass blocking quota enforcement for this task (use only when explicitly intended).'),
+  worktreeOptions: WorktreeDispatchOptionsSchema
+    .optional()
+    .describe('Optional advanced Git worktree options (baseRef, branchName, dirtyPolicy, reuseFromTaskId, copyFiles, symlinkDirs, setupCommands).'),
 });
 
 export const WaitTaskInputSchema = z.object({
@@ -76,7 +104,11 @@ export const InspectTaskDiffInputSchema = z.object({
 
 export const MergeTaskInputSchema = z.object({
   taskId: z.string().min(1).describe('Completed worktree taskId to merge into the main workspace.'),
-  strategy: z.enum(['apply', 'merge_commit']).optional().describe('Merge strategy: apply (default 3-way patch) or merge_commit.'),
+  strategy: WorktreeMergeStrategySchema.optional().describe('Merge strategy: apply (default 3-way patch), merge_commit, squash, or keep_branch.'),
+  files: z.array(z.string().min(1)).optional().describe('Optional relative file paths for selective merge (supported by apply and squash).'),
+  commitMessage: z.string().min(1).optional().describe('Optional commit message for merge_commit, squash, or keep_branch.'),
+  keepBranch: z.boolean().optional().describe('Keep the worktree Git branch after merging.'),
+  keepWorktree: z.boolean().optional().describe('Keep the worktree directory active after merging.'),
 });
 
 export const DiscardTaskInputSchema = z.object({
@@ -103,6 +135,7 @@ export const AppUpdateSettingsInputSchema = z.object({
   defaultReasoningEffort: z.string().nullable().optional(),
   autoWorktree: z.boolean().optional(),
   defaultWaitMs: z.number().int().min(0).max(150000).optional(),
+  worktreeDefaults: WorktreeDefaultsInputSchema.nullable().optional(),
 });
 
 export const AppSaveAgentInputSchema = z.object({
@@ -198,3 +231,19 @@ export {
   WorkflowBudgetInputSchema,
   WorkflowNodeInputSchema,
 } from './workflow-tools.js';
+
+export const ManageWorktreeInputSchema = z.object({
+  action: z.enum(['list', 'preflight', 'sync', 'prune']).describe('Worktree management action: list, preflight, sync, or prune.'),
+  repoRoot: z.string().min(1).optional().describe('Optional repository root filter for list, preflight, or prune.'),
+  cwd: z.string().min(1).optional().describe('Optional working directory inside a Git repo for list, preflight, or prune.'),
+  taskId: z.string().min(1).optional().describe('Target taskId for action="sync".'),
+  taskIds: z.array(z.string().min(1)).optional().describe('Optional list of taskIds for action="preflight".'),
+  mode: WorktreeSyncModeSchema.optional().describe('Sync mode for action="sync": rebase (default) or merge.'),
+  targetRef: z.string().min(1).optional().describe('Target ref to sync onto (defaults to current main repo branch/HEAD).'),
+  leaveConflicts: z.boolean().optional().describe('When sync hits conflicts, keep conflicted state in the worktree instead of aborting (default false).'),
+  abortSync: z.boolean().optional().describe('Abort an unfinished rebase/merge previously left in the worktree.'),
+  dryRun: z.boolean().optional().describe('Preview prune candidates without deleting anything.'),
+  maxAgeHours: z.number().finite().min(0).max(8760).optional().describe('Minimum age in hours before clean/orphan worktrees are pruned.'),
+  force: z.boolean().optional().describe('Include dirty/unmerged inactive worktrees when pruning (alias for includeDirty; default false).'),
+  includeDirty: z.boolean().optional().describe('Include dirty/unmerged inactive worktrees when pruning (default false).'),
+});
