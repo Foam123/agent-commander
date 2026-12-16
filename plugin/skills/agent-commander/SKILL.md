@@ -41,11 +41,13 @@ When splitting independent work across modules or files:
 2. Show the user the exact operation `summary`, `reason`, and `riskLevel`, and ask whether to allow once or deny (users can also click directly in the Agent Commander UI panel).
 3. Call `resolve_approval({ approvalId, decision: "allow" | "deny" })`, then call `wait_task({ taskId })` to resume waiting for completion.
 
-## 5. Review, Same-Session Rework, Merge & Discard
-1. Call `inspect_task_diff({ taskId })` to review `changedFiles` and the unified diff.
-2. If changes need adjustments, call `dispatch_task({ prompt: "revise ...", cwd, sessionId })` — passing the task's `sessionId` automatically resumes the conversation in the exact same worktree.
-3. Once verified, call `merge_task({ taskId })` to 3-way apply changes into the main workspace and clean up the temporary worktree. If a merge conflict occurs, the worktree is preserved intact for manual or agent resolution.
-4. To abandon changes, call `discard_task({ taskId })`.
+## 5. Review, Worktree Lifecycle, Rework, Merge & Discard
+1. **Dirty Workspace Policy & Custom Worktrees**: When `dispatch_task` detects uncommitted changes in the main workspace under default `dirtyPolicy: "ask"`, it returns `requiresDirtyDecision: true` with `dirtyFiles` without creating a worktree or starting a worker. Decide or ask the user, then re-dispatch with `worktreeOptions: { dirtyPolicy: "snapshot-dirty" | "head" }`. `worktreeOptions` also supports `baseRef`, `branchName`, `reuseFromTaskId` (cross-task/cross-agent sequential reuse, write-exclusive / read-shared), `copyFiles`, `symlinkDirs`, and `setupCommands` (repo `.agent-commander.json` `setupCommands` require explicit trust or `allowRepoSetupCommands: true`).
+2. Call `inspect_task_diff({ taskId })` to review `changedFiles` and the unified diff (for `snapshot-dirty` worktrees, diffs strictly show the worker delta since `baselineSha`).
+3. If changes need adjustments, call `dispatch_task({ prompt: "revise ...", cwd, sessionId })` — or `worktreeOptions: { reuseFromTaskId }` to hand off to another agent in the exact same worktree (preserving monorepo subdirectory offset).
+4. Before merging multiple active worktrees, run `manage_worktree({ action: "preflight" })` to zero-write check conflicts and get a recommended merge order. Use `manage_worktree({ action: "sync", taskId, mode: "rebase" | "merge", leaveConflicts? })` to pull latest main progress into a worktree, `action: "list"` to inventory managed/orphan worktrees, and `action: "prune"` (with optional `dryRun` / `maxAgeHours` / `force`) to clean stale clean worktrees.
+5. Once verified, call `merge_task({ taskId, strategy?, files?, commitMessage?, keepBranch?, keepWorktree? })` with strategy `"apply"` (default 3-way patch), `"merge_commit"`, `"squash"`, or `"keep_branch"`. Selective `files` merges keep the worktree active until all changes are merged. If a conflict occurs, the worktree is preserved intact with structured `conflictFiles`.
+6. To abandon changes, call `discard_task({ taskId })`.
 
 ## 6. Control Panel
 Call `open_commander_panel` (or guide the user to the side pane `+` menu / sidebar **Agent Commander** entry) to switch the default permission tier (`read-only` / `workspace-write` / `full-access`), toggle commander mode, register custom ACP/CLI agents, or approve/merge tasks visually. Use `open_commander_panel({ tab: "usage" })` to open the **用量与额度** tab for usage KPIs, trend chart, per-agent quota monitors, quota/pricing editing, ledger export (JSON/CSV), and ledger reset.

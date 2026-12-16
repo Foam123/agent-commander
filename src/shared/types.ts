@@ -91,6 +91,7 @@ export interface CommanderSettings {
   defaultWaitMs: number;
   agents: AgentConfig[];
   quotas?: Record<string, AgentQuotaConfig>;
+  worktreeDefaults?: WorktreeDefaultsConfig;
 }
 
 export interface ToolActivity {
@@ -123,6 +124,17 @@ export interface WorktreeInfo {
   baseSha: string;
   baseBranch: string;
   baseDirty: boolean;
+  baselineSha?: string;
+  subdirRel?: string;
+  effectiveCwd?: string;
+  customBranch?: boolean;
+  dirtyPolicy?: DirtyWorkspacePolicy;
+  hydratedCopies?: string[];
+  hydratedLinks?: string[];
+  executedSetupCommands?: string[];
+  skippedSetupCommands?: string[];
+  mergedFiles?: string[];
+  createdAt?: number;
 }
 
 export interface ChangedFileEntry {
@@ -328,6 +340,8 @@ export interface TaskRecord {
   isolationFallbackReason?: string;
   worktree?: WorktreeInfo;
   worktreeState?: 'active' | 'merged' | 'discarded' | 'conflict';
+  requiresDirtyDecision?: boolean;
+  dirtyDecision?: DirtyWorkspaceDecision;
   status: TaskStatus;
   stopReason?: string;
   outputText: string;
@@ -349,5 +363,171 @@ export interface DashboardState {
   tasks: TaskRecord[];
   pendingApprovals: PendingApproval[];
   usageSummary?: UsageDashboardSummary;
+  worktrees?: ManagedWorktreeSummary[];
   serverTime: number;
 }
+
+// === Worktree Enhancement Types ===
+
+export type DirtyWorkspacePolicy = 'ask' | 'snapshot-dirty' | 'head' | 'fail';
+
+export type WorktreeMergeStrategy = 'apply' | 'merge_commit' | 'squash' | 'keep_branch';
+
+export type WorktreeSyncMode = 'rebase' | 'merge';
+
+export interface WorktreeDefaultsConfig {
+  dirtyPolicy?: DirtyWorkspacePolicy;
+  copyFiles?: string[];
+  symlinkDirs?: string[];
+  setupCommands?: string[];
+  trustedSetupRepos?: string[];
+  autoPruneHours?: number;
+  gitTimeoutMs?: number;
+  setupCommandTimeoutMs?: number;
+}
+
+export interface WorktreeDispatchOptions {
+  baseRef?: string;
+  branchName?: string;
+  dirtyPolicy?: DirtyWorkspacePolicy;
+  reuseFromTaskId?: string;
+  copyFiles?: string[];
+  symlinkDirs?: string[];
+  setupCommands?: string[];
+  allowRepoSetupCommands?: boolean;
+}
+
+export interface DirtyWorkspaceDecision {
+  requiresDirtyDecision: true;
+  repoRoot: string;
+  baseBranch: string;
+  baseSha: string;
+  dirtyFiles: ChangedFileEntry[];
+  message: string;
+  suggestedOptions: Array<{
+    dirtyPolicy: 'snapshot-dirty' | 'head';
+    description: string;
+  }>;
+}
+
+export interface MergeTaskOptions {
+  strategy?: WorktreeMergeStrategy;
+  files?: string[];
+  commitMessage?: string;
+  keepBranch?: boolean;
+  keepWorktree?: boolean;
+}
+
+export interface ManagedWorktreeSummary {
+  worktreePath: string;
+  repoRoot: string;
+  branch?: string;
+  baseSha?: string;
+  baselineSha?: string;
+  baseBranch?: string;
+  subdirRel?: string;
+  effectiveCwd?: string;
+  taskIds: string[];
+  state: 'active' | 'merged' | 'discarded' | 'conflict' | 'orphan';
+  isOrphan: boolean;
+  existsOnDisk: boolean;
+  hasUnmergedChanges: boolean;
+  changedFileCount: number;
+  activeWriterTaskId?: string;
+  activeReaderTaskIds: string[];
+  ageMs: number;
+  isStale: boolean;
+  midOperation?: 'rebase' | 'merge';
+  mergedFiles?: string[];
+}
+
+export interface WorktreePreflightEntry {
+  taskId: string;
+  worktreePath: string;
+  branch: string;
+  changedFiles: ChangedFileEntry[];
+  canApplyCleanly: boolean;
+  conflictFiles: string[];
+  midOperation?: 'rebase' | 'merge';
+  error?: string;
+}
+
+export interface WorktreePairwiseConflict {
+  taskIdA: string;
+  taskIdB: string;
+  method: 'merge-tree' | 'file-overlap';
+  hasConflict: boolean;
+  conflictFiles: string[];
+  overlappingFiles: string[];
+}
+
+export interface WorktreePreflightReport {
+  repoRoot: string;
+  method: 'merge-tree' | 'file-overlap';
+  entries: WorktreePreflightEntry[];
+  pairwiseConflicts: WorktreePairwiseConflict[];
+  recommendedMergeOrder: string[];
+  summary: string;
+}
+
+export interface WorktreeSyncResult {
+  ok: boolean;
+  synced: boolean;
+  taskId: string;
+  worktreePath: string;
+  branch: string;
+  mode: WorktreeSyncMode;
+  targetRef: string;
+  targetSha?: string;
+  previousBaseSha?: string;
+  conflict?: boolean;
+  leftConflicts?: boolean;
+  aborted?: boolean;
+  conflictFiles: string[];
+  diffSummary?: DiffSummary;
+  note?: string;
+  error?: string;
+}
+
+export interface WorktreePruneItem {
+  worktreePath: string;
+  repoRoot: string;
+  branch?: string;
+  taskIds: string[];
+  isOrphan: boolean;
+  hasUnmergedChanges: boolean;
+  ageMs: number;
+  reason?: string;
+}
+
+export interface WorktreePruneResult {
+  dryRun: boolean;
+  maxAgeHours: number;
+  includeDirty: boolean;
+  removed: WorktreePruneItem[];
+  skipped: WorktreePruneItem[];
+  prunedBranches: string[];
+  note: string;
+}
+
+export interface ManageWorktreeInput {
+  action: 'list' | 'preflight' | 'sync' | 'prune';
+  repoRoot?: string;
+  cwd?: string;
+  taskId?: string;
+  taskIds?: string[];
+  mode?: WorktreeSyncMode;
+  targetRef?: string;
+  leaveConflicts?: boolean;
+  abortSync?: boolean;
+  dryRun?: boolean;
+  maxAgeHours?: number;
+  force?: boolean;
+  includeDirty?: boolean;
+}
+
+export type ManageWorktreeResult =
+  | { action: 'list'; worktrees: ManagedWorktreeSummary[]; summary: string }
+  | { action: 'preflight'; report: WorktreePreflightReport }
+  | { action: 'sync'; result: WorktreeSyncResult }
+  | { action: 'prune'; result: WorktreePruneResult };

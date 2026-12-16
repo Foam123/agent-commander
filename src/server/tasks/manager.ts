@@ -8,23 +8,26 @@ import type {
   DashboardState,
   DiffSummary,
   IsolationMode,
+  ManageWorktreeInput,
+  ManageWorktreeResult,
+  MergeTaskOptions,
   PendingApproval,
   PermissionTier,
   TaskMetrics,
   TaskRecord,
   UsageDashboardSummary,
   UsageTimeRange,
+  WorktreeDispatchOptions,
+  WorktreeMergeStrategy,
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { atomicWriteJson, type ConfigStore } from '../config/store.js';
 import {
-  createWorktree,
-  detectGitContext,
   inspectWorktreeDiff,
   type MergeWorktreeResult,
-  mergeWorktree,
-  removeWorktree,
+  normalizePathForCompare,
 } from '../git/worktree.js';
+import { WorktreeService } from '../git/worktree-service.js';
 import { evaluatePermission } from '../permissions/policy.js';
 import { UsageLedger } from '../usage/ledger.js';
 
@@ -39,6 +42,7 @@ export interface DispatchTaskInput {
   isolation?: IsolationMode;
   waitMs?: number;
   ignoreQuota?: boolean;
+  worktreeOptions?: WorktreeDispatchOptions;
 }
 
 export interface ApprovalResolutionResult {
@@ -139,6 +143,7 @@ export class TaskManager {
   readonly tasksPath: string;
   readonly worktreeBaseDir: string;
   readonly usageLedger: UsageLedger;
+  readonly worktreeService: WorktreeService;
   private readonly runtimes = new Map<string, TaskRuntime>();
   private readonly resolvedApprovals = new Map<string, { decision: 'allow' | 'deny'; taskId: string }>();
   private writeQueue: Promise<void> = Promise.resolve();
@@ -151,45 +156,69 @@ export class TaskManager {
     this.tasksPath = path.join(configStore.dataDir, 'tasks.json');
     this.worktreeBaseDir = path.join(configStore.dataDir, 'worktrees');
     this.usageLedger = usageLedger ?? new UsageLedger(configStore.dataDir);
+    this.worktreeService = new WorktreeService({
+      worktreeBaseDir: this.worktreeBaseDir,
+      getSettings: () => this.configStore.getSettings(),
+      listTaskRecords: () => [...this.runtimes.values()].map((rt) => rt.record),
+      getTaskRecord: (taskId) => this.runtimes.get(taskId)?.record,
+      updateWorktreeAcrossTasks: (worktreePath, updater) => {
+        const norm = normalizePathForCompare(worktreePath);
+        for (const rt of this.runtimes.values()) {
+          if (
+            rt.record.worktree &&
+            normalizePathForCompare(rt.record.worktree.worktreePath) === norm
+          ) {
+            updater(rt.record);
+            rt.record.updatedAt = Date.now();
+          }
+        }
+      },
+      saveTasks: () => this.save(),
+    });
   }
 
   async load(): Promise<void> {
     await mkdir(this.configStore.dataDir, { recursive: true });
     await this.usageLedger.load();
-    if (!existsSync(this.tasksPath)) return;
-
-    try {
-      const raw = await readFile(this.tasksPath, 'utf8');
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) return;
-
-      for (const item of parsed) {
-        if (!item || typeof item !== 'object') continue;
-        const rec = item as TaskRecord;
-        if (!rec.taskId) continue;
-        if (rec.status === 'running' || rec.status === 'waiting_approval' || rec.status === 'queued') {
-          rec.status = 'failed';
-          rec.error = rec.error ?? 'Plugin server restarted before task completed.';
-          rec.pendingApprovals = [];
-          rec.completedAt = rec.completedAt ?? Date.now();
+    if (existsSync(this.tasksPath)) {
+      try {
+        const raw = await readFile(this.tasksPath, 'utf8');
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as TaskRecord;
+            if (!rec.taskId) continue;
+            if (
+              rec.status === 'running' ||
+              rec.status === 'waiting_approval' ||
+              rec.status === 'queued'
+            ) {
+              rec.status = 'failed';
+              rec.error = rec.error ?? 'Plugin server restarted before task completed.';
+              rec.pendingApprovals = [];
+              rec.completedAt = rec.completedAt ?? Date.now();
+            }
+            this.runtimes.set(rec.taskId, {
+              record: rec,
+              approvals: new Map(),
+              waiters: new Set(),
+              startedAt: rec.createdAt,
+              approvalWaitMs: 0,
+              approvalWaitBeforeFirstTokenMs: 0,
+              approvalWaitDuringStreamMs: 0,
+              outputChars: 0,
+              finalized: true,
+            });
+          }
         }
-        this.runtimes.set(rec.taskId, {
-          record: rec,
-          approvals: new Map(),
-          waiters: new Set(),
-          startedAt: rec.createdAt,
-          approvalWaitMs: 0,
-          approvalWaitBeforeFirstTokenMs: 0,
-          approvalWaitDuringStreamMs: 0,
-          outputChars: 0,
-          finalized: true,
-        });
+      } catch (error) {
+        process.stderr.write(
+          `[agent-commander] Failed to load tasks.json: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
       }
-    } catch (error) {
-      process.stderr.write(
-        `[agent-commander] Failed to load tasks.json: ${error instanceof Error ? error.message : String(error)}\n`,
-      );
     }
+    await this.worktreeService.runStartupAutoPrune();
   }
 
   listTasks(): TaskRecord[] {
@@ -302,40 +331,46 @@ export class TaskManager {
       );
     }
     const now = Date.now();
+    const wtPrep = await this.worktreeService.prepareForDispatch({
+      taskId,
+      absCwd,
+      isolation,
+      permission,
+      sessionId: input.sessionId,
+      worktreeOptions: input.worktreeOptions,
+    });
+
+    if (wtPrep.kind === 'dirty_decision') {
+      return {
+        taskId,
+        agentId,
+        agentName: adapter.config.name,
+        ...(requestedModel ? { model: requestedModel } : {}),
+        ...(requestedReasoning ? { reasoningEffort: requestedReasoning } : {}),
+        permission,
+        prompt: input.prompt,
+        requestedCwd: absCwd,
+        effectiveCwd: absCwd,
+        isolation,
+        requiresDirtyDecision: true,
+        dirtyDecision: wtPrep.decision,
+        status: 'queued',
+        outputText: wtPrep.decision.message,
+        toolActivities: [],
+        pendingApprovals: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
     this.usageLedger.recordRequestStart(agentId, now, taskId);
 
-    let effectiveCwd = absCwd;
-    let worktree = undefined;
-    let worktreeState: TaskRecord['worktreeState'];
-    let isolationFallbackReason: string | undefined;
-
-    if (input.sessionId) {
-      // Reuse original worktree on follow-up rework if still active
-      const prev = [...this.runtimes.values()]
-        .map((r) => r.record)
-        .filter((r) => r.sessionId === input.sessionId)
-        .sort((a, b) => b.createdAt - a.createdAt)[0];
-
-      if (prev?.worktree && prev.worktreeState === 'active' && existsSync(prev.worktree.worktreePath)) {
-        worktree = structuredClone(prev.worktree);
-        worktreeState = 'active';
-        effectiveCwd = prev.worktree.worktreePath;
-      }
-    } else {
-      const shouldUseWorktree =
-        isolation === 'worktree' || (isolation === 'auto' && permission !== 'read-only');
-
-      if (shouldUseWorktree) {
-        const gitCtx = await detectGitContext(absCwd);
-        if (gitCtx.isGitRepo && gitCtx.repoRoot) {
-          worktree = await createWorktree(gitCtx.repoRoot, taskId, this.worktreeBaseDir);
-          worktreeState = 'active';
-          effectiveCwd = worktree.worktreePath;
-        } else {
-          isolationFallbackReason = gitCtx.reason ?? 'Fallback to direct workspace.';
-        }
-      }
-    }
+    const effectiveCwd = wtPrep.effectiveCwd;
+    const worktree = wtPrep.kind === 'ready' ? wtPrep.worktree : undefined;
+    const worktreeState: TaskRecord['worktreeState'] =
+      wtPrep.kind === 'ready' ? wtPrep.worktreeState : undefined;
+    const isolationFallbackReason =
+      wtPrep.kind === 'none' ? wtPrep.fallbackReason : undefined;
 
     const effectivePrompt = worktree
       ? `[Agent Commander Context] You are executing inside an isolated Git worktree (${effectiveCwd}). Implement and test changes directly in this directory. Do NOT run git commit, git push, or switch branches — the Commander will review diffs and merge.\n\n${input.prompt}`
@@ -562,6 +597,7 @@ export class TaskManager {
       if (rec.worktree && existsSync(rec.worktree.worktreePath)) {
         rec.diffSummary = await inspectWorktreeDiff(rec.worktree.worktreePath, {
           baseSha: rec.worktree.baseSha,
+          baselineSha: rec.worktree.baselineSha,
           maxChars: 16000,
         }).catch(() => undefined);
       }
@@ -789,16 +825,7 @@ export class TaskManager {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
     const rec = runtime.record;
-    const targetDir =
-      rec.worktree && existsSync(rec.worktree.worktreePath)
-        ? rec.worktree.worktreePath
-        : rec.effectiveCwd;
-
-    const diff = await inspectWorktreeDiff(targetDir, {
-      baseSha: rec.worktree?.baseSha,
-      file: options?.file,
-      maxChars: options?.maxChars ?? 60000,
-    });
+    const diff = await this.worktreeService.inspectTaskDiff(rec, options);
     if (!options?.file) {
       rec.diffSummary = {
         ...diff,
@@ -815,31 +842,16 @@ export class TaskManager {
 
   async mergeTask(
     taskId: string,
-    strategy: 'apply' | 'merge_commit' = 'apply',
+    strategyOrOptions: WorktreeMergeStrategy | MergeTaskOptions = 'apply',
   ): Promise<MergeWorktreeResult & { task: TaskRecord }> {
     const runtime = this.runtimes.get(taskId);
     if (!runtime) {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
     const rec = runtime.record;
-    if (!rec.worktree) {
-      throw new Error(`Task ${taskId} did not run in a Git worktree; changes are already in ${rec.effectiveCwd}.`);
-    }
-    if (rec.worktreeState === 'merged') {
-      return {
-        ok: true,
-        merged: true,
-        changedFiles: rec.diffSummary?.changedFiles ?? [],
-        note: 'Task worktree was already merged.',
-        task: structuredClone(rec),
-      };
-    }
 
-    if (rec.status === 'running' || rec.status === 'waiting_approval') {
-      throw new Error(`Cannot merge task ${taskId} while status is "${rec.status}".`);
-    }
-
-    if (rec.sessionId) {
+    const res = await this.worktreeService.mergeTask(rec, strategyOrOptions);
+    if (res.ok && res.merged && !res.worktreeKept && rec.sessionId) {
       try {
         const adapter = this.registry.getAdapter(rec.agentId);
         await adapter.closeSession(rec.sessionId);
@@ -848,12 +860,6 @@ export class TaskManager {
       }
     }
 
-    const res = await mergeWorktree(rec.worktree, strategy);
-    if (res.ok && res.merged) {
-      this.syncWorktreeState(rec.worktree.worktreePath, 'merged');
-    } else if (res.conflict) {
-      this.syncWorktreeState(rec.worktree.worktreePath, 'conflict');
-    }
     rec.updatedAt = Date.now();
     await this.save();
 
@@ -883,24 +889,14 @@ export class TaskManager {
       }
     }
 
-    if (rec.worktree) {
-      await removeWorktree(rec.worktree);
-      this.syncWorktreeState(rec.worktree.worktreePath, 'discarded');
-    }
+    await this.worktreeService.discardTask(rec);
     rec.updatedAt = Date.now();
     await this.save();
     return structuredClone(rec);
   }
 
-  private syncWorktreeState(
-    worktreePath: string,
-    state: NonNullable<TaskRecord['worktreeState']>,
-  ): void {
-    for (const rt of this.runtimes.values()) {
-      if (rt.record.worktree?.worktreePath === worktreePath) {
-        rt.record.worktreeState = state;
-      }
-    }
+  async manageWorktree(input: ManageWorktreeInput): Promise<ManageWorktreeResult> {
+    return await this.worktreeService.manageWorktree(input);
   }
 
   private notifyWaiters(runtime: TaskRuntime): void {

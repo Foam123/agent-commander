@@ -19,7 +19,7 @@ descriptionZh: >-
 
 You are the Commander. Call the `commander` MCP server tools directly — `list_agents`,
 `get_usage_stats`, `dispatch_task`, `wait_task`, `get_task_status`, `cancel_task`,
-`resolve_approval`, `inspect_task_diff`, `merge_task`, `discard_task`, `open_commander_panel` —
+`resolve_approval`, `inspect_task_diff`, `merge_task`, `discard_task`, `manage_worktree`, `open_commander_panel` —
 instead of describing them to the user.
 
 ## Commander Role & Division of Labor
@@ -80,15 +80,15 @@ instead of describing them to the user.
 3. Call `resolve_approval({ approvalId, decision: "allow" | "deny" })`, then `wait_task({ taskId })`
    to resume waiting.
 
-## 5. Diff Review, Same-Session Rework, Merge & Discard
+## 5. Diff Review, Worktree Lifecycle, Rework, Merge & Discard
 
-1. Call `inspect_task_diff({ taskId })` and review `changedFiles` plus the unified diff.
-2. For rework, call `dispatch_task({ prompt, cwd, sessionId })` with the task's `sessionId` so the
-   worker resumes in the same conversation and the same worktree.
-3. After verification, call `merge_task({ taskId })` (3-way `apply` by default, `merge_commit`
-   optional). A merge conflict keeps the worktree intact for resolution.
-4. Call `discard_task({ taskId })` to abandon the changes and clean up the worktree and branch.
-5. Use `cancel_task({ taskId })` only to stop an active task without cleaning up its worktree.
+1. When the main workspace has uncommitted edits and `dirtyPolicy` defaults to `"ask"`, `dispatch_task` returns `requiresDirtyDecision: true` with `dirtyFiles` without creating a worktree. Decide or ask the user, then re-dispatch with `worktreeOptions: { dirtyPolicy: "snapshot-dirty" | "head" }`. `worktreeOptions` also supports `baseRef`, `branchName`, `reuseFromTaskId` (write-exclusive / read-shared), `copyFiles`, `symlinkDirs`, and `setupCommands` (repo `.agent-commander.json` `setupCommands` require explicit trust or `allowRepoSetupCommands: true`).
+2. Call `inspect_task_diff({ taskId })` and review `changedFiles` plus the unified diff.
+3. For rework or cross-agent handoff, call `dispatch_task({ prompt, cwd, sessionId })` or `dispatch_task({ prompt, cwd, worktreeOptions: { reuseFromTaskId } })` to reuse the same worktree (preserving monorepo subdirectory offset).
+4. Use `manage_worktree` for lifecycle governance: `action: "list"` (managed + orphan inventory), `action: "preflight"` (zero-write conflict check & merge order), `action: "sync"` (`rebase` / `merge` from main, optional `leaveConflicts` / `abortSync`), and `action: "prune"` (clean stale clean worktrees, optional `dryRun` / `maxAgeHours` / `force`).
+5. After verification, call `merge_task({ taskId, strategy?, files?, commitMessage?, keepBranch?, keepWorktree? })` (`apply` default, `merge_commit`, `squash`, or `keep_branch`). Selective `files` merges keep the worktree active while unmerged files remain; conflicts keep the worktree intact and return `conflictFiles`.
+6. Call `discard_task({ taskId })` to abandon the changes and clean up the worktree and temporary branch.
+7. Use `cancel_task({ taskId })` only to stop an active task without cleaning up its worktree.
 
 ## 6. Open the Agent Commander Control Panel
 

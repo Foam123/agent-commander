@@ -11,6 +11,7 @@ import type {
   CliPermissionTier,
   CommanderSettings,
   PermissionTier,
+  WorktreeDefaultsConfig,
 } from '../../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
 
@@ -67,6 +68,17 @@ export const AgentQuotaConfigSchema = z.object({
   pricing: PricingConfigSchema.optional(),
 });
 
+export const WorktreeDefaultsConfigSchema = z.object({
+  dirtyPolicy: z.enum(['ask', 'snapshot-dirty', 'head', 'fail']).optional(),
+  copyFiles: z.array(z.string().min(1)).optional(),
+  symlinkDirs: z.array(z.string().min(1)).optional(),
+  setupCommands: z.array(z.string().min(1)).optional(),
+  trustedSetupRepos: z.array(z.string().min(1)).optional(),
+  autoPruneHours: z.number().finite().min(0).max(8760).optional(),
+  gitTimeoutMs: z.number().int().min(1000).max(300000).optional(),
+  setupCommandTimeoutMs: z.number().int().min(1000).max(600000).optional(),
+});
+
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
@@ -77,6 +89,7 @@ const CommanderSettingsSchema = z.object({
   defaultWaitMs: z.number().int().min(0).max(150000).default(120000),
   agents: z.array(AgentConfigSchema).default([]),
   quotas: z.record(z.string(), AgentQuotaConfigSchema).optional(),
+  worktreeDefaults: WorktreeDefaultsConfigSchema.optional(),
 });
 
 export interface ResolveDefaultDataDirOptions {
@@ -270,6 +283,7 @@ export interface SettingsUpdatePatch {
   defaultReasoningEffort?: string | null;
   autoWorktree?: boolean;
   defaultWaitMs?: number;
+  worktreeDefaults?: WorktreeDefaultsConfig | null;
 }
 
 export class ConfigStore {
@@ -299,9 +313,11 @@ export class ConfigStore {
       const mergedAgents = mergeAgentsWithBuiltins(validated.agents);
       const defaultAgentExists = mergedAgents.some((a) => a.id === validated.defaultAgentId);
       const quotas = validated.quotas;
+      const worktreeDefaults = validated.worktreeDefaults;
       this.settings = {
         ...validated,
         ...(quotas ? { quotas } : {}),
+        ...(worktreeDefaults ? { worktreeDefaults } : {}),
         defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
         agents: mergedAgents,
       };
@@ -345,6 +361,16 @@ export class ConfigStore {
       delete next.defaultReasoningEffort;
     } else if (patch.defaultReasoningEffort !== undefined) {
       next.defaultReasoningEffort = patch.defaultReasoningEffort;
+    }
+
+    if (patch.worktreeDefaults === null) {
+      delete next.worktreeDefaults;
+    } else if (patch.worktreeDefaults !== undefined) {
+      const mergedDefaults = WorktreeDefaultsConfigSchema.parse({
+        ...(this.settings.worktreeDefaults ?? {}),
+        ...patch.worktreeDefaults,
+      });
+      next.worktreeDefaults = mergedDefaults;
     }
 
     if (!next.agents.some((a) => a.id === next.defaultAgentId)) {
