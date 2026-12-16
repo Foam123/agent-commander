@@ -19,7 +19,17 @@ import type {
   TaskRecord,
   UsageDashboardSummary,
   UsageTimeRange,
+  WorkflowMergeResult,
 } from '../shared/types.js';
+import {
+  buildSchedulingUpdatePayload,
+  renderBatchApprovalBar,
+  renderSchedulingBar,
+  renderSchedulingSettingsCard,
+  renderTaskBadges,
+  renderTaskFilterToggle,
+  renderWorkflowsSection,
+} from './workflows-view.js';
 
 const ToggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 const EmptyOrErrorSchema = z.object({ isError: z.boolean().optional() }).passthrough();
@@ -47,6 +57,8 @@ let showAgentForm = false;
 let editingAgentId: string | undefined;
 let hostContext: McpUiHostContext | undefined;
 let closed = false;
+let selectedWorkflowNode: { workflowId: string; nodeId: string } | undefined;
+let showAllWorkflowTasks = false;
 
 function toFileUri(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
@@ -349,10 +361,17 @@ function schedulePolling(): void {
     window.clearTimeout(pollTimer);
     pollTimer = undefined;
   }
-  const hasActive = currentState?.tasks.some(
+  const hasActiveTask = currentState?.tasks.some(
     (t) => t.status === 'running' || t.status === 'waiting_approval',
   );
-  if (!hasActive) return;
+  const hasActiveWorkflow = currentState?.workflows?.some(
+    (w) =>
+      w.status === 'running' ||
+      w.status === 'waiting_approval' ||
+      w.status === 'waiting_gate',
+  );
+  const hasQueuedTasks = (currentState?.scheduling?.queuedCount ?? 0) > 0;
+  if (!hasActiveTask && !hasActiveWorkflow && !hasQueuedTasks) return;
 
   pollTimer = window.setTimeout(() => {
     pollTimer = undefined;
@@ -459,10 +478,11 @@ async function openFileInPane(absPath: string): Promise<void> {
   setToast('当前宿主不支持在本次会话中打开本地文件，请在编辑器中直接打开该路径。');
 }
 
-function renderApprovals(approvals: PendingApproval[]): string {
+function renderPendingApprovals(approvals: PendingApproval[]): string {
   if (approvals.length === 0) return '';
   return `
     <section class="ac-approvals">
+      ${renderBatchApprovalBar(approvals, busyAction)}
       ${approvals
         .map(
           (apr) => `
@@ -509,6 +529,7 @@ function renderTaskCard(task: TaskRecord, now: number): string {
           <strong class="ac-card-title" style="margin-left:6px;">${escapeHtml(task.agentName)}</strong>
           <span class="ac-badge" style="margin-left:4px;">${escapeHtml(task.permission)}</span>
           ${task.worktree ? `<span class="ac-badge" style="margin-left:4px;">worktree:${escapeHtml(task.worktreeState ?? 'active')}</span>` : ''}
+          ${renderTaskBadges(task)}
         </div>
         <div class="ac-muted ac-mono">
           ${escapeHtml(task.taskId)} · ${duration}
@@ -580,10 +601,45 @@ function renderTaskCard(task: TaskRecord, now: number): string {
 }
 
 function renderWorkersTab(state: DashboardState): string {
-  if (state.tasks.length === 0) {
-    return `<div class="ac-empty">暂无外部派发任务。在主对话中提出编码、重构或测试需求后，外部 Worker 的运行状态、工具流与 Diff 将在此处实时展示。</div>`;
+  const workflows = state.workflows ?? [];
+  const workflowTasks = state.tasks.filter((task) => Boolean(task.workflowId));
+  const visibleTasks = showAllWorkflowTasks
+    ? state.tasks
+    : state.tasks.filter((task) => !task.workflowId);
+  const parts: string[] = [];
+
+  const schedulingBar = renderSchedulingBar(state.scheduling, busyAction, state.agents);
+  if (schedulingBar) parts.push(schedulingBar);
+
+  const workflowsHtml = renderWorkflowsSection(workflows, state.tasks, state.serverTime, {
+    busyAction,
+    selectedNode: selectedWorkflowNode,
+  });
+  if (workflowsHtml) parts.push(workflowsHtml);
+
+  const filterToggle = renderTaskFilterToggle({
+    workflowCount: workflows.length,
+    workflowTaskCount: workflowTasks.length,
+    visibleTaskCount: visibleTasks.length,
+    totalTaskCount: state.tasks.length,
+    showAllTasks: showAllWorkflowTasks,
+    busyAction,
+  });
+  if (filterToggle) parts.push(filterToggle);
+
+  if (visibleTasks.length > 0) {
+    for (const task of visibleTasks) {
+      parts.push(renderTaskCard(task, state.serverTime));
+    }
+  } else if (workflows.length === 0) {
+    const emptyText =
+      workflowTasks.length > 0
+        ? '当前仅有工作流子任务，点击上方按钮可显示全部任务。'
+        : '暂无外部派发任务。在主对话中提出编码、重构或测试需求后，外部 Worker 的运行状态、工具流与 Diff 将在此处实时展示。';
+    parts.push(`<div class="ac-empty">${emptyText}</div>`);
   }
-  return `<div class="ac-list">${state.tasks.map((t) => renderTaskCard(t, state.serverTime)).join('')}</div>`;
+
+  return `<div class="ac-list">${parts.join('')}</div>`;
 }
 
 function renderAgentForm(editing?: AgentConfig): string {
@@ -751,6 +807,8 @@ function renderAgentsTab(state: DashboardState): string {
           </div>
         </div>
       </div>
+
+      ${renderSchedulingSettingsCard(state, busyAction)}
 
       ${renderAgentForm(editingAgent)}
 
@@ -1264,7 +1322,7 @@ function render(): void {
           : ''
       }
 
-      ${renderApprovals(pendingApprovals)}
+      ${renderPendingApprovals(pendingApprovals)}
 
       <nav class="ac-tabs">
         <button class="ac-tab ${activeTab === 'workers' ? 'is-active' : ''}" data-action="tab" data-tab="workers">运行看板 (${tasks.length})</button>
@@ -1528,6 +1586,56 @@ document.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'resolve-approvals-batch') {
+    const decision: 'allow' | 'deny' = target.dataset.decision === 'deny' ? 'deny' : 'allow';
+    const approvalIds = currentState?.pendingApprovals.map((apr) => apr.approvalId) ?? [];
+    if (approvalIds.length === 0) return;
+    void runAction(async () => {
+      const sc = await callServer('app_resolve_approvals_batch', {
+        approvalIds,
+        decision,
+        usageRange,
+      });
+      if (sc) {
+        await applyMutationState(sc);
+        const resolvedCount = Array.isArray(sc.resolutions)
+          ? sc.resolutions.length
+          : approvalIds.length;
+        setToast(`已批量${decision === 'allow' ? '允许' : '拒绝'} ${resolvedCount} 项审批`);
+      }
+    });
+    return;
+  }
+
+  if (action === 'prune-orphan-worktrees') {
+    void runAction(async () => {
+      const sc = await callServer('app_manage_workflow', {
+        action: 'prune_worktrees',
+        usageRange,
+      });
+      if (!sc) return;
+      await applyMutationState(sc);
+      const result = sc.result as
+        | {
+            pruned?: { removedDirs?: string[]; removedBranches?: string[]; errors?: string[] };
+            removedDirs?: string[];
+            removedBranches?: string[];
+            errors?: string[];
+          }
+        | undefined;
+      const removedDirs = result?.pruned?.removedDirs ?? result?.removedDirs ?? [];
+      const removedBranches =
+        result?.pruned?.removedBranches ?? result?.removedBranches ?? [];
+      const errors = result?.pruned?.errors ?? result?.errors ?? [];
+      const errorSuffix = errors.length > 0 ? `，${errors.length} 个错误` : '';
+      setToast(
+        `已清理孤儿 Worktree：移除 ${removedDirs.length} 个目录、${removedBranches.length} 个分支${errorSuffix}`,
+        errors.length > 0 && removedDirs.length === 0 && removedBranches.length === 0,
+      );
+    });
+    return;
+  }
+
   if (action === 'cancel-task') {
     void runAction(async () => {
       const sc = await callServer('app_cancel_task', { taskId: id });
@@ -1575,6 +1683,186 @@ document.addEventListener('click', (event) => {
         applyPayload(sc);
         setToast(`已清理任务 ${id} 的 Worktree`);
       }
+    });
+    return;
+  }
+
+  if (action === 'select-wf-node') {
+    const workflowId = target.dataset.wfId ?? '';
+    const nodeId = target.dataset.nodeId ?? '';
+    if (!workflowId || !nodeId) return;
+    if (
+      selectedWorkflowNode !== undefined &&
+      selectedWorkflowNode.workflowId === workflowId &&
+      selectedWorkflowNode.nodeId === nodeId
+    ) {
+      selectedWorkflowNode = undefined;
+    } else {
+      selectedWorkflowNode = { workflowId, nodeId };
+    }
+    render();
+    return;
+  }
+
+  if (action === 'toggle-workflow-tasks') {
+    showAllWorkflowTasks = !showAllWorkflowTasks;
+    render();
+    return;
+  }
+
+  if (action === 'wf-pause' || action === 'wf-resume' || action === 'wf-cancel') {
+    const workflowId = target.dataset.wfId ?? '';
+    if (!workflowId) return;
+    const workflowAction: 'pause' | 'resume' | 'cancel' =
+      action === 'wf-pause' ? 'pause' : action === 'wf-resume' ? 'resume' : 'cancel';
+    void runAction(async () => {
+      const sc = await callServer('app_manage_workflow', {
+        workflowId,
+        action: workflowAction,
+        usageRange,
+      });
+      if (sc) {
+        await applyMutationState(sc);
+        const verb =
+          workflowAction === 'pause'
+            ? '已暂停'
+            : workflowAction === 'resume'
+              ? '已恢复'
+              : '已取消';
+        setToast(`${verb}工作流 ${workflowId}`);
+      }
+    });
+    return;
+  }
+
+  if (action === 'wf-retry-node') {
+    const workflowId = target.dataset.wfId ?? '';
+    const nodeId = target.dataset.nodeId ?? '';
+    if (!workflowId || !nodeId) return;
+    void runAction(async () => {
+      const sc = await callServer('app_manage_workflow', {
+        workflowId,
+        action: 'retry_node',
+        nodeId,
+        usageRange,
+      });
+      if (sc) {
+        await applyMutationState(sc);
+        setToast(`已重试节点 ${nodeId}`);
+      }
+    });
+    return;
+  }
+
+  if (action === 'wf-approve-gate') {
+    const workflowId = target.dataset.wfId ?? '';
+    const nodeId = target.dataset.nodeId ?? '';
+    if (!workflowId || !nodeId) return;
+    const decision: 'approve' | 'reject' =
+      target.dataset.decision === 'reject' ? 'reject' : 'approve';
+    void runAction(async () => {
+      const sc = await callServer('app_manage_workflow', {
+        workflowId,
+        action: 'approve_gate',
+        nodeId,
+        decision,
+        usageRange,
+      });
+      if (sc) {
+        await applyMutationState(sc);
+        setToast(decision === 'approve' ? `已批准门禁 ${nodeId}` : `已拒绝门禁 ${nodeId}`);
+      }
+    });
+    return;
+  }
+
+  if (action === 'wf-select-winner') {
+    const workflowId = target.dataset.wfId ?? '';
+    const winnerNodeId = target.dataset.nodeId ?? '';
+    if (!workflowId || !winnerNodeId) return;
+    void runAction(async () => {
+      const sc = await callServer('app_manage_workflow', {
+        workflowId,
+        action: 'select_winner',
+        winnerNodeId,
+        autoMerge: true,
+        usageRange,
+      });
+      if (!sc) return;
+      await applyMutationState(sc);
+      const result = sc.result as
+        | { mergeResult?: WorkflowMergeResult; merge?: WorkflowMergeResult }
+        | undefined;
+      const merge = result?.mergeResult ?? result?.merge;
+      if (merge?.merged) {
+        setToast(`已选定 ${winnerNodeId} 为胜出方案并完成合并`);
+      } else if (merge?.conflict) {
+        setToast(`已选定 ${winnerNodeId}，但自动合并发生冲突，请检查冲突文件`, true);
+      } else if (merge && merge.ok === false) {
+        setToast(merge.error ?? '已选定胜出节点，但自动合并失败', true);
+      } else {
+        setToast(`已选定 ${winnerNodeId} 为胜出方案`);
+      }
+    });
+    return;
+  }
+
+  if (action === 'wf-dry-run-merge' || action === 'wf-merge') {
+    const workflowId = target.dataset.wfId ?? '';
+    if (!workflowId) return;
+    const dryRun = action === 'wf-dry-run-merge';
+    void runAction(async () => {
+      const sc = await callServer('app_merge_workflow', {
+        workflowId,
+        dryRun,
+        usageRange,
+      });
+      if (!sc) return;
+      await applyMutationState(sc);
+      const merge = sc.mergeResult as WorkflowMergeResult | undefined;
+      if (!merge) {
+        setToast(dryRun ? '冲突预检已完成' : '合并操作已完成');
+        return;
+      }
+      const changedCount = merge.changedFiles?.length ?? 0;
+      const conflictFiles = merge.conflictMatrix?.conflictFiles ?? [];
+      if (dryRun) {
+        if (merge.conflict || merge.ok === false) {
+          const conflictSuffix =
+            conflictFiles.length > 0
+              ? `：${conflictFiles.join(', ')}`
+              : `：${merge.error ?? '请查看冲突详情'}`;
+          setToast(`预检发现冲突${conflictSuffix}`, true);
+        } else {
+          setToast(`预检通过：${changedCount} 个变更文件，无冲突，可原子合并`);
+        }
+      } else if (merge.merged) {
+        setToast(
+          `原子集成合并完成：${changedCount} 个变更文件${merge.note ? `（${merge.note}）` : ''}`,
+        );
+      } else if (merge.conflict) {
+        const conflictSuffix = conflictFiles.length > 0 ? `：${conflictFiles.join(', ')}` : '';
+        setToast(`合并冲突${conflictSuffix}，已保留 Worktree 现场`, true);
+      } else {
+        setToast(merge.error ?? '合并失败', true);
+      }
+    });
+    return;
+  }
+
+  if (action === 'wf-spawn-conflict-resolver') {
+    const workflowId = target.dataset.wfId ?? '';
+    if (!workflowId) return;
+    void runAction(async () => {
+      const sc = await callServer('app_manage_workflow', {
+        workflowId,
+        action: 'spawn_conflict_resolver',
+        usageRange,
+      });
+      if (!sc) return;
+      await applyMutationState(sc);
+      const result = sc.result as { nodeId?: string } | undefined;
+      setToast(`已派发冲突消解节点${result?.nodeId ? ` ${result.nodeId}` : ''}`);
     });
     return;
   }
@@ -1716,6 +2004,27 @@ document.addEventListener('submit', (event) => {
         editingQuotaAgentId = undefined;
         await applyMutationState(sc);
         setToast(`已保存 ${agentId} 的额度配置`);
+      }
+    });
+    return;
+  }
+  if (form.id === 'scheduling-form') {
+    event.preventDefault();
+    let payload: Record<string, unknown>;
+    try {
+      payload = buildSchedulingUpdatePayload(new FormData(form));
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err), true);
+      return;
+    }
+    void runAction(async () => {
+      const sc = await callServer('app_update_scheduling', {
+        ...payload,
+        usageRange,
+      });
+      if (sc) {
+        await applyMutationState(sc);
+        setToast('已保存调度并发与容错配置');
       }
     });
     return;

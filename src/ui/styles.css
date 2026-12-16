@@ -953,3 +953,439 @@ body {
     padding: 12px;
   }
 }
+
+/* ===== Multi-task orchestration workflows & scheduling pool (Task 3A) ===== */
+
+.ac-batch-approval-bar {
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ac-warning-border);
+  background: var(--ac-bg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ac-sched-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg-secondary);
+}
+
+.ac-sched-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ac-sched-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-border-secondary);
+  background: var(--ac-bg);
+  color: var(--ac-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.ac-sched-chip--warn {
+  border-color: var(--ac-warning-border);
+  background: var(--ac-warning-bg);
+  color: var(--ac-warning);
+}
+
+.ac-sched-chip--ok {
+  border-color: var(--ac-success-border);
+  background: var(--ac-success-bg);
+  color: var(--ac-success);
+}
+
+.ac-sched-chip--muted {
+  color: var(--ac-text-secondary);
+}
+
+.ac-sched-agents {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ac-sched-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-info-border);
+  background: var(--ac-info-bg);
+  color: var(--ac-text);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ac-task-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ac-wf-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ac-wf-card {
+  border-color: var(--ac-border);
+}
+
+.ac-wf-merge-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ac-border);
+}
+
+.ac-wf-actions {
+  justify-content: flex-start;
+}
+
+.ac-dag-wrap {
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  padding: 2px;
+}
+
+.ac-dag-svg {
+  display: block;
+  max-width: none;
+  min-width: 0;
+}
+
+.ac-dag-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.ac-dag-node .ac-dag-rect {
+  fill: var(--ac-bg-secondary);
+  stroke: var(--ac-border);
+  stroke-width: 1.5;
+  transition: stroke 0.15s ease, fill 0.15s ease;
+}
+
+.ac-dag-node:hover .ac-dag-rect {
+  stroke: var(--ac-accent);
+}
+
+.ac-dag-node:focus-visible .ac-dag-rect,
+.ac-dag-node.is-selected .ac-dag-rect {
+  stroke: var(--ac-accent);
+  stroke-width: 2.5;
+}
+
+.ac-dag-node--completed .ac-dag-rect {
+  stroke: var(--ac-success);
+}
+
+.ac-dag-node--running .ac-dag-rect,
+.ac-dag-node--queued .ac-dag-rect {
+  stroke: var(--ac-info);
+}
+
+.ac-dag-node--waiting_approval .ac-dag-rect,
+.ac-dag-node--waiting_gate .ac-dag-rect {
+  stroke: var(--ac-warning);
+}
+
+.ac-dag-node--failed .ac-dag-rect,
+.ac-dag-node--cancelled .ac-dag-rect {
+  stroke: var(--ac-danger);
+}
+
+.ac-dag-dot {
+  fill: var(--ac-text-tertiary);
+}
+
+.ac-dag-dot--completed {
+  fill: var(--ac-success);
+}
+
+.ac-dag-dot--running,
+.ac-dag-dot--queued {
+  fill: var(--ac-info);
+}
+
+.ac-dag-dot--waiting_approval,
+.ac-dag-dot--waiting_gate {
+  fill: var(--ac-warning);
+}
+
+.ac-dag-dot--failed,
+.ac-dag-dot--cancelled {
+  fill: var(--ac-danger);
+}
+
+.ac-dag-title {
+  fill: var(--ac-text);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+
+.ac-dag-sub {
+  fill: var(--ac-text-secondary);
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.ac-dag-edge {
+  fill: none;
+  stroke: var(--ac-border);
+  stroke-width: 1.5;
+}
+
+.ac-dag-edge--active {
+  stroke: var(--ac-accent);
+}
+
+.ac-dag-arrow-path {
+  fill: var(--ac-border);
+}
+
+.ac-dag-pill {
+  fill: var(--ac-bg-tertiary);
+  stroke: var(--ac-border-secondary);
+  stroke-width: 1;
+}
+
+.ac-dag-pill--isolated {
+  fill: var(--ac-info-bg);
+  stroke: var(--ac-info-border);
+}
+
+.ac-dag-pill--integrate {
+  fill: var(--ac-success-bg);
+  stroke: var(--ac-success-border);
+}
+
+.ac-dag-pill--warn {
+  fill: var(--ac-warning-bg);
+  stroke: var(--ac-warning-border);
+}
+
+.ac-dag-pill--queue {
+  fill: var(--ac-info-bg);
+  stroke: var(--ac-info-border);
+}
+
+.ac-dag-pill--danger {
+  fill: var(--ac-danger-bg);
+  stroke: var(--ac-danger-border);
+}
+
+.ac-dag-pill-text {
+  fill: var(--ac-text-secondary);
+  font-size: 9px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.ac-dag-pill--isolated + .ac-dag-pill-text,
+.ac-dag-pill--queue + .ac-dag-pill-text {
+  fill: var(--ac-info);
+}
+
+.ac-dag-pill--integrate + .ac-dag-pill-text {
+  fill: var(--ac-success);
+}
+
+.ac-dag-pill--warn + .ac-dag-pill-text {
+  fill: var(--ac-warning);
+}
+
+.ac-dag-pill--danger + .ac-dag-pill-text {
+  fill: var(--ac-danger);
+}
+
+.ac-node-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ac-accent);
+  background: var(--ac-bg);
+}
+
+.ac-node-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ac-arena {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ac-arena-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.ac-arena-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  min-width: 0;
+}
+
+.ac-arena-card.is-winner {
+  border-color: var(--ac-success-border);
+  background: var(--ac-success-bg);
+}
+
+.ac-conflict-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+}
+
+.ac-conflict-box--ok {
+  border-color: var(--ac-success-border);
+  background: var(--ac-success-bg);
+}
+
+.ac-conflict-box--danger {
+  border-color: var(--ac-danger-border);
+  background: var(--ac-danger-bg);
+}
+
+.ac-conflict-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ac-conflict-overlaps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11.5px;
+  color: var(--ac-text-secondary);
+}
+
+.ac-conflict-path {
+  color: var(--ac-danger);
+  font-weight: 700;
+}
+
+.ac-file-chip--danger,
+.ac-file-chip--danger:hover {
+  color: var(--ac-danger);
+  border-color: var(--ac-danger-border);
+  background: var(--ac-danger-bg);
+  cursor: default;
+}
+
+.ac-sched-settings summary {
+  cursor: pointer;
+}
+
+.ac-sched-settings-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-weight: 600;
+}
+
+.ac-sched-settings form {
+  margin-top: 10px;
+}
+
+.ac-sched-agent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+.ac-sched-agent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--ac-border-secondary);
+  background: var(--ac-bg);
+}
+
+.ac-sched-agent-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ac-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  font-size: 12.5px;
+  cursor: pointer;
+  min-height: 33px;
+}
+
+.ac-check-row input[type="checkbox"] {
+  accent-color: var(--ac-accent);
+}
+
+@media (max-width: 560px) {
+  .ac-arena-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ac-sched-agent-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ac-sched-bar {
+    align-items: stretch;
+  }
+}
