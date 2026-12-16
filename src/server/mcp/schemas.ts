@@ -19,6 +19,8 @@ export const DispatchTaskInputSchema = z.object({
   permission: PermissionTierSchema.optional().describe('Permission tier override for this task.'),
   isolation: IsolationModeSchema.optional().describe('Worktree isolation mode: auto (default), worktree, or none.'),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Sync wait budget in ms (0 for async fan-out, default 120000).'),
+  priority: z.number().int().optional().describe('Optional scheduling priority (higher runs first).'),
+  timeoutMs: z.number().int().min(0).optional().describe('Optional task timeout in ms.'),
   ignoreQuota: z
     .boolean()
     .optional()
@@ -26,7 +28,16 @@ export const DispatchTaskInputSchema = z.object({
 });
 
 export const WaitTaskInputSchema = z.object({
-  taskId: z.string().min(1).describe('Task ID returned by dispatch_task.'),
+  taskId: z.string().min(1).optional().describe('Task ID returned by dispatch_task.'),
+  taskIds: z
+    .array(z.string().min(1))
+    .min(1)
+    .optional()
+    .describe('Multiple task IDs to wait on as a batch.'),
+  waitMode: z
+    .enum(['any', 'all'])
+    .optional()
+    .describe('Batch wait mode: any (first stop point) or all (default).'),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Wait timeout in ms (0 to poll immediately).'),
 });
 
@@ -39,7 +50,21 @@ export const CancelTaskInputSchema = z.object({
 });
 
 export const ResolveApprovalInputSchema = z.object({
-  approvalId: z.string().min(1).describe('Pending approvalId from waiting_approval response or status.'),
+  approvalId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Pending approvalId from waiting_approval response or status.'),
+  approvalIds: z
+    .array(z.string().min(1))
+    .min(1)
+    .optional()
+    .describe('Multiple pending approvalIds to resolve as a batch.'),
+  workflowId: z
+    .string()
+    .min(1)
+    .optional()
+    .describe('Resolve all pending approvals belonging to this workflow.'),
   decision: z.enum(['allow', 'deny']).describe('Allow once or reject this operation.'),
 });
 
@@ -158,3 +183,18 @@ export const AppExportUsageLedgerInputSchema = z.object({
   usageRange: UsageTimeRangeSchema.optional(),
   agentId: z.string().min(1).optional(),
 });
+
+export {
+  AppGetWorkflowsInputSchema,
+  AppManageWorkflowInputSchema,
+  AppMergeWorkflowInputSchema,
+  AppResolveApprovalsBatchInputSchema,
+  AppUpdateSchedulingInputSchema,
+  DispatchWorkflowInputSchema,
+  FallbackTargetInputSchema,
+  ManageWorkflowInputSchema,
+  MergeWorkflowInputSchema,
+  WaitWorkflowInputSchema,
+  WorkflowBudgetInputSchema,
+  WorkflowNodeInputSchema,
+} from './workflow-tools.js';

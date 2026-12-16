@@ -16,6 +16,7 @@ import type {
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { ConfigStore } from '../config/store.js';
 import type { TaskManager } from '../tasks/manager.js';
+import type { WorkflowEngine } from '../workflows/engine.js';
 import {
   AppDeleteAgentInputSchema,
   AppDeleteAgentQuotaInputSchema,
@@ -37,6 +38,7 @@ import {
   ResolveApprovalInputSchema,
   WaitTaskInputSchema,
 } from './schemas.js';
+import { registerWorkflowMcpTools } from './workflow-tools.js';
 
 export const PANEL_URI = 'ui://agent-commander/panel.html';
 
@@ -263,12 +265,15 @@ async function resolvePanelHtml(): Promise<string> {
   return '<!doctype html><html><body><p>Agent Commander UI bundle not found. Run npm run build.</p></body></html>';
 }
 
-export function createCommanderMcpServer(deps: {
+export interface CommanderServerDeps {
   configStore: ConfigStore;
   registry: AdapterRegistry;
   taskManager: TaskManager;
-}): McpServer {
-  const { configStore, registry, taskManager } = deps;
+  workflowEngine?: WorkflowEngine;
+}
+
+export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
+  const { configStore, registry, taskManager, workflowEngine } = deps;
 
   const server = new McpServer({
     name: 'agent-commander',
@@ -392,7 +397,11 @@ export function createCommanderMcpServer(deps: {
       inputSchema: DispatchTaskInputSchema,
     },
     async (args) => {
-      const task = await taskManager.dispatchTask(args);
+      const task = await taskManager.dispatchTask({
+        ...args,
+        ...(args.priority !== undefined ? { priority: args.priority } : {}),
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+      });
       return {
         content: [{ type: 'text', text: summarizeTaskText(task) }],
         structuredContent: compactTaskForModel(task),
@@ -409,6 +418,34 @@ export function createCommanderMcpServer(deps: {
       inputSchema: WaitTaskInputSchema,
     },
     async (args) => {
+      if (args.taskIds && args.taskIds.length > 0) {
+        const waitMode = args.waitMode ?? 'all';
+        const tasks = await taskManager.waitTasks(args.taskIds, {
+          waitMode: args.waitMode,
+          waitMs: args.waitMs,
+        });
+        const summary = [
+          `Waited for ${tasks.length} task(s) (waitMode=${waitMode}):`,
+          ...tasks.map((task) => {
+            const approvals =
+              task.pendingApprovals.length > 0
+                ? ` approvals=${task.pendingApprovals.map((a) => a.approvalId).join(',')}`
+                : '';
+            const error = task.error ? ` error="${task.error}"` : '';
+            return `- [${task.taskId}] agent=${task.agentId} status=${task.status}${approvals}${error}`;
+          }),
+        ].join('\n');
+        return {
+          content: [{ type: 'text', text: summary }],
+          structuredContent: {
+            tasks: tasks.map(compactTaskForModel),
+            waitMode,
+          },
+        };
+      }
+      if (!args.taskId) {
+        throw new Error('Either taskId or taskIds must be provided.');
+      }
       const task = await taskManager.waitTask(args.taskId, args.waitMs);
       return {
         content: [{ type: 'text', text: summarizeTaskText(task) }],
@@ -476,6 +513,37 @@ export function createCommanderMcpServer(deps: {
       inputSchema: ResolveApprovalInputSchema,
     },
     async (args) => {
+      if ((args.approvalIds && args.approvalIds.length > 0) || args.workflowId) {
+        const approvalIds = [
+          ...(args.approvalId ? [args.approvalId] : []),
+          ...(args.approvalIds ?? []),
+        ];
+        const resolutions = await taskManager.resolveApprovalsBatch({
+          ...(approvalIds.length > 0 ? { approvalIds } : {}),
+          ...(args.workflowId !== undefined ? { workflowId: args.workflowId } : {}),
+          decision: args.decision,
+        });
+        const summary = [
+          `Resolved ${resolutions.length} approval(s) as "${args.decision}":`,
+          ...resolutions.map(
+            (res) =>
+              `- ${res.approvalId} (task ${res.taskId}) -> ${res.decision}${res.alreadyResolved ? ' (already resolved)' : ''}`,
+          ),
+        ].join('\n');
+        return {
+          content: [{ type: 'text', text: summary }],
+          structuredContent: {
+            resolutions: resolutions.map((res) => ({
+              ...res,
+              ...(res.task ? { task: compactTaskForModel(res.task) } : {}),
+            })),
+            count: resolutions.length,
+          },
+        };
+      }
+      if (!args.approvalId) {
+        throw new Error('Either approvalId, approvalIds, or workflowId must be provided.');
+      }
       const res = await taskManager.resolveApproval(args.approvalId, args.decision);
       return {
         content: [
@@ -747,6 +815,34 @@ export function createCommanderMcpServer(deps: {
       _meta: APP_ONLY_META,
     },
     async (args) => {
+      if ((args.approvalIds && args.approvalIds.length > 0) || args.workflowId) {
+        const approvalIds = [
+          ...(args.approvalId ? [args.approvalId] : []),
+          ...(args.approvalIds ?? []),
+        ];
+        const resolutions = await taskManager.resolveApprovalsBatch({
+          ...(approvalIds.length > 0 ? { approvalIds } : {}),
+          ...(args.workflowId !== undefined ? { workflowId: args.workflowId } : {}),
+          decision: args.decision,
+        });
+        const state = await taskManager.getDashboardState();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Resolved ${resolutions.length} approval(s) as "${args.decision}".`,
+            },
+          ],
+          structuredContent: {
+            resolutions,
+            count: resolutions.length,
+            state,
+          },
+        };
+      }
+      if (!args.approvalId) {
+        throw new Error('Either approvalId, approvalIds, or workflowId must be provided.');
+      }
       const res = await taskManager.resolveApproval(args.approvalId, args.decision);
       const state = await taskManager.getDashboardState();
       return {
@@ -940,6 +1036,8 @@ export function createCommanderMcpServer(deps: {
       };
     },
   );
+
+  registerWorkflowMcpTools(server, { configStore, taskManager, workflowEngine });
 
   return server;
 }

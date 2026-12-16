@@ -93,6 +93,10 @@ export const SchedulingSettingsSchema = z.object({
   fallbackChains: z.record(z.string(), z.array(FallbackTargetSchema)).optional(),
 });
 
+export type SchedulingSettingsPatch = Omit<Partial<SchedulingSettings>, 'defaultTaskTimeoutMs'> & {
+  defaultTaskTimeoutMs?: number | null;
+};
+
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
@@ -297,7 +301,7 @@ export interface SettingsUpdatePatch {
   defaultReasoningEffort?: string | null;
   autoWorktree?: boolean;
   defaultWaitMs?: number;
-  scheduling?: Partial<SchedulingSettings>;
+  scheduling?: SchedulingSettingsPatch;
 }
 
 function cloneFallbackTarget(target: FallbackTarget): FallbackTarget {
@@ -310,7 +314,7 @@ function cloneFallbackTarget(target: FallbackTarget): FallbackTarget {
 
 function mergeSchedulingSettings(
   base: SchedulingSettings,
-  patch: Partial<SchedulingSettings>,
+  patch: SchedulingSettingsPatch,
 ): SchedulingSettings {
   const merged: SchedulingSettings = {
     maxConcurrentTasks: patch.maxConcurrentTasks ?? base.maxConcurrentTasks,
@@ -322,9 +326,11 @@ function mergeSchedulingSettings(
     rpmBackoffMaxWaitMs: patch.rpmBackoffMaxWaitMs ?? base.rpmBackoffMaxWaitMs,
   };
 
-  const defaultTaskTimeoutMs = patch.defaultTaskTimeoutMs ?? base.defaultTaskTimeoutMs;
-  if (defaultTaskTimeoutMs !== undefined) {
-    merged.defaultTaskTimeoutMs = defaultTaskTimeoutMs;
+  if (patch.defaultTaskTimeoutMs !== null) {
+    const defaultTaskTimeoutMs = patch.defaultTaskTimeoutMs ?? base.defaultTaskTimeoutMs;
+    if (defaultTaskTimeoutMs !== undefined) {
+      merged.defaultTaskTimeoutMs = defaultTaskTimeoutMs;
+    }
   }
 
   if (patch.fallbackChains !== undefined || base.fallbackChains !== undefined) {
@@ -438,7 +444,7 @@ export class ConfigStore {
     return this.getSettings();
   }
 
-  async updateSchedulingSettings(patch: Partial<SchedulingSettings>): Promise<CommanderSettings> {
+  async updateSchedulingSettings(patch: SchedulingSettingsPatch): Promise<CommanderSettings> {
     return await this.updateSettings({ scheduling: patch });
   }
 

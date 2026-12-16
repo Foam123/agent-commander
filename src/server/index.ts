@@ -4,6 +4,7 @@ import { ConfigStore, resolveDefaultDataDir } from './config/store.js';
 import { createCommanderMcpServer } from './mcp/server.js';
 import { TaskManager } from './tasks/manager.js';
 import { UsageLedger } from './usage/ledger.js';
+import { WorkflowEngine } from './workflows/engine.js';
 
 /**
  * Hosts (notably Antigravity and Qoder) hand MCP servers unexpanded
@@ -46,11 +47,14 @@ async function main(): Promise<void> {
   const usageLedger = new UsageLedger(configStore.dataDir);
   const taskManager = new TaskManager(configStore, registry, usageLedger);
   await taskManager.load();
+  const workflowEngine = new WorkflowEngine(configStore, taskManager);
+  await workflowEngine.load();
 
   const mcpServer = createCommanderMcpServer({
     configStore,
     registry,
     taskManager,
+    workflowEngine,
   });
 
   const transport = new StdioServerTransport();
@@ -59,6 +63,8 @@ async function main(): Promise<void> {
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    workflowEngine.dispose();
+    taskManager.dispose();
     await registry.dispose().catch(() => undefined);
     await mcpServer.close().catch(() => undefined);
     process.exit(0);
