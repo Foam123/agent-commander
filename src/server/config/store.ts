@@ -10,7 +10,9 @@ import type {
   CliAdapterOptions,
   CliPermissionTier,
   CommanderSettings,
+  FallbackTarget,
   PermissionTier,
+  SchedulingSettings,
 } from '../../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
 
@@ -67,6 +69,30 @@ export const AgentQuotaConfigSchema = z.object({
   pricing: PricingConfigSchema.optional(),
 });
 
+export const DEFAULT_SCHEDULING_SETTINGS: SchedulingSettings = {
+  maxConcurrentTasks: 4,
+  perAgentMaxConcurrency: {},
+  rpmBackoffEnabled: true,
+  rpmBackoffMaxWaitMs: 65_000,
+};
+
+export const FallbackTargetSchema = z.object({
+  agentId: z.string().min(1),
+  model: z.string().optional(),
+  reasoningEffort: z.string().optional(),
+});
+
+export const SchedulingSettingsSchema = z.object({
+  maxConcurrentTasks: z.number().int().min(1).default(4),
+  perAgentMaxConcurrency: z
+    .record(z.string(), z.number().int().min(1))
+    .default({}),
+  rpmBackoffEnabled: z.boolean().default(true),
+  rpmBackoffMaxWaitMs: nonNegativeFiniteNumber.default(65_000),
+  defaultTaskTimeoutMs: nonNegativeFiniteNumber.optional(),
+  fallbackChains: z.record(z.string(), z.array(FallbackTargetSchema)).optional(),
+});
+
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
@@ -77,6 +103,7 @@ const CommanderSettingsSchema = z.object({
   defaultWaitMs: z.number().int().min(0).max(150000).default(120000),
   agents: z.array(AgentConfigSchema).default([]),
   quotas: z.record(z.string(), AgentQuotaConfigSchema).optional(),
+  scheduling: SchedulingSettingsSchema.optional(),
 });
 
 export interface ResolveDefaultDataDirOptions {
@@ -270,6 +297,48 @@ export interface SettingsUpdatePatch {
   defaultReasoningEffort?: string | null;
   autoWorktree?: boolean;
   defaultWaitMs?: number;
+  scheduling?: Partial<SchedulingSettings>;
+}
+
+function cloneFallbackTarget(target: FallbackTarget): FallbackTarget {
+  return {
+    agentId: target.agentId,
+    ...(target.model !== undefined ? { model: target.model } : {}),
+    ...(target.reasoningEffort !== undefined ? { reasoningEffort: target.reasoningEffort } : {}),
+  };
+}
+
+function mergeSchedulingSettings(
+  base: SchedulingSettings,
+  patch: Partial<SchedulingSettings>,
+): SchedulingSettings {
+  const merged: SchedulingSettings = {
+    maxConcurrentTasks: patch.maxConcurrentTasks ?? base.maxConcurrentTasks,
+    perAgentMaxConcurrency: {
+      ...base.perAgentMaxConcurrency,
+      ...(patch.perAgentMaxConcurrency ?? {}),
+    },
+    rpmBackoffEnabled: patch.rpmBackoffEnabled ?? base.rpmBackoffEnabled,
+    rpmBackoffMaxWaitMs: patch.rpmBackoffMaxWaitMs ?? base.rpmBackoffMaxWaitMs,
+  };
+
+  const defaultTaskTimeoutMs = patch.defaultTaskTimeoutMs ?? base.defaultTaskTimeoutMs;
+  if (defaultTaskTimeoutMs !== undefined) {
+    merged.defaultTaskTimeoutMs = defaultTaskTimeoutMs;
+  }
+
+  if (patch.fallbackChains !== undefined || base.fallbackChains !== undefined) {
+    const chains: Record<string, FallbackTarget[]> = {};
+    for (const [key, targets] of Object.entries(base.fallbackChains ?? {})) {
+      chains[key] = targets.map(cloneFallbackTarget);
+    }
+    for (const [key, targets] of Object.entries(patch.fallbackChains ?? {})) {
+      chains[key] = targets.map(cloneFallbackTarget);
+    }
+    merged.fallbackChains = chains;
+  }
+
+  return merged;
 }
 
 export class ConfigStore {
@@ -299,9 +368,11 @@ export class ConfigStore {
       const mergedAgents = mergeAgentsWithBuiltins(validated.agents);
       const defaultAgentExists = mergedAgents.some((a) => a.id === validated.defaultAgentId);
       const quotas = validated.quotas;
+      const scheduling = validated.scheduling;
       this.settings = {
         ...validated,
         ...(quotas ? { quotas } : {}),
+        ...(scheduling ? { scheduling } : {}),
         defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
         agents: mergedAgents,
       };
@@ -318,14 +389,25 @@ export class ConfigStore {
     return structuredClone(this.settings);
   }
 
+  getSchedulingSettings(): SchedulingSettings {
+    return mergeSchedulingSettings(DEFAULT_SCHEDULING_SETTINGS, this.settings.scheduling ?? {});
+  }
+
   getAgent(agentId: string): AgentConfig | undefined {
     const found = this.settings.agents.find((a) => a.id === agentId);
     return found ? structuredClone(found) : undefined;
   }
 
   async updateSettings(patch: SettingsUpdatePatch): Promise<CommanderSettings> {
+    const scheduling =
+      patch.scheduling !== undefined
+        ? SchedulingSettingsSchema.parse(
+            mergeSchedulingSettings(this.settings.scheduling ?? DEFAULT_SCHEDULING_SETTINGS, patch.scheduling),
+          )
+        : this.settings.scheduling;
     const next: CommanderSettings = {
       ...this.settings,
+      ...(scheduling !== undefined ? { scheduling } : {}),
       ...(patch.commanderEnabled !== undefined ? { commanderEnabled: patch.commanderEnabled } : {}),
       ...(patch.defaultPermission !== undefined ? { defaultPermission: patch.defaultPermission } : {}),
       ...(patch.defaultAgentId !== undefined ? { defaultAgentId: patch.defaultAgentId } : {}),
@@ -354,6 +436,10 @@ export class ConfigStore {
     this.settings = next;
     await this.save();
     return this.getSettings();
+  }
+
+  async updateSchedulingSettings(patch: Partial<SchedulingSettings>): Promise<CommanderSettings> {
+    return await this.updateSettings({ scheduling: patch });
   }
 
   async saveAgent(input: AgentConfig): Promise<CommanderSettings> {

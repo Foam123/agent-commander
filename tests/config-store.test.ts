@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   AgentQuotaConfigSchema,
   ConfigStore,
+  DEFAULT_SCHEDULING_SETTINGS,
+  FallbackTargetSchema,
   PricingConfigSchema,
+  SchedulingSettingsSchema,
 } from '../src/server/config/store.js';
 import type { AgentConfig, AgentQuotaConfig } from '../src/shared/types.js';
 
@@ -160,5 +163,89 @@ describe('ConfigStore quotas', () => {
     const store = new ConfigStore(dir);
     const loaded = await store.load();
     expect(loaded.quotas?.dsh).toEqual(quota('dsh', { enforcement: 'block' }));
+  });
+});
+
+describe('ConfigStore scheduling', () => {
+  it('returns default scheduling settings when none are saved', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+    expect(store.getSchedulingSettings()).toEqual(DEFAULT_SCHEDULING_SETTINGS);
+    expect(store.getSchedulingSettings()).not.toBe(DEFAULT_SCHEDULING_SETTINGS);
+    expect(store.getSettings().scheduling).toBeUndefined();
+  });
+
+  it('persists and merges scheduling updates across reloads', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+
+    const updated = await store.updateSchedulingSettings({
+      maxConcurrentTasks: 2,
+      perAgentMaxConcurrency: { dsh: 1 },
+      fallbackChains: {
+        dsh: [{ agentId: 'claude-acp', model: 'sonnet', reasoningEffort: 'high' }],
+      },
+    });
+    expect(updated.scheduling).toEqual({
+      maxConcurrentTasks: 2,
+      perAgentMaxConcurrency: { dsh: 1 },
+      rpmBackoffEnabled: true,
+      rpmBackoffMaxWaitMs: 65_000,
+      fallbackChains: {
+        dsh: [{ agentId: 'claude-acp', model: 'sonnet', reasoningEffort: 'high' }],
+      },
+    });
+
+    await store.updateSchedulingSettings({
+      rpmBackoffMaxWaitMs: 5000,
+      perAgentMaxConcurrency: { 'claude-acp': 2 },
+      defaultTaskTimeoutMs: 90000,
+    });
+    await store.updateSettings({ defaultPermission: 'read-only' });
+
+    const reloaded = new ConfigStore(dir);
+    const loaded = await reloaded.load();
+    expect(loaded.defaultPermission).toBe('read-only');
+    expect(loaded.scheduling).toEqual({
+      maxConcurrentTasks: 2,
+      perAgentMaxConcurrency: { dsh: 1, 'claude-acp': 2 },
+      rpmBackoffEnabled: true,
+      rpmBackoffMaxWaitMs: 5000,
+      defaultTaskTimeoutMs: 90000,
+      fallbackChains: {
+        dsh: [{ agentId: 'claude-acp', model: 'sonnet', reasoningEffort: 'high' }],
+      },
+    });
+    expect(reloaded.getSchedulingSettings()).toEqual(loaded.scheduling);
+  });
+
+  it('validates scheduling settings before applying updates', async () => {
+    expect(
+      FallbackTargetSchema.parse({ agentId: 'dsh', model: 'm', reasoningEffort: 'high' }),
+    ).toEqual({ agentId: 'dsh', model: 'm', reasoningEffort: 'high' });
+    expect(() => FallbackTargetSchema.parse({ agentId: '' })).toThrow();
+    expect(() =>
+      SchedulingSettingsSchema.parse({ maxConcurrentTasks: 0 }),
+    ).toThrow();
+    expect(() =>
+      SchedulingSettingsSchema.parse({
+        maxConcurrentTasks: 4,
+        perAgentMaxConcurrency: { dsh: 0 },
+      }),
+    ).toThrow();
+    expect(() =>
+      SchedulingSettingsSchema.parse({ rpmBackoffMaxWaitMs: -1 }),
+    ).toThrow();
+
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+    await expect(
+      store.updateSettings({ scheduling: { maxConcurrentTasks: 0 } }),
+    ).rejects.toThrow();
+    expect(store.getSettings().scheduling).toBeUndefined();
+    expect(store.getSchedulingSettings()).toEqual(DEFAULT_SCHEDULING_SETTINGS);
   });
 });

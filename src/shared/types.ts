@@ -91,6 +91,7 @@ export interface CommanderSettings {
   defaultWaitMs: number;
   agents: AgentConfig[];
   quotas?: Record<string, AgentQuotaConfig>;
+  scheduling?: SchedulingSettings;
 }
 
 export interface ToolActivity {
@@ -341,6 +342,17 @@ export interface TaskRecord {
   createdAt: number;
   updatedAt: number;
   completedAt?: number;
+  workflowId?: string;
+  nodeId?: string;
+  priority?: number;
+  queuePosition?: number;
+  queueReason?: 'global_limit' | 'agent_limit' | 'rpm_backoff';
+  attempt?: number;
+  maxAttempts?: number;
+  fallbackHistory?: Array<{ agentId: string; model?: string; error: string; timestamp?: number }>;
+  timeoutMs?: number;
+  interruptedByRestart?: boolean;
+  deniedByApproval?: boolean;
 }
 
 export interface DashboardState {
@@ -350,4 +362,170 @@ export interface DashboardState {
   pendingApprovals: PendingApproval[];
   usageSummary?: UsageDashboardSummary;
   serverTime: number;
+  scheduling?: SchedulingSnapshot;
+  workflows?: WorkflowRecord[];
+}
+
+export interface FallbackTarget {
+  agentId: string;
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export interface SchedulingSettings {
+  maxConcurrentTasks: number;
+  perAgentMaxConcurrency: Record<string, number>;
+  rpmBackoffEnabled: boolean;
+  rpmBackoffMaxWaitMs: number;
+  defaultTaskTimeoutMs?: number;
+  fallbackChains?: Record<string, FallbackTarget[]>;
+}
+
+export interface QueuedTaskSnapshot {
+  taskId: string;
+  agentId: string;
+  priority: number;
+  position: number;
+  reason: 'global_limit' | 'agent_limit' | 'rpm_backoff';
+  enqueuedAt: number;
+  nextRetryAt?: number;
+}
+
+export interface SchedulingSnapshot {
+  maxConcurrentTasks: number;
+  runningGlobal: number;
+  queuedCount: number;
+  runningByAgent: Record<string, number>;
+  queuedByAgent: Record<string, number>;
+  perAgentMaxConcurrency: Record<string, number>;
+  rpmBackoffEnabled: boolean;
+  queuedTasks: QueuedTaskSnapshot[];
+}
+
+export type WorkflowStatus =
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_gate'
+  | 'paused'
+  | 'completed'
+  | 'partial_failed'
+  | 'failed'
+  | 'cancelled';
+
+export type WorkflowNodeStatus =
+  | 'pending'
+  | 'queued'
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_gate'
+  | 'completed'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
+
+export type NodeWorkspaceMode = 'isolated' | 'inherit' | 'integrate' | 'none';
+
+export type WorkflowPattern = 'dag' | 'maker_checker' | 'best_of_n' | 'map_reduce';
+
+export type WorkflowOnNodeError = 'continue_independent' | 'fail_fast' | 'pause_for_commander';
+
+export interface WorkflowBudget {
+  maxTotalTokens?: number;
+  maxTotalCost?: number;
+  currency?: string;
+  maxDurationMs?: number;
+  onExceed?: 'pause' | 'warn';
+}
+
+export interface WorkflowGateDecision {
+  action: 'approve' | 'reject';
+  note?: string;
+  decidedAt: number;
+}
+
+export interface WorkflowNode {
+  nodeId: string;
+  title?: string;
+  kind: 'task' | 'gate';
+  dependsOn: string[];
+  workspaceMode: NodeWorkspaceMode;
+  promptTemplate?: string;
+  agentId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  permission?: PermissionTier;
+  priority?: number;
+  timeoutMs?: number;
+  maxRetries?: number;
+  fallbackChain?: FallbackTarget[];
+  status: WorkflowNodeStatus;
+  taskId?: string;
+  attemptTaskIds: string[];
+  sessionId?: string;
+  worktree?: WorktreeInfo;
+  worktreeState?: TaskRecord['worktreeState'];
+  baseSha?: string;
+  gatePrompt?: string;
+  gateReason?: string;
+  gateDecision?: WorkflowGateDecision;
+  conflictFiles?: string[];
+  outputText?: string;
+  diffSummary?: DiffSummary;
+  verifyExitCode?: number;
+  verifyOutput?: string;
+  error?: string;
+  interruptedByRestart?: boolean;
+  startedAt?: number;
+  completedAt?: number;
+}
+
+export interface ConflictFileOverlap {
+  file: string;
+  nodeIds: string[];
+}
+
+export interface WorkflowConflictMatrix {
+  hasOverlap: boolean;
+  hasConflict: boolean;
+  overlaps: ConflictFileOverlap[];
+  conflictFiles: string[];
+  checkedNodeIds: string[];
+  trialMergedNodeIds?: string[];
+  error?: string;
+}
+
+export interface WorkflowMergeResult {
+  ok: boolean;
+  dryRun: boolean;
+  merged: boolean;
+  conflict?: boolean;
+  workflowId: string;
+  nodeIds: string[];
+  changedFiles: ChangedFileEntry[];
+  conflictMatrix?: WorkflowConflictMatrix;
+  verifyPassed?: boolean;
+  verifyExitCode?: number;
+  verifyOutput?: string;
+  stagingWorktree?: WorktreeInfo;
+  note?: string;
+  error?: string;
+}
+
+export interface WorkflowRecord {
+  workflowId: string;
+  name: string;
+  pattern: WorkflowPattern;
+  cwd: string;
+  status: WorkflowStatus;
+  onNodeError: WorkflowOnNodeError;
+  budget?: WorkflowBudget;
+  budgetExceededReason?: string;
+  nodes: WorkflowNode[];
+  patternMeta?: Record<string, unknown>;
+  mergeState?: 'pending' | 'merged' | 'conflict' | 'discarded';
+  stagingWorktree?: WorktreeInfo;
+  lastConflictMatrix?: WorkflowConflictMatrix;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
 }

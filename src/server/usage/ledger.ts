@@ -397,6 +397,37 @@ export class UsageLedger {
     this.recentRequests.set(agentId, pruned);
   }
 
+  getRpmBackoffDelayMs(agentId: string, rpmLimit?: number, now = Date.now()): number {
+    if (rpmLimit === undefined || !Number.isFinite(rpmLimit) || rpmLimit <= 0) return 0;
+    const limit = Math.floor(rpmLimit);
+    if (limit <= 0) return 0;
+
+    const cutoff = now - ROLLING_WINDOW_MS;
+    const timestamps: number[] = [];
+    const taskIdsFromStarts = new Set<string>();
+    for (const start of this.recentRequests.get(agentId) ?? []) {
+      if (start.timestamp < cutoff || start.timestamp > now) continue;
+      timestamps.push(start.timestamp);
+      if (start.taskId) taskIdsFromStarts.add(start.taskId);
+    }
+
+    const seenEntryTaskIds = new Set<string>();
+    for (const entry of this.entries) {
+      if (entry.agentId !== agentId) continue;
+      if (entry.timestamp < cutoff || entry.timestamp > now) continue;
+      if (entry.taskId) {
+        if (taskIdsFromStarts.has(entry.taskId) || seenEntryTaskIds.has(entry.taskId)) continue;
+        seenEntryTaskIds.add(entry.taskId);
+      }
+      timestamps.push(entry.timestamp);
+    }
+
+    if (timestamps.length < limit) return 0;
+    timestamps.sort((a, b) => a - b);
+    const releaseAt = timestamps[timestamps.length - limit]! + ROLLING_WINDOW_MS;
+    return Math.max(50, Math.ceil(releaseAt - now) + 25);
+  }
+
   async recordTask(
     task: TaskRecord,
     quotaConfig?: AgentQuotaConfig,
