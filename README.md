@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) from the host agent as commander, with tiered permissions, Git worktree isolation, and a unified control panel.
+An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
 
 ## Key Features
 
@@ -27,9 +27,15 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
     - `copilot-acp` — GitHub Copilot CLI native ACP (`copilot --acp --stdio`)
     - `opencode-acp` — OpenCode ACP (`opencode acp`)
   - Plus custom ACP/CLI agent registration via the control panel UI.
-- **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation.
-- **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks, supports parallel fan-out (`waitMs: 0`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), 3-way patch or merge-commit integration (`merge_task`), and clean rollback (`discard_task`).
-- **Unified MCP App Control Panel**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually.
+- **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation; pending approvals can be resolved individually or in batches by `approvalIds` or `workflowId`.
+- **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks, supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), 3-way patch or merge-commit integration (`merge_task`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority` and `timeoutMs`.
+- **Multi-Task Workflow Orchestration**: Keeps all 11 existing single-task tools 100% backward compatible and adds 4 model-visible workflow tools (15 model-visible tools total):
+  - `dispatch_workflow` — dynamic DAGs (`nodes` with `dependsOn`) or high-level patterns (`pattern`: `dag` / `maker_checker` / `best_of_n` / `map_reduce`). Supports per-node `workspaceMode` (`isolated` / `inherit` / `integrate` / `none`), dependency prompt templates (`{{deps.<nodeId>.output}}`, `{{deps.<nodeId>.diffStat}}`, `{{deps.<nodeId>.changedFiles}}`, `{{deps.<nodeId>.diff}}`, `{{item.*}}`), `onNodeError` (`continue_independent` / `fail_fast` / `pause_for_commander`), workflow `budget` (`maxTotalTokens`, `maxTotalCost`, `maxDurationMs`, `onExceed`: `pause` / `warn`), and per-node `timeoutMs`, `maxRetries`, `fallbackChain`, `priority`, plus human gate nodes.
+  - `wait_workflow` — event-driven waiting (`mode`: `any_event` / `all_done`, `waitMs`) that yields immediately on pending approvals, gate pauses, budget pauses, failures, or completion.
+  - `manage_workflow` — unified runtime control (`action`: `status`, `add_nodes`, `approve_gate`, `retry_node`, `resume`, `pause`, `cancel`, `select_winner`, `spawn_conflict_resolver`, `prune_worktrees`).
+  - `merge_workflow` — cross-branch conflict matrix pre-check (`dryRun: true`) and atomic staging merge (`dryRun: false`, `strategy`: `apply` / `merge_commit`, optional `verifyCommand`), keeping the main workspace untouched on conflict or test failure.
+- **Scheduling, Resilience & Breakpoint Recovery**: Global + per-agent dual concurrency pools (`maxConcurrentTasks`, `perAgentMaxConcurrency`), a priority queue (rework and conflict-resolution nodes run at high priority), and rolling-window RPM soft backoff queuing. Failed workflow nodes retry in a clean worktree and then follow ordered `fallbackChain`s, auto-failing over on timeout, crash, or hard quota block — never on user-denied approval or explicit cancel. `workflows.json` preserves completed nodes and worktrees across server restarts, pausing interrupted workflows for `manage_workflow({ workflowId, action: "resume" })`, and `manage_workflow({ action: "prune_worktrees" })` garbage-collects orphan worktrees.
+- **Unified MCP App Control Panel**: Bundles into a single self-contained HTML UI (`dist/ui/commander.html`) launched via `open_commander_panel` to toggle commander mode, switch permission tiers, configure agents, and approve or merge tasks visually. Highlights include the scheduling pool bar, batch approval actions, Workflow cards with lightweight SVG DAG topology, Best-of-N Arena comparison and winner merge, conflict matrix pre-check and atomic merge, orphan worktree cleanup, and concurrency/fallback chain configuration in the Agents tab.
 
 ## Installation
 
@@ -222,12 +228,15 @@ In the control panel header and tabs:
   - Select the default external agent (`defaultAgentId`), live-probed ACP model (grouped by provider), and reasoning effort.
   - Click **Refresh Probe** (`刷新探测`) to re-detect installed agents and live models.
   - Click **+ Register External Agent** (`+ 注册外部 Agent`) to add custom ACP (`JSON-RPC stdio`) or CLI subprocess agents (supporting `{{prompt}}`, `{{cwd}}`, `{{model}}`, and `{{sessionId}}` placeholders, `arg` or `stdin` prompt delivery, and `text` or `ndjson` output).
+  - Configure scheduling and resilience: global concurrency (`maxConcurrentTasks`), per-agent concurrency (`perAgentMaxConcurrency`), RPM soft backoff (`rpmBackoffEnabled`, `rpmBackoffMaxWaitMs`), default task timeout, and per-agent ordered fallback chains (`fallbackChains`).
 
 ### 3. Typical Workflows in Antigravity Chat
 
 - **Single-Task Delegation**: Ask Antigravity to implement, refactor, or test something (for example, `"Delegate a refactoring task to DSH and review its worktree diff"`). Antigravity inspects `list_agents`, dispatches via `dispatch_task`, collects long-running tasks via `wait_task` (default sync wait budget `120000` ms), reviews changes, and merges them.
-- **Parallel Fan-Out**: Ask Antigravity to run independent subtasks concurrently (for example, `"Run two independent implementation subtasks in parallel using DSH"`). Workers launch asynchronously (`waitMs: 0`) in separate Git worktrees and merge sequentially so any conflicts are handled cleanly.
-- **High-Risk Permission Approvals**: When a worker triggers a gated action and enters `waiting_approval`, inspect the operation summary and reason, then click **Allow once** (`允许一次`) / **Deny** (`拒绝`) in the control panel or respond in chat (`resolve_approval`).
+- **Parallel Fan-Out**: Ask Antigravity to run independent subtasks concurrently (for example, `"Run two independent implementation subtasks in parallel using DSH"`). Workers launch asynchronously (`waitMs: 0`) in separate Git worktrees, Antigravity collects them in one call via `wait_task({ taskIds, waitMode: "any" | "all" })`, and merges sequentially so any conflicts are handled cleanly.
+- **Multi-Task Workflows**: Ask for coordinated multi-step work (for example, `"Run a maker-checker workflow to fix auth retry logic and verify the tests"`, `"Benchmark three DSH/Qoder implementations of the cache layer and let me pick the winner"`, or `"Run a DAG that implements API and UI in parallel, integrates both, and pauses at a gate"`). Antigravity dispatches with `dispatch_workflow`, waits with `wait_workflow` (yielding on approvals, gates, budget pauses, failures, or completion), drives gates/winner selection/dynamic nodes via `manage_workflow`, and checks and lands changes with `merge_workflow` (`dryRun: true` conflict matrix, then atomic `apply` or `merge_commit` with optional `verifyCommand`).
+- **Workflow Recovery & Cleanup**: After a server restart, completed workflow nodes and worktrees are preserved and interrupted workflows pause; Antigravity inspects them with `manage_workflow({ workflowId, action: "status" })` and resumes with `manage_workflow({ workflowId, action: "resume" })`. Leftover worktrees can be previewed and removed with `manage_workflow({ action: "prune_worktrees" })`.
+- **High-Risk Permission Approvals**: When a worker triggers a gated action and enters `waiting_approval`, inspect the operation summary and reason, then click **Allow once** (`允许一次`) / **Deny** (`拒绝`) in the control panel or respond in chat (`resolve_approval`). For parallel workers, approvals can be allowed or denied individually or as a batch (`approvalIds` or `workflowId`).
 - **Diff Review, Same-Session Rework, Merge & Discard**: In the **Workers** tab (`运行看板`) or via chat:
   - Click changed file chips to preview files in the auxiliary pane, or click **View Diff** (`查看 Diff`) to inspect the unified diff (`inspect_task_diff`).
   - Ask Antigravity for adjustments on the same `sessionId` to resume work inside the existing worktree.
@@ -235,18 +244,25 @@ In the control panel header and tabs:
 
 ## MCP Tools
 
+The server exposes 15 model-visible tools (11 existing single-task tools plus 4 workflow tools); panel-only operations are handled by app-only helper tools.
+
 | Tool | Description |
 | --- | --- |
 | `list_agents` | Inspect commander status, default settings, active tasks, approvals, and live agent models/reasoning options. |
-| `dispatch_task` | Dispatch a task to an external agent (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`). |
-| `wait_task` | Wait for a running or resumed task to complete or pause for approval. |
+| `get_usage_stats` | Read-only usage, cost, speed/TTFT, live RPM/TPM, per-agent quota status, per-model breakdown, and 14-day series (`range`: `today` / `7d` / `30d` / `all`). |
+| `dispatch_task` | Dispatch a task to an external agent (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`) with optional `priority` and `timeoutMs`. |
+| `wait_task` | Wait for a running or resumed task, or batch-wait parallel tasks via `taskIds` with `waitMode` (`any` or `all`). |
 | `get_task_status` | Query status and pending approvals for a specific task or all tracked tasks. |
 | `cancel_task` | Cancel a running task. |
-| `resolve_approval` | Allow once or deny a pending high-risk approval request (`approvalId`). |
+| `resolve_approval` | Allow once or deny pending approval request(s) via `approvalId`, `approvalIds`, or all pending approvals of a `workflowId`. |
 | `inspect_task_diff` | Review `changedFiles` and unified diff output for a task. |
 | `merge_task` | Merge a completed worktree task into the main workspace (`apply` 3-way patch or `merge_commit`). |
 | `discard_task` | Discard a task's worktree changes and clean up the worktree. |
-| `open_commander_panel` | Open the Agent Commander control panel UI (`workers` or `agents` tab). |
+| `open_commander_panel` | Open the Agent Commander control panel UI (`workers`, `agents`, or `usage` tab). |
+| `dispatch_workflow` | Submit a dynamic DAG or collaboration pattern (`dag`, `maker_checker`, `best_of_n`, `map_reduce`) with `dependsOn`, `workspaceMode`, `promptTemplate`, `onNodeError`, `budget`, gates, and per-node `timeoutMs` / `maxRetries` / `fallbackChain` / `priority`. |
+| `wait_workflow` | Event-driven workflow wait (`mode`: `all_done` or `any_event`, `waitMs`), yielding on approvals, gates, budget pauses, failures, or completion. |
+| `manage_workflow` | Runtime workflow control: `status`, `add_nodes`, `approve_gate`, `retry_node`, `resume`, `pause`, `cancel`, `select_winner`, `spawn_conflict_resolver`, `prune_worktrees`. |
+| `merge_workflow` | Conflict matrix pre-check (`dryRun: true`) and atomic staging merge (`dryRun: false`, `apply` or `merge_commit`, optional `verifyCommand`) into the main workspace. |
 
 ## Project Structure
 

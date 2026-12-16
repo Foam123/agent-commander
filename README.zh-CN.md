@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode），提供分级权限管控、Git Worktree 隔离以及统一的可视化控制面板。
+这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
 
 ## 核心特性
 
@@ -27,9 +27,15 @@
     - `copilot-acp` — GitHub Copilot CLI 原生 ACP（`copilot --acp --stdio`）
     - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
   - 支持在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
-- **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”。
-- **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持异步并行派发（`waitMs: 0`）、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、三路补丁或合并提交入库（`merge_task`）以及一键丢弃清理（`discard_task`）。
-- **一体化 MCP App 控制面板**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。
+- **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”；待审批项支持按单个 `approvalId`、`approvalIds` 批量或按 `workflowId` 整条工作流统一处理。
+- **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持异步并行派发（`waitMs: 0`）并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量等待、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、三路补丁或合并提交入库（`merge_task`）以及一键丢弃清理（`discard_task`）。`dispatch_task` 还支持可选 `priority` 与 `timeoutMs`。
+- **多任务工作流编排**：完整保留全部 11 个既有单任务工具（100% 向后兼容），新增 4 个模型可见工作流工具（共 15 个模型可见工具）：
+  - `dispatch_workflow`：提交动态 DAG（`nodes` 通过 `dependsOn` 声明依赖）或高层协作模式（`pattern` 取 `dag` / `maker_checker` / `best_of_n` / `map_reduce`）。支持节点级 `workspaceMode`（`isolated` / `inherit` / `integrate` / `none`）、依赖提示词模板（`{{deps.<nodeId>.output}}`、`{{deps.<nodeId>.diffStat}}`、`{{deps.<nodeId>.changedFiles}}`、`{{deps.<nodeId>.diff}}` 与 `{{item.*}}`）、`onNodeError`（`continue_independent` / `fail_fast` / `pause_for_commander`）、工作流 `budget`（`maxTotalTokens`、`maxTotalCost`、`maxDurationMs`、`onExceed` 取 `pause` 或 `warn`），以及节点级 `timeoutMs`、`maxRetries`、`fallbackChain`、`priority` 和人工门禁节点。
+  - `wait_workflow`：事件驱动等待（`mode` 取 `any_event` 或 `all_done`，配合 `waitMs`），在待审批、门禁暂停、预算暂停、失败或完成时立即返回。
+  - `manage_workflow`：统一的运行时编排控制（`action` 支持 `status`、`add_nodes`、`approve_gate`、`retry_node`、`resume`、`pause`、`cancel`、`select_winner`、`spawn_conflict_resolver`、`prune_worktrees`）。
+  - `merge_workflow`：跨分支冲突矩阵预检（`dryRun: true`）与原子暂存合并（`dryRun: false`，`strategy` 取 `apply` 或 `merge_commit`，可选 `verifyCommand`）；发生冲突或校验失败时主工作区保持不变。
+- **调度池、容错与断点恢复**：全局 + 单 Agent 双层并发池（`maxConcurrentTasks`、`perAgentMaxConcurrency`）、优先级队列（返工与冲突解决节点以高优先级运行）以及滚动窗口 RPM 软退避排队。工作流失败节点会先在干净 Worktree 中重试，再按有序 `fallbackChain` 切换目标；超时、崩溃或硬配额拦截会自动故障切换，但**不会**在用户拒绝审批或显式取消后重试或回退。`workflows.json` 会在服务重启后保留已完成节点与 Worktree，并将中断的工作流暂停以等待 `manage_workflow({ workflowId, action: "resume" })`，`manage_workflow({ action: "prune_worktrees" })` 用于回收孤儿 Worktree。
+- **一体化 MCP App 控制面板**：通过 `open_commander_panel` 启动单文件自包含 HTML 面板（`dist/ui/commander.html`），可在侧边栏或辅助面板中切换指挥模式、调整默认权限、探测模型并审批或合并任务。面板还提供调度池状态栏、批量审批操作、带轻量 SVG DAG 拓扑的 Workflow 卡片、Best-of-N Arena 方案对比与胜者合并、冲突矩阵预检与原子合并、孤儿 Worktree 清理，以及「Agent 与模型」分页中的并发与回退链配置。
 
 ## 安装方法
 
@@ -222,12 +228,15 @@ npm run smoke:qoder
   - 配置**默认外部 Agent**（`defaultAgentId`）、**默认模型**（由 ACP 实时探测并按 Provider 分组）与**默认推理强度**。
   - 点击右上角 **刷新探测** 可重新检测本机可用外部 Agent 与模型列表。
   - 点击 **+ 注册外部 Agent** 可新增或编辑自定义 Agent，支持 **ACP (`JSON-RPC stdio`)** 与 **通用 CLI 子进程**（CLI 模式支持 `{{prompt}}`、`{{cwd}}`、`{{model}}`、`{{sessionId}}` 参数模板、`arg` / `stdin` 传参以及 `text` / `ndjson` 输出解析）。
+  - 配置调度与容错：全局并发上限（`maxConcurrentTasks`）、单 Agent 并发上限（`perAgentMaxConcurrency`）、RPM 软退避（`rpmBackoffEnabled`、`rpmBackoffMaxWaitMs`）、默认任务超时，以及按 Agent 配置的有序回退链（`fallbackChains`）。
 
 ### 3. 在对话中的典型工作流
 
 - **单任务委派**：在对话中直接提出开发、重构或测试需求（例如 `把某个模块的重构任务派发给 DSH，完成后审查它的 worktree diff`）。Antigravity 会先调用 `list_agents` 检查可用能力，再通过 `dispatch_task` 派发任务；耗时较长的任务会自动转为后台运行，并由 `wait_task` 接续等待结果（默认单次同步等待预算为 `120000` 毫秒）。
-- **多任务并行派发**：当需求可拆分为多个互不干扰的子模块时（例如 `使用 DSH 并行执行两个独立的子任务`），Antigravity 会通过 `waitMs: 0` 异步启动多个 Worker，各自在独立 Git Worktree 中运行，最后逐一审查并按顺序合并。
-- **高危操作审批**：当外部 Worker 触发受限或高危操作而暂停时，控制面板顶部和对话中均会展示操作摘要、风险等级与拦截原因。可在面板中点击 **允许一次** 或 **拒绝**，也可在对话中确认交由 Antigravity 调用 `resolve_approval`。
+- **多任务并行派发**：当需求可拆分为多个互不干扰的子模块时（例如 `使用 DSH 并行执行两个独立的子任务`），Antigravity 会通过 `waitMs: 0` 异步启动多个 Worker，各自在独立 Git Worktree 中运行，并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量收集结果，最后逐一审查并按顺序合并。
+- **多任务工作流编排**：当需求需要串并行依赖、互相审查、方案对比或按条目批量处理时（例如 `用 maker-checker 工作流修复认证重试逻辑并验证测试`、`让三个 Worker 分别实现缓存层，最后由我挑选胜者`，或 `运行一个 DAG：并行实现 API 与 UI，整合后停在人工门禁`），Antigravity 会通过 `dispatch_workflow` 提交对应模式，用 `wait_workflow` 事件驱动等待（遇到审批、门禁、预算暂停、失败或完成立即返回），再通过 `manage_workflow` 处理门禁、胜者选择或动态追加节点（`add_nodes`），最后用 `merge_workflow` 先做 `dryRun: true` 冲突矩阵预检，再以原子 `apply` 或 `merge_commit` 入库（可附带 `verifyCommand`）。
+- **工作流断点恢复与孤儿清理**：工作流状态持久化在插件数据目录的 `workflows.json` 中；服务重启后已完成节点及其 Worktree 会保留，中断的工作流被暂停。Antigravity 可用 `manage_workflow({ workflowId, action: "status" })` 查看断点并用 `manage_workflow({ workflowId, action: "resume" })` 续跑（不会重跑已完成分支）；残留的孤儿 Worktree 可用 `manage_workflow({ action: "prune_worktrees" })` 预览并清理。
+- **高危操作审批**：当外部 Worker 触发受限或高危操作而暂停时，控制面板顶部和对话中均会展示操作摘要、风险等级与拦截原因。可在面板中点击 **允许一次** 或 **拒绝**，也可在对话中确认交由 Antigravity 调用 `resolve_approval`。并行 Worker 同时暂停时支持按 `approvalIds` 批量或按 `workflowId` 整条工作流批量允许/拒绝。
 - **Diff 审查、同会话返工、合并与丢弃**：在 **运行看板** 分页（或通过对话指令）中：
   - 点击变更文件标签可在辅助面板打开对应文件，点击 **查看 Diff** 可打开统一 Diff 弹窗（`inspect_task_diff`）。
   - 若需继续微调，只需在对话中提出修改意见，Antigravity 会携带原任务的 `sessionId` 继续在同一个 Worktree 与上下文中返工。
@@ -235,18 +244,25 @@ npm run smoke:qoder
 
 ## MCP 工具一览
 
+服务端共暴露 15 个模型可见工具（11 个既有单任务工具 + 4 个工作流工具）；控制面板专用操作由仅应用可见的辅助工具提供。
+
 | 工具名 | 说明 |
 | --- | --- |
 | `list_agents` | 检查指挥模式状态、默认设置、当前任务与待审批项，并探测外部 Agent 及其可用模型/推理强度。 |
-| `dispatch_task` | 向外部 Agent 派发新任务（或传入 `sessionId` 继续原会话），支持 `waitMs: 0` 异步并行启动。 |
-| `wait_task` | 持续等待运行中或恢复中的任务完成，或在触发审批时返回 `waiting_approval`。 |
+| `get_usage_stats` | 只读查询用量、费用、速度/TTFT、实时 RPM/TPM、单 Agent 配额状态、按模型明细与 14 天趋势（`range`：`today` / `7d` / `30d` / `all`）。 |
+| `dispatch_task` | 向外部 Agent 派发新任务（或传入 `sessionId` 继续原会话），支持 `waitMs: 0` 异步并行启动，以及可选 `priority` 与 `timeoutMs`。 |
+| `wait_task` | 持续等待运行中或恢复中的任务完成，或在触发审批时返回 `waiting_approval`；也支持 `taskIds` 配合 `waitMode`（`any` 或 `all`）批量等待并行任务。 |
 | `get_task_status` | 查询指定任务或全部受管任务的最新状态及待审批请求。 |
 | `cancel_task` | 取消正在运行的任务。 |
-| `resolve_approval` | 对指定的待审批操作（`approvalId`）执行“允许一次（`allow`）”或“拒绝（`deny`）”。 |
+| `resolve_approval` | 对指定待审批操作执行“允许一次（`allow`）”或“拒绝（`deny`）”，支持单个 `approvalId`、批量 `approvalIds` 或按 `workflowId` 处理整条工作流。 |
 | `inspect_task_diff` | 查看任务产生的 `changedFiles` 列表及统一 Diff 预览。 |
 | `merge_task` | 将已完成 Worktree 任务的改动合并回主工作区（支持 `apply` 三路补丁或 `merge_commit`）。 |
 | `discard_task` | 丢弃指定任务在 Worktree 中的更改并清理临时分支与目录。 |
-| `open_commander_panel` | 打开 Agent Commander 交互式控制面板（可指定 `workers` 或 `agents` 分页）。 |
+| `open_commander_panel` | 打开 Agent Commander 交互式控制面板（可指定 `workers`、`agents` 或 `usage` 分页）。 |
+| `dispatch_workflow` | 提交动态 DAG 或协作模式（`dag`、`maker_checker`、`best_of_n`、`map_reduce`），支持 `dependsOn`、`workspaceMode`、`promptTemplate`、`onNodeError`、`budget`、人工门禁，以及节点级 `timeoutMs` / `maxRetries` / `fallbackChain` / `priority`。 |
+| `wait_workflow` | 事件驱动等待工作流（`mode` 取 `all_done` 或 `any_event`，配合 `waitMs`），在审批、门禁、预算暂停、失败或完成时返回。 |
+| `manage_workflow` | 工作流运行时控制：`status`、`add_nodes`、`approve_gate`、`retry_node`、`resume`、`pause`、`cancel`、`select_winner`、`spawn_conflict_resolver`、`prune_worktrees`。 |
+| `merge_workflow` | 冲突矩阵预检（`dryRun: true`）与原子暂存合并（`dryRun: false`，`apply` 或 `merge_commit`，可选 `verifyCommand`），将工作流改动安全合入主工作区。 |
 
 ## 项目结构
 

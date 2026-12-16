@@ -1,6 +1,6 @@
 # Agent Commander（Qoder / Qoder CN 插件）
 
-以总指挥官模式调度外部编码 Agent：Qoder 负责需求澄清、只读探索、任务拆解、Diff 审查与最终汇报，具体的编码、重构、调试、测试与命令执行通过 `commander` MCP 服务派发给 DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、OpenCode、Gemini CLI 等 Worker；配合分级权限审批与 Git Worktree 隔离，避免多个 Worker 互相覆盖工作区。
+以总指挥官模式调度外部编码 Agent：Qoder 负责需求澄清、只读探索、任务拆解、Diff 审查与最终汇报，具体的编码、重构、调试、测试与命令执行通过 `commander` MCP 服务派发给 DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、OpenCode、Gemini CLI 等 Worker；配合分级权限审批与 Git Worktree 隔离，避免多个 Worker 互相覆盖工作区。除单任务工具外，还支持多节点工作流编排（DAG、Maker-Checker、Best-of-N Arena、Map-Reduce）、并发调度队列、回退链、断点恢复与原子合并。
 
 ## 前置条件
 
@@ -69,7 +69,35 @@ qoderclicn plugins install ./dist/qoder-plugin
 - **指挥模式**（`commanderEnabled`）：开启后 Qoder 只做规划与审查，实现类工作交给 Worker。
 - **默认权限**：`read-only` / `workspace-write` / `full-access`；越界写入与高危命令会暂停为 `waiting_approval`，需要你确认“允许一次”或“拒绝”。
 - **Agent 与模型**：选择默认 Worker、模型与推理强度，刷新探测，或注册自定义 ACP（JSON-RPC stdio）/ CLI Agent。
-- **运行看板**：查看运行中的任务、变更文件、统一 Diff，并执行合并、同会话返工或丢弃。
+- **并发与回退配置**（「Agent 与模型」分页）：配置全局/单 Agent 并发池上限（`maxConcurrentTasks`、`perAgentMaxConcurrency`）、RPM 软退避（`rpmBackoffEnabled`、`rpmBackoffMaxWaitMs`）、默认任务超时，以及按 Agent 配置有序回退链（`fallbackChains`）。
+- **调度池状态栏**：实时查看全局与各 Agent 的运行/排队数量、排队原因（`global_limit` / `agent_limit` / `rpm_backoff`）及预计重试时间。
+- **批量审批**：并行 Worker 同时暂停时，可按任务或整个工作流批量执行“允许一次”或“拒绝”，并展示每个操作的风险摘要与原因。
+- **运行看板**：查看运行中的任务、变更文件、统一 Diff，并执行合并、同会话返工或丢弃；同时展示 Workflow 卡片与轻量 SVG DAG 拓扑、最佳候选对比（Best-of-N Arena）及胜者合并、跨分支冲突矩阵预检与原子合并、孤儿 Worktree 清理。
+- **用量与额度**（「用量与额度」分页）：查看用量 KPI、趋势、单 Agent 配额监控，编辑配额与计价，导出（JSON/CSV）或重置用量账本。
+
+## 多任务编排（Workflow）
+
+在保留全部 11 个既有单任务工具（100% 向后兼容）的基础上，新增 4 个模型可见工作流工具，共 15 个模型可见工具，并附带若干向后兼容的批量能力扩展：
+
+| 工具 | 说明 |
+| --- | --- |
+| `dispatch_workflow` | 提交动态 DAG 或高层协作模式：`pattern` 支持 `dag`（默认）、`maker_checker`、`best_of_n`、`map_reduce`。DAG 的 `nodes` 通过 `dependsOn` 声明依赖；`workspaceMode` 支持 `isolated` / `inherit` / `integrate` / `none`；`promptTemplate` 支持 `{{deps.<nodeId>.output}}`、`{{deps.<nodeId>.diffStat}}`、`{{deps.<nodeId>.changedFiles}}`、`{{deps.<nodeId>.diff}}` 以及 Map-Reduce 的 `{{item}}` / `{{item.*}}`；支持 `onNodeError`（`continue_independent` 默认 / `fail_fast` / `pause_for_commander`）、`budget`（`maxTotalTokens`、`maxTotalCost`、`maxDurationMs`、`onExceed` 取 `pause` 或 `warn`），以及节点级 `timeoutMs`、`maxRetries`、`fallbackChain`、`priority`。 |
+| `wait_workflow` | 事件驱动等待（`mode` 取 `any_event` 或 `all_done`，配合 `waitMs`）；在待审批、门禁等待、预算暂停、失败或完成时立即返回，无需轮询或重复提交。 |
+| `manage_workflow` | 统一的运行时编排控制，`action` 支持 `status`、`add_nodes`、`approve_gate`、`retry_node`、`resume`、`pause`、`cancel`、`select_winner`、`spawn_conflict_resolver`、`prune_worktrees`。 |
+| `merge_workflow` | 跨分支冲突矩阵预检（`dryRun: true`）与原子暂存合并（`dryRun: false`、`strategy` 取 `apply` 或 `merge_commit`、可选 `verifyCommand`）；发生冲突或校验失败时主工作区保持不变，暂存 Worktree 会保留以便排查，冲突场景还可调用 `spawn_conflict_resolver` 生成解决节点。 |
+
+**向后兼容的工具增强**：
+
+- `dispatch_task`：新增可选 `priority` 与 `timeoutMs`。
+- `wait_task`：除单个 `taskId` 外，也接受 `taskIds: string[]` 与 `waitMode: "any" | "all"` 批量等待并行派发任务。
+- `resolve_approval`：除单个 `approvalId` 外，也接受 `approvalIds: string[]` 或 `workflowId`，对并行 Worker 批量允许/拒绝。
+
+**调度、容错与断点恢复**：
+
+- **双层并发池与优先级队列**：全局 `maxConcurrentTasks`（默认 4）+ 单 Agent `perAgentMaxConcurrency`（未设置时默认 2）；高优先级任务先运行（返工 Maker 节点与冲突解决节点使用高优先级 10）；仅因 RPM 限制被拦截时按滚动窗口做软退避排队（`rpm_backoff`）而不是直接失败。
+- **干净 Worktree 重试与有序回退链**：节点失败后先按 `maxRetries` 重试同一目标，耗尽后按 `fallbackChain` 顺序切换目标；每次重试前都会把节点 Worktree 重置回干净基线。超时、进程崩溃或硬配额拦截会自动故障切换（硬配额直接跳过同 Agent 重试，切换其他 Agent）；但**用户拒绝审批（`approval_denied`）或显式取消（`cancelled`）不会重试或回退**。
+- **重启断点恢复**：工作流持久化在数据目录的 `workflows.json` 中；服务重启后已完成节点及其 Worktree 会保留，中断的工作流转为 `paused`，调用 `manage_workflow({ workflowId, action: "resume" })` 即可只重跑中断节点与受影响的后续节点，不会重跑已完成分支。
+- **孤儿 Worktree 回收**：调用 `manage_workflow({ action: "prune_worktrees", dryRun: true })` 预览孤儿目录，再去掉 `dryRun` 清理残留 Worktree 与 `agent-commander/*` 分支；活跃任务 Worktree、未合并/未丢弃的工作流节点 Worktree 与暂存 Worktree 不受影响。
 
 ## 文件位置
 
@@ -78,7 +106,7 @@ qoderclicn plugins install ./dist/qoder-plugin
 | 插件文件 | `<配置目录>/plugins/cache/local/agent-commander/<version>/` |
 | 安装注册表 | `<配置目录>/plugins/installed_plugins_v2.json` |
 | 启用开关 | `<配置目录>/settings.json` 的 `enabledPlugins` |
-| 持久化数据 | `<配置目录>/plugins/data/agent-commander/`（`QODER_PLUGIN_DATA` 优先） |
+| 持久化数据 | `<配置目录>/plugins/data/agent-commander/`（`QODER_PLUGIN_DATA` 优先）；包含任务、工作流 `workflows.json`、配置与用量账本 |
 
 Qoder 的配置目录是 `~/.qoder`，Qoder CN 是 `~/.qoder-cn`。
 
