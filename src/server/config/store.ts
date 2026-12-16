@@ -366,6 +366,7 @@ export class ConfigStore {
   readonly configPath: string;
   private settings: CommanderSettings;
   private writeQueue: Promise<void> = Promise.resolve();
+  private revision = 0;
 
   constructor(dataDir?: string) {
     this.dataDir = path.resolve(dataDir ?? resolveDefaultDataDir());
@@ -378,6 +379,7 @@ export class ConfigStore {
     if (!existsSync(this.configPath)) {
       this.settings = createDefaultSettings();
       await this.save();
+      this.revision += 1;
       return this.getSettings();
     }
 
@@ -404,11 +406,16 @@ export class ConfigStore {
       );
       this.settings = createDefaultSettings();
     }
+    this.revision += 1;
     return this.getSettings();
   }
 
   getSettings(): CommanderSettings {
     return structuredClone(this.settings);
+  }
+
+  getRevision(): number {
+    return this.revision;
   }
 
   getSchedulingSettings(): SchedulingSettings {
@@ -466,6 +473,7 @@ export class ConfigStore {
     }
 
     this.settings = next;
+    this.revision += 1;
     await this.save();
     return this.getSettings();
   }
@@ -494,6 +502,7 @@ export class ConfigStore {
       ...this.settings,
       agents,
     };
+    this.revision += 1;
     await this.save();
     return this.getSettings();
   }
@@ -526,6 +535,7 @@ export class ConfigStore {
       }
     }
     this.settings = next;
+    this.revision += 1;
     await this.save();
     return this.getSettings();
   }
@@ -540,6 +550,7 @@ export class ConfigStore {
       ...this.settings,
       quotas,
     };
+    this.revision += 1;
     await this.save();
     return this.getSettings();
   }
@@ -556,6 +567,7 @@ export class ConfigStore {
       }
     }
     this.settings = next;
+    this.revision += 1;
     await this.save();
     return this.getSettings();
   }

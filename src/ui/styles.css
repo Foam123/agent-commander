@@ -146,6 +146,10 @@ body {
   overflow-y: auto;
 }
 
+.ac-slot {
+  display: contents;
+}
+
 .ac-header {
   display: flex;
   flex-direction: column;
@@ -211,6 +215,27 @@ body {
   background: var(--ac-info-bg);
   color: var(--ac-info);
   border-color: var(--ac-info-border);
+}
+
+.ac-badge--probing {
+  animation: ac-probing-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ac-probing-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.55;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ac-badge--probing {
+    animation: none;
+  }
 }
 
 .ac-controls {

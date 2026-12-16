@@ -18,6 +18,9 @@ import type {
   ExternalAgentAdapter,
 } from './types.js';
 
+export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
+export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
+
 function resolvePermissionArgs(
   cliOptions: CliAdapterOptions,
   permission?: CliPermissionTier,
@@ -885,6 +888,7 @@ export class CliAdapter implements ExternalAgentAdapter {
   readonly config: AgentConfig;
   private readonly activeProcesses = new Map<string, ChildProcessWithoutNullStreams>();
   private readonly cancelledSessions = new Set<string>();
+  private cachedProbe: AdapterProbeResult | undefined;
 
   constructor(config: AgentConfig) {
     this.config = config;
@@ -894,9 +898,30 @@ export class CliAdapter implements ExternalAgentAdapter {
     return this.activeProcesses.size > 0;
   }
 
-  async probe(): Promise<AdapterProbeResult> {
+  hasFreshProbeCache(preferredModelOrNow?: string | number, now = Date.now()): boolean {
+    const timestamp = typeof preferredModelOrNow === 'number' ? preferredModelOrNow : now;
+    if (!this.cachedProbe) return false;
+    const ttl =
+      this.cachedProbe.installed && !this.cachedProbe.error
+        ? PROBE_CACHE_HEALTHY_TTL_MS
+        : PROBE_CACHE_NEGATIVE_TTL_MS;
+    return timestamp - this.cachedProbe.probedAt < ttl;
+  }
+
+  getCachedProbe(): AdapterProbeResult | undefined {
+    return this.cachedProbe;
+  }
+
+  async probe(_cwd?: string, force = false): Promise<AdapterProbeResult> {
+    const now = Date.now();
+    if (!force && this.hasFreshProbeCache(undefined, now) && this.cachedProbe) {
+      return {
+        ...this.cachedProbe,
+        connected: this.isConnected(),
+      };
+    }
     const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
-    return {
+    this.cachedProbe = {
       installed: detection.installed,
       resolvedExecutable: detection.resolvedExecutable,
       connected: this.isConnected(),
@@ -904,6 +929,7 @@ export class CliAdapter implements ExternalAgentAdapter {
       reasoningOptions: [],
       probedAt: Date.now(),
     };
+    return this.cachedProbe;
   }
 
   async runTurn(

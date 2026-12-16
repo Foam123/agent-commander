@@ -6,6 +6,7 @@ import type {
   AgentProtocol,
   AgentQuotaStatus,
   DashboardState,
+  DashboardStateUnchanged,
   DiffSummary,
   IsolationMode,
   ManageWorktreeInput,
@@ -92,6 +93,90 @@ interface TaskRuntime extends TaskMetricsRuntimeState {
 }
 
 const MAX_PERSISTED_TASKS = 50;
+const DASHBOARD_OUTPUT_TEXT_LIMIT = 4000;
+const DASHBOARD_TOOL_ACTIVITY_LIMIT = 8;
+const DASHBOARD_PROMPT_TEMPLATE_LIMIT = 2000;
+const DASHBOARD_NODE_OUTPUT_LIMIT = 3000;
+const DASHBOARD_NODE_VERIFY_OUTPUT_LIMIT = 3000;
+const DASHBOARD_GATE_PROMPT_LIMIT = 1600;
+const DASHBOARD_USAGE_TIME_BUCKET_MS = 15_000;
+
+function capText(value: string | undefined, limit: number): string | undefined {
+  if (value === undefined) return undefined;
+  return value.length > limit ? value.slice(0, limit) : value;
+}
+
+function buildSlimTask(task: TaskRecord): TaskRecord {
+  const slim = structuredClone(task);
+  const fullOutputLength = slim.outputText.length;
+  if (fullOutputLength > DASHBOARD_OUTPUT_TEXT_LIMIT) {
+    slim.outputText = slim.outputText.slice(0, DASHBOARD_OUTPUT_TEXT_LIMIT);
+    slim.outputTextTruncated = true;
+  }
+  slim.outputTextLength = fullOutputLength;
+  slim.toolActivities = slim.toolActivities
+    .slice(-DASHBOARD_TOOL_ACTIVITY_LIMIT)
+    .map((activity) => {
+      delete activity.rawInput;
+      return activity;
+    });
+  if (slim.diffSummary) {
+    slim.diffSummary = {
+      changedFiles: slim.diffSummary.changedFiles,
+      statText: slim.diffSummary.statText,
+      truncated: slim.diffSummary.truncated,
+      diffPreview: '',
+    };
+  }
+  return slim;
+}
+
+function buildSlimWorkflow(workflow: WorkflowRecord): WorkflowRecord {
+  const slim = structuredClone(workflow);
+  slim.nodes = slim.nodes.map((node) => {
+    if (node.diffSummary) {
+      node.diffSummary = {
+        ...node.diffSummary,
+        diffPreview: '',
+      };
+    }
+    if (node.promptTemplate !== undefined) {
+      node.promptTemplate = capText(node.promptTemplate, DASHBOARD_PROMPT_TEMPLATE_LIMIT) ?? '';
+    }
+    if (node.outputText !== undefined) {
+      node.outputText = capText(node.outputText, DASHBOARD_NODE_OUTPUT_LIMIT) ?? '';
+    }
+    if (node.verifyOutput !== undefined) {
+      node.verifyOutput = capText(node.verifyOutput, DASHBOARD_NODE_VERIFY_OUTPUT_LIMIT) ?? '';
+    }
+    if (node.gatePrompt !== undefined) {
+      node.gatePrompt = capText(node.gatePrompt, DASHBOARD_GATE_PROMPT_LIMIT) ?? '';
+    }
+    return node;
+  });
+  return slim;
+}
+
+export function slimTaskForDashboard(task: TaskRecord): TaskRecord {
+  return buildSlimTask(task);
+}
+
+export function slimWorkflowForDashboard(workflow: WorkflowRecord): WorkflowRecord {
+  return buildSlimWorkflow(workflow);
+}
+
+export interface DashboardStateOptions {
+  cwd?: string;
+  forceProbe?: boolean;
+  probeAgentIds?: string[];
+  backgroundProbe?: boolean;
+  usageRange?: UsageTimeRange;
+  includeUsage?: boolean;
+}
+
+export interface DashboardStateOrUnchangedOptions extends DashboardStateOptions {
+  knownVersion?: string;
+}
 
 export function clampWaitMs(waitMs: number | undefined, fallback: number): number {
   const raw = waitMs ?? fallback;
@@ -182,6 +267,8 @@ export class TaskManager {
   private readonly taskListeners = new Set<(task: TaskRecord) => void>();
   private workflowProvider?: () => WorkflowRecord[];
   private writeQueue: Promise<void> = Promise.resolve();
+  private stateRevision = 0;
+  private unsubscribeProbeUpdate?: () => void;
 
   constructor(
     private readonly configStore: ConfigStore,
@@ -207,6 +294,7 @@ export class TaskManager {
       getTaskRecord: (taskId) => this.runtimes.get(taskId)?.record,
       updateWorktreeAcrossTasks: (worktreePath, updater) => {
         const norm = normalizePathForCompare(worktreePath);
+        let updated = false;
         for (const rt of this.runtimes.values()) {
           if (
             rt.record.worktree &&
@@ -214,11 +302,16 @@ export class TaskManager {
           ) {
             updater(rt.record);
             rt.record.updatedAt = Date.now();
+            updated = true;
           }
         }
+        if (updated) this.touchState();
       },
       saveTasks: () => this.save(),
     });
+    if (typeof this.registry.onProbeUpdate === 'function') {
+      this.unsubscribeProbeUpdate = this.registry.onProbeUpdate(() => this.touchState());
+    }
   }
 
   async load(): Promise<void> {
@@ -263,6 +356,7 @@ export class TaskManager {
       }
     }
     await this.worktreeService.runStartupAutoPrune();
+    this.touchState();
   }
 
   listTasks(): TaskRecord[] {
@@ -288,34 +382,122 @@ export class TaskManager {
     return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  async getDashboardState(options?: {
-    cwd?: string;
-    forceProbe?: boolean;
-    usageRange?: UsageTimeRange;
-  }): Promise<DashboardState> {
+  slimTaskForDashboard(task: TaskRecord): TaskRecord {
+    return buildSlimTask(task);
+  }
+
+  slimWorkflowForDashboard(workflow: WorkflowRecord): WorkflowRecord {
+    return buildSlimWorkflow(workflow);
+  }
+
+  async getDashboardState(options?: DashboardStateOptions): Promise<DashboardState> {
+    const usageRange = options?.usageRange ?? 'today';
+    const includeUsage = options?.includeUsage ?? true;
     const agents = await this.registry.listRuntimeInfo({
       cwd: options?.cwd,
       forceProbe: options?.forceProbe,
+      agentIds: options?.probeAgentIds,
+      backgroundProbe: options?.backgroundProbe,
       probeDisabled: false,
     });
     const settings = this.configStore.getSettings();
+    const now = Date.now();
+    const quotaByAgent = new Map<string, AgentQuotaStatus>();
+    for (const agent of agents) {
+      quotaByAgent.set(
+        agent.id,
+        this.usageLedger.evaluateAgentQuota(agent.id, settings.quotas?.[agent.id], now),
+      );
+    }
     const enrichedAgents = agents.map((agent) => ({
       ...agent,
-      quotaStatus: this.usageLedger.evaluateAgentQuota(agent.id, settings.quotas?.[agent.id]),
+      quotaStatus: quotaByAgent.get(agent.id)!,
     }));
+    const tasks = [...this.runtimes.values()]
+      .sort((a, b) => b.record.createdAt - a.record.createdAt)
+      .map((rt) => this.slimTaskForDashboard(rt.record));
+    const pendingApprovals = this.listPendingApprovals();
+    const workflows = this.workflowProvider
+      ? this.workflowProvider().map((workflow) => this.slimWorkflowForDashboard(workflow))
+      : undefined;
+    const usageSummary = includeUsage
+      ? this.getUsageSummary(usageRange, undefined, quotaByAgent)
+      : undefined;
+    const scheduling = this.getSchedulingSnapshot();
+    const probingAgents = enrichedAgents.some((agent) => Boolean(agent.probing));
+    const hasQuotaTraffic = [...quotaByAgent.values()].some(
+      (quota) => quota.rpm > 0 || quota.tpm > 0,
+    );
+    const stateVersion = this.computeDashboardStateVersion({
+      probingAgents,
+      includeUsage,
+      usageRange,
+      workflows: workflows ?? [],
+      scheduling,
+      hasQuotaTraffic,
+      now,
+    });
     return {
       settings,
       agents: enrichedAgents,
-      tasks: this.listTasks(),
-      pendingApprovals: this.listPendingApprovals(),
-      usageSummary: this.getUsageSummary(options?.usageRange ?? 'today'),
+      tasks,
+      pendingApprovals,
+      ...(usageSummary !== undefined ? { usageSummary } : {}),
       serverTime: Date.now(),
-      scheduling: this.getSchedulingSnapshot(),
-      ...(this.workflowProvider ? { workflows: this.workflowProvider() } : {}),
+      scheduling,
+      stateVersion,
+      probingAgents,
+      ...(workflows !== undefined ? { workflows } : {}),
     };
   }
 
-  getUsageSummary(range: UsageTimeRange, agentId?: string): UsageDashboardSummary {
+  async getDashboardStateOrUnchanged(
+    options?: DashboardStateOrUnchangedOptions,
+  ): Promise<DashboardState | DashboardStateUnchanged> {
+    if (options?.knownVersion && !options.forceProbe) {
+      const includeUsage = options.includeUsage ?? true;
+      const usageRange = options.usageRange ?? 'today';
+      const agents = await this.registry.listRuntimeInfo({
+        cwd: options.cwd,
+        forceProbe: false,
+        agentIds: options.probeAgentIds,
+        backgroundProbe: true,
+        probeDisabled: false,
+      });
+      const now = Date.now();
+      const probingAgents = agents.some((agent) => Boolean(agent.probing));
+      const agentIds = new Set(agents.map((agent) => agent.id));
+      const hasQuotaTraffic = includeUsage
+        ? typeof this.usageLedger.hasQuotaTraffic === 'function'
+          ? this.usageLedger.hasQuotaTraffic(agentIds, now)
+          : false
+        : false;
+      const currentVersion = this.computeDashboardStateVersion({
+        probingAgents,
+        includeUsage,
+        usageRange,
+        workflows: this.workflowProvider?.() ?? [],
+        scheduling: this.getSchedulingSnapshot(),
+        hasQuotaTraffic,
+        now,
+      });
+      if (currentVersion === options.knownVersion) {
+        return {
+          unchanged: true,
+          stateVersion: currentVersion,
+          serverTime: Date.now(),
+          probingAgents: Boolean(this.registry.isProbing?.()),
+        };
+      }
+    }
+    return await this.getDashboardState(options);
+  }
+
+  getUsageSummary(
+    range: UsageTimeRange,
+    agentId?: string,
+    precomputedQuotaByAgent?: ReadonlyMap<string, AgentQuotaStatus>,
+  ): UsageDashboardSummary {
     const settings = this.configStore.getSettings();
     const activeTasksByAgent = new Map<string, number>();
     for (const runtime of this.runtimes.values()) {
@@ -331,7 +513,42 @@ export class TaskManager {
       activeTasksByAgent,
       quotas: settings.quotas,
       ...(agentId ? { agentId } : {}),
+      ...(precomputedQuotaByAgent ? { precomputedQuotaByAgent } : {}),
     });
+  }
+
+  private touchState(): void {
+    this.stateRevision += 1;
+  }
+
+  private computeDashboardStateVersion(input: {
+    probingAgents: boolean;
+    includeUsage: boolean;
+    usageRange: UsageTimeRange;
+    workflows: WorkflowRecord[];
+    scheduling: SchedulingSnapshot;
+    hasQuotaTraffic: boolean;
+    now: number;
+  }): string {
+    const workflowSummary = [...input.workflows]
+      .sort((a, b) => a.workflowId.localeCompare(b.workflowId))
+      .map((workflow) => `${workflow.workflowId}:${workflow.updatedAt}:${workflow.status}`)
+      .join(',');
+    const includeTimeBucket = input.includeUsage && input.hasQuotaTraffic;
+    const timeBucket = includeTimeBucket
+      ? String(Math.floor(input.now / DASHBOARD_USAGE_TIME_BUCKET_MS))
+      : '-';
+    return [
+      this.stateRevision,
+      this.configStore.getRevision?.() ?? 0,
+      this.registry.getProbeRevision?.() ?? 0,
+      this.usageLedger.getRevision?.() ?? 0,
+      input.probingAgents ? 1 : 0,
+      workflowSummary,
+      `${input.scheduling.runningGlobal}:${input.scheduling.queuedCount}`,
+      input.includeUsage ? input.usageRange : 'no-usage',
+      timeBucket,
+    ].join('|');
   }
 
   getAgentQuotaStatus(agentId: string): AgentQuotaStatus {
@@ -340,11 +557,14 @@ export class TaskManager {
   }
 
   dispose(): void {
+    this.unsubscribeProbeUpdate?.();
+    this.unsubscribeProbeUpdate = undefined;
     this.scheduler.dispose();
   }
 
   attachWorkflowProvider(provider: () => WorkflowRecord[]): void {
     this.workflowProvider = provider;
+    this.touchState();
   }
 
   getSchedulingSnapshot(): SchedulingSnapshot {
@@ -370,11 +590,13 @@ export class TaskManager {
     return active;
   }
 
-  resetUsageLedger(options?: {
+  async resetUsageLedger(options?: {
     agentId?: string;
     beforeTimestamp?: number;
   }): Promise<{ removed: number; remaining: number }> {
-    return this.usageLedger.reset(options);
+    const result = await this.usageLedger.reset(options);
+    this.touchState();
+    return result;
   }
 
   exportUsageLedger(
@@ -510,6 +732,7 @@ export class TaskManager {
     };
     this.runtimes.set(taskId, runtime);
     this.trimOldHistory();
+    this.touchState();
     await this.save();
 
     const enqueuePromise = this.scheduler.enqueue({
@@ -523,6 +746,7 @@ export class TaskManager {
         runtime.startedAt = Date.now();
         record.updatedAt = runtime.startedAt;
         this.usageLedger.recordRequestStart(agentId, runtime.startedAt, taskId);
+        this.touchState();
         this.notifyWaiters(runtime);
       },
       run: async () => {
@@ -539,6 +763,7 @@ export class TaskManager {
       record.updatedAt = record.completedAt;
       delete record.queuePosition;
       delete record.queueReason;
+      this.touchState();
       await this.finalizeRuntime(runtime);
       await this.save();
       this.notifyWaiters(runtime);
@@ -585,6 +810,7 @@ export class TaskManager {
         const timedOutAt = Date.now();
         rec.completedAt = rec.completedAt ?? timedOutAt;
         rec.updatedAt = timedOutAt;
+        this.touchState();
         this.notifyWaiters(runtime);
         void this.save();
       }, rec.timeoutMs);
@@ -600,6 +826,7 @@ export class TaskManager {
       }
       runtime.lastStreamAt = chunkAt;
       runtime.outputChars += chunk.length;
+      this.touchState();
     };
 
     try {
@@ -616,6 +843,7 @@ export class TaskManager {
           onSessionCreated: (sid) => {
             rec.sessionId = sid;
             rec.updatedAt = Date.now();
+            this.touchState();
             void this.save();
           },
           onText: (chunk) => {
@@ -624,6 +852,7 @@ export class TaskManager {
               rec.outputText += chunk;
             }
             rec.updatedAt = Date.now();
+            this.touchState();
           },
           onThought: (chunk) => {
             trackStreamChunk(chunk);
@@ -632,6 +861,7 @@ export class TaskManager {
               rec.thoughtSummary = current + chunk;
             }
             rec.updatedAt = Date.now();
+            this.touchState();
           },
           onToolCall: (activity) => {
             rec.toolActivities.push(activity);
@@ -639,6 +869,7 @@ export class TaskManager {
               rec.toolActivities.shift();
             }
             rec.updatedAt = Date.now();
+            this.touchState();
           },
           onToolResult: (callId, status, preview) => {
             const found = [...rec.toolActivities].reverse().find((a) => a.callId === callId);
@@ -648,14 +879,17 @@ export class TaskManager {
               if (preview) found.outputPreview = preview;
             }
             rec.updatedAt = Date.now();
+            this.touchState();
           },
           onUsage: (usage) => {
             rec.usage = usage;
             rec.updatedAt = Date.now();
+            this.touchState();
           },
           onConfigOptions: (_models, currentModel, _reasoning, currentEffort) => {
             if (currentModel) rec.model = currentModel;
             if (currentEffort !== undefined) rec.reasoningEffort = currentEffort;
+            this.touchState();
           },
           onPermissionRequest: async (permReq, signal) => {
             const evaluation = evaluatePermission({
@@ -696,6 +930,7 @@ export class TaskManager {
               runtime.approvalPauseStartedAt = Date.now();
             }
             rec.updatedAt = Date.now();
+            this.touchState();
 
             let resolvePromise!: (decision: 'allow' | 'deny' | 'cancelled') => void;
             const decisionPromise = new Promise<'allow' | 'deny' | 'cancelled'>((res) => {
@@ -719,6 +954,7 @@ export class TaskManager {
                 if (rec.pendingApprovals.length === 0) {
                   this.closeApprovalWait(runtime);
                 }
+                this.touchState();
                 entry.resolve('cancelled');
               }
             };
@@ -732,6 +968,7 @@ export class TaskManager {
               if (activity) {
                 activity.status = outcome === 'allow' ? 'in_progress' : 'failed';
               }
+              this.touchState();
               return outcome;
             } finally {
               signal.removeEventListener('abort', onAbort);
@@ -772,6 +1009,7 @@ export class TaskManager {
       }
       rec.completedAt = Date.now();
       rec.updatedAt = Date.now();
+      this.touchState();
     } catch (error) {
       if (!timedOut && rec.status !== 'cancelled') {
         rec.status = 'failed';
@@ -779,6 +1017,7 @@ export class TaskManager {
       }
       rec.completedAt = Date.now();
       rec.updatedAt = Date.now();
+      this.touchState();
     } finally {
       if (timeoutHandle !== undefined) {
         clearTimeout(timeoutHandle);
@@ -793,6 +1032,7 @@ export class TaskManager {
       }
       rec.pendingApprovals = [];
       this.closeApprovalWait(runtime);
+      this.touchState();
       await this.finalizeRuntime(runtime, apiDurationMs);
       await this.save();
       this.notifyWaiters(runtime);
@@ -818,6 +1058,7 @@ export class TaskManager {
     runtime.finalized = true;
     const rec = runtime.record;
     rec.metrics = computeTaskMetrics(runtime, Date.now(), apiDurationMs ?? rec.metrics?.apiDurationMs);
+    this.touchState();
     try {
       const settings = this.configStore.getSettings();
       const entry = await this.usageLedger.recordTask(
@@ -831,6 +1072,7 @@ export class TaskManager {
           currency: entry.costCurrency ?? 'USD',
           ...(entry.costEstimated ? { estimated: true } : {}),
         };
+        this.touchState();
       }
     } catch (error) {
       process.stderr.write(
@@ -978,6 +1220,7 @@ export class TaskManager {
           this.closeApprovalWait(runtime);
         }
         runtime.record.updatedAt = Date.now();
+        this.touchState();
         entry.resolve(decision);
         await this.save();
         this.notifyWaiters(runtime);
@@ -1065,6 +1308,7 @@ export class TaskManager {
     }
     rec.pendingApprovals = [];
     rec.completedAt = rec.completedAt ?? cancelledAt;
+    this.touchState();
 
     if (rec.sessionId) {
       try {
@@ -1096,6 +1340,7 @@ export class TaskManager {
         ...diff,
         diffPreview: diff.diffPreview.slice(0, 16000),
       };
+      this.touchState();
       await this.save();
     }
     return {
@@ -1126,6 +1371,7 @@ export class TaskManager {
     }
 
     rec.updatedAt = Date.now();
+    this.touchState();
     await this.save();
 
     return {
@@ -1156,12 +1402,17 @@ export class TaskManager {
 
     await this.worktreeService.discardTask(rec);
     rec.updatedAt = Date.now();
+    this.touchState();
     await this.save();
     return structuredClone(rec);
   }
 
   async manageWorktree(input: ManageWorktreeInput): Promise<ManageWorktreeResult> {
-    return await this.worktreeService.manageWorktree(input);
+    const result = await this.worktreeService.manageWorktree(input);
+    if (input.action === 'sync' || input.action === 'prune') {
+      this.touchState();
+    }
+    return result;
   }
 
   private notifyWaiters(runtime: TaskRuntime): void {
@@ -1180,16 +1431,29 @@ export class TaskManager {
 
   private syncQueuePositions(snapshot: SchedulingSnapshot): void {
     const queued = new Map(snapshot.queuedTasks.map((item) => [item.taskId, item]));
+    let changed = false;
     for (const runtime of this.runtimes.values()) {
       const rec = runtime.record;
       const queuedTask = queued.get(rec.taskId);
       if (queuedTask) {
-        rec.queuePosition = queuedTask.position;
-        rec.queueReason = queuedTask.reason;
+        if (rec.queuePosition !== queuedTask.position || rec.queueReason !== queuedTask.reason) {
+          rec.queuePosition = queuedTask.position;
+          rec.queueReason = queuedTask.reason;
+          changed = true;
+        }
       } else {
-        if (rec.queuePosition !== undefined) delete rec.queuePosition;
-        if (rec.queueReason !== undefined) delete rec.queueReason;
+        if (rec.queuePosition !== undefined) {
+          delete rec.queuePosition;
+          changed = true;
+        }
+        if (rec.queueReason !== undefined) {
+          delete rec.queueReason;
+          changed = true;
+        }
       }
+    }
+    if (changed) {
+      this.touchState();
     }
   }
 

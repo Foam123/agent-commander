@@ -78,6 +78,7 @@ export interface AgentRuntimeInfo {
   currentReasoningEffort?: string;
   lastProbeAt?: number;
   probeError?: string;
+  probing?: boolean;
   quotaStatus?: AgentQuotaStatus;
 }
 
@@ -346,6 +347,8 @@ export interface TaskRecord {
   status: TaskStatus;
   stopReason?: string;
   outputText: string;
+  outputTextLength?: number;
+  outputTextTruncated?: boolean;
   thoughtSummary?: string;
   error?: string;
   toolActivities: ToolActivity[];
@@ -377,8 +380,17 @@ export interface DashboardState {
   usageSummary?: UsageDashboardSummary;
   worktrees?: ManagedWorktreeSummary[];
   serverTime: number;
+  stateVersion?: string;
+  probingAgents?: boolean;
   scheduling?: SchedulingSnapshot;
   workflows?: WorkflowRecord[];
+}
+
+export interface DashboardStateUnchanged {
+  unchanged: true;
+  stateVersion: string;
+  serverTime: number;
+  probingAgents?: boolean;
 }
 
 export interface FallbackTarget {

@@ -79,6 +79,8 @@ export interface ExternalAgentAdapter {
   readonly config: AgentConfig;
   isConnected(): boolean;
   probe(cwd?: string, force?: boolean, preferredModel?: string): Promise<AdapterProbeResult>;
+  hasFreshProbeCache?(preferredModel?: string): boolean;
+  getCachedProbe?(): AdapterProbeResult | undefined;
   runTurn(request: AdapterTurnRequest, callbacks: AdapterTurnCallbacks): Promise<AdapterTurnResult>;
   cancel(sessionId: string): Promise<void>;
   closeSession(sessionId: string): Promise<void>;

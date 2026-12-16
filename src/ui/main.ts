@@ -4,7 +4,6 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
-import { z } from 'zod';
 import type {
   AgentConfig,
   AgentQuotaStatus,
@@ -30,9 +29,15 @@ import {
   renderTaskFilterToggle,
   renderWorkflowsSection,
 } from './workflows-view.js';
+import { computePollDelayMs, patchElementHtml } from './dom-patch.js';
 
-const ToggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
-const EmptyOrErrorSchema = z.object({ isError: z.boolean().optional() }).passthrough();
+// Matches @modelcontextprotocol/sdk's zod-compat.js: a non-Zod-v4 schema only needs safeParse().
+const passthroughErrorSchema = {
+  safeParse(data: unknown) {
+    const obj = data && typeof data === 'object' ? (data as { isError?: boolean }) : {};
+    return { success: true as const, data: obj };
+  },
+} as unknown as Parameters<typeof app.request>[1];
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
@@ -59,6 +64,46 @@ let hostContext: McpUiHostContext | undefined;
 let closed = false;
 let selectedWorkflowNode: { workflowId: string; nodeId: string } | undefined;
 let showAllWorkflowTasks = false;
+let serverTimeOffsetMs = 0;
+let loadedUsageVersion: string | undefined;
+let elapsedTimer: number | undefined;
+let sizeReportRaf: number | undefined;
+let resizeTimer: number | undefined;
+let lastReportedHeight = 0;
+let usageFetchInFlight = false;
+let standalonePreview = false;
+
+interface ShellSlots {
+  header: HTMLElement;
+  toast: HTMLElement;
+  approvals: HTMLElement;
+  tabs: HTMLElement;
+  main: HTMLElement;
+  diffModal: HTMLElement;
+  exportModal: HTMLElement;
+}
+
+let shellSlots: ShellSlots | undefined;
+
+const CONNECTING_HTML = `<div class="ac-shell"><div class="ac-empty">正在连接 Agent Commander 服务...</div></div>`;
+
+const SHELL_SKELETON_HTML = `
+  <div class="ac-shell">
+    <div id="ac-header-slot" class="ac-slot"></div>
+    <div id="ac-toast-slot" class="ac-slot"></div>
+    <div id="ac-approvals-slot" class="ac-slot"></div>
+    <div id="ac-tabs-slot" class="ac-slot"></div>
+    <div id="ac-main-slot" class="ac-slot"></div>
+  </div>
+  <div id="ac-diff-modal-slot" class="ac-slot"></div>
+  <div id="ac-export-modal-slot" class="ac-slot"></div>
+`;
+
+const PERMISSION_TIERS: Array<{ id: PermissionTier; label: string }> = [
+  { id: 'read-only', label: '只读' },
+  { id: 'workspace-write', label: '工作区写入' },
+  { id: 'full-access', label: '完全权限' },
+];
 
 function toFileUri(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
@@ -324,13 +369,46 @@ function applyPayload(structured: unknown): void {
   if (closed) return;
   if (!structured || typeof structured !== 'object') return;
   const obj = structured as Record<string, unknown>;
-  if (obj.state && typeof obj.state === 'object') {
-    currentState = obj.state as DashboardState;
-  } else if (obj.settings && obj.agents && obj.tasks) {
-    currentState = obj as unknown as DashboardState;
+
+  if (obj.unchanged === true) {
+    const serverTime = typeof obj.serverTime === 'number' ? obj.serverTime : undefined;
+    if (serverTime !== undefined) {
+      serverTimeOffsetMs = serverTime - Date.now();
+      if (currentState) currentState.serverTime = serverTime;
+    }
+    if (currentState && typeof obj.probingAgents === 'boolean') {
+      currentState.probingAgents = obj.probingAgents;
+    }
+    if (currentState && typeof obj.stateVersion === 'string') {
+      currentState.stateVersion = obj.stateVersion;
+    }
+    schedulePolling();
+    return;
   }
+
+  let nextState: DashboardState | undefined;
+  if (obj.state && typeof obj.state === 'object') {
+    nextState = obj.state as DashboardState;
+  } else if (obj.settings && obj.agents && obj.tasks) {
+    nextState = obj as unknown as DashboardState;
+  }
+  if (nextState) {
+    if (typeof nextState.serverTime === 'number') {
+      serverTimeOffsetMs = nextState.serverTime - Date.now();
+    }
+    if (nextState.usageSummary) {
+      loadedUsageVersion = nextState.stateVersion;
+    } else if (activeTab !== 'usage' && currentState?.usageSummary) {
+      // Keep the last usage snapshot as a stale preview until the usage tab asks for fresh data.
+      nextState.usageSummary = currentState.usageSummary;
+    }
+    currentState = nextState;
+  }
+
+  let switchedToUsage = false;
   if (obj.initialTab === 'usage') {
     activeTab = 'usage';
+    switchedToUsage = true;
     const summary = currentState?.usageSummary;
     if (summary && ['today', '7d', '30d', 'all'].includes(summary.range)) {
       usageRange = summary.range;
@@ -340,43 +418,168 @@ function applyPayload(structured: unknown): void {
   }
   schedulePolling();
   render();
+  if (switchedToUsage && needsUsageFetch()) {
+    void fetchUsageForCurrentTab();
+  }
 }
 
 async function applyMutationState(sc: Record<string, unknown> | undefined): Promise<void> {
   if (!sc) return;
   applyPayload(sc);
+  if (activeTab !== 'usage') return;
   const stateObj = (
     sc.state && typeof sc.state === 'object' ? sc.state : sc
   ) as { usageSummary?: UsageDashboardSummary };
   const summary = stateObj.usageSummary;
-  if (summary && summary.range !== usageRange) {
-    const fresh = await callServer('app_get_state', { usageRange });
+  if (summary?.range !== usageRange) {
+    const fresh = await callServer('app_get_state', { usageRange, includeUsage: true });
     if (fresh) applyPayload(fresh);
   }
 }
 
-function schedulePolling(): void {
-  if (closed) return;
-  if (pollTimer !== undefined) {
-    window.clearTimeout(pollTimer);
-    pollTimer = undefined;
+function usageQueryArgs(): { usageRange: UsageTimeRange; includeUsage: boolean } {
+  return { usageRange, includeUsage: activeTab === 'usage' };
+}
+
+function needsUsageFetch(): boolean {
+  if (!currentState) return true;
+  if (!currentState.usageSummary) return true;
+  if (currentState.usageSummary.range !== usageRange) return true;
+  return loadedUsageVersion !== currentState.stateVersion;
+}
+
+async function fetchUsageForCurrentTab(): Promise<void> {
+  if (closed || usageFetchInFlight) return;
+  usageFetchInFlight = true;
+  try {
+    const sc = await callServer('app_get_state', { usageRange, includeUsage: true });
+    if (sc) applyPayload(sc);
+  } catch {
+    // Background prefetch only; polling or a manual action will retry.
+  } finally {
+    usageFetchInFlight = false;
   }
-  const hasActiveTask = currentState?.tasks.some(
+}
+
+function hasActiveWork(): boolean {
+  if (!currentState) return false;
+  const hasActiveTask = currentState.tasks.some(
     (t) => t.status === 'running' || t.status === 'waiting_approval',
   );
-  const hasActiveWorkflow = currentState?.workflows?.some(
+  const hasActiveWorkflow = currentState.workflows?.some(
     (w) =>
       w.status === 'running' ||
       w.status === 'waiting_approval' ||
       w.status === 'waiting_gate',
   );
-  const hasQueuedTasks = (currentState?.scheduling?.queuedCount ?? 0) > 0;
-  if (!hasActiveTask && !hasActiveWorkflow && !hasQueuedTasks) return;
+  const hasQueuedTasks =
+    (currentState.scheduling?.queuedCount ?? 0) > 0 ||
+    currentState.tasks.some((t) => t.status === 'queued');
+  return Boolean(hasActiveTask || hasActiveWorkflow || hasQueuedTasks);
+}
 
+function hasLiveTimedWork(): boolean {
+  if (!currentState) return false;
+  if (currentState.tasks.some((task) => task.completedAt === undefined)) return true;
+  return Boolean(
+    currentState.workflows?.some(
+      (workflow) =>
+        workflow.completedAt === undefined &&
+        (workflow.status === 'running' ||
+          workflow.status === 'waiting_approval' ||
+          workflow.status === 'waiting_gate'),
+    ),
+  );
+}
+
+function updateElapsedTickers(): void {
+  if (closed || document.hidden) return;
+  const nodes = document.querySelectorAll<HTMLElement>('[data-elapsed-start]');
+  if (nodes.length === 0) return;
+  const now = Date.now() + serverTimeOffsetMs;
+  for (const node of Array.from(nodes)) {
+    const startRaw = node.getAttribute('data-elapsed-start');
+    if (!startRaw) continue;
+    const start = Number(startRaw);
+    if (!Number.isFinite(start)) continue;
+    const nextText = formatDuration(Math.max(0, now - start));
+    const first = node.firstChild;
+    if (first && first.nodeType === 3) {
+      if (first.nodeValue !== nextText) first.nodeValue = nextText;
+    } else if (node.textContent !== nextText) {
+      node.textContent = nextText;
+    }
+  }
+}
+
+function stopElapsedTicker(): void {
+  if (elapsedTimer !== undefined) {
+    window.clearInterval(elapsedTimer);
+    elapsedTimer = undefined;
+  }
+}
+
+function syncElapsedTicker(): void {
+  if (
+    closed ||
+    document.hidden ||
+    !hasLiveTimedWork() ||
+    !document.querySelector('[data-elapsed-start]')
+  ) {
+    stopElapsedTicker();
+    return;
+  }
+  if (elapsedTimer !== undefined) return;
+  updateElapsedTickers();
+  elapsedTimer = window.setInterval(() => {
+    if (
+      closed ||
+      document.hidden ||
+      !hasLiveTimedWork() ||
+      !document.querySelector('[data-elapsed-start]')
+    ) {
+      stopElapsedTicker();
+      return;
+    }
+    updateElapsedTickers();
+  }, 1000);
+}
+
+function schedulePolling(): void {
+  if (closed || !currentState) return;
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer);
+    pollTimer = undefined;
+  }
+  const probingAgents = Boolean(
+    currentState.probingAgents || currentState.agents.some((agent) => agent.probing),
+  );
+  const delayMs = computePollDelayMs({
+    hidden: document.hidden,
+    probingAgents,
+    hasActiveWork: hasActiveWork(),
+  });
+  if (delayMs === undefined) return;
   pollTimer = window.setTimeout(() => {
     pollTimer = undefined;
     void refreshState(false);
-  }, 2000);
+  }, delayMs);
+}
+
+function handleVisibilityChange(): void {
+  if (closed || standalonePreview) return;
+  if (document.hidden) {
+    if (pollTimer !== undefined) {
+      window.clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+    stopElapsedTicker();
+    return;
+  }
+  syncElapsedTicker();
+  if (currentState) {
+    void refreshState(false);
+  }
 }
 
 async function callServer(name: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
@@ -414,15 +617,26 @@ async function refreshState(forceProbe = false): Promise<void> {
   }
   inFlightPoll = true;
   try {
-    const tool = forceProbe ? 'app_refresh_agents' : 'app_get_state';
-    const sc = await callServer(tool, { usageRange });
-    if (sc && !busyAction) applyPayload(sc);
+    if (forceProbe) {
+      const sc = await callServer('app_refresh_agents', { ...usageQueryArgs() });
+      if (sc) applyPayload(sc);
+    } else {
+      const args: Record<string, unknown> = {
+        ...usageQueryArgs(),
+        ...(currentState?.stateVersion ? { knownVersion: currentState.stateVersion } : {}),
+      };
+      const sc = await callServer('app_get_state', args);
+      if (sc && !busyAction) applyPayload(sc);
+    }
   } catch (err) {
     if (forceProbe) {
       setToast(err instanceof Error ? err.message : String(err), true);
     }
   } finally {
     inFlightPoll = false;
+    if (!closed && pollTimer === undefined && currentState) {
+      schedulePolling();
+    }
   }
 }
 
@@ -454,7 +668,7 @@ async function openFileInPane(absPath: string): Promise<void> {
           method: 'qoder/files/open',
           params: { path: normalizeFsPath(absPath) },
         } as unknown as Parameters<typeof app.request>[0],
-        EmptyOrErrorSchema,
+        passthroughErrorSchema,
       );
       if (!res?.isError) return;
     } catch {
@@ -468,7 +682,7 @@ async function openFileInPane(absPath: string): Promise<void> {
         method: 'com.google.antigravity/toggle-aux-pane',
         params: { tabType: 'fileView', uri: toFileUri(absPath) },
       } as unknown as Parameters<typeof app.request>[0],
-      ToggleAuxPaneSchema,
+      passthroughErrorSchema,
     );
     if (!res?.isError) return;
   } catch {
@@ -486,7 +700,7 @@ function renderPendingApprovals(approvals: PendingApproval[]): string {
       ${approvals
         .map(
           (apr) => `
-        <div class="ac-approval-card">
+        <div class="ac-approval-card" data-key="apr:${escapeHtml(apr.approvalId)}">
           <div class="ac-approval-head">
             <div>
               <span class="ac-badge ac-badge--danger">待审批 · ${escapeHtml(apr.riskLevel.toUpperCase())}</span>
@@ -502,7 +716,7 @@ function renderPendingApprovals(approvals: PendingApproval[]): string {
           <div class="ac-muted">${escapeHtml(apr.reason)}</div>
           ${
             apr.rawInput !== undefined
-              ? `<details><summary class="ac-muted" style="cursor:pointer;">查看原始参数</summary><pre class="ac-pre">${escapeHtml(JSON.stringify(apr.rawInput, null, 2))}</pre></details>`
+              ? `<details data-preserve-open data-key="apr-raw:${escapeHtml(apr.approvalId)}"><summary class="ac-muted" style="cursor:pointer;">查看原始参数</summary><pre class="ac-pre">${escapeHtml(JSON.stringify(apr.rawInput, null, 2))}</pre></details>`
               : ''
           }
         </div>
@@ -515,6 +729,11 @@ function renderPendingApprovals(approvals: PendingApproval[]): string {
 
 function renderTaskCard(task: TaskRecord, now: number): string {
   const duration = formatDuration((task.completedAt ?? now) - task.createdAt);
+  const durationHtml =
+    task.completedAt === undefined
+      ? `<span data-elapsed-start="${task.createdAt}">${escapeHtml(duration)}</span>`
+      : escapeHtml(duration);
+  const outputLen = task.outputTextLength ?? task.outputText.length;
   const canStop = task.status === 'running' || task.status === 'waiting_approval';
   const canWorktreeAct = Boolean(task.worktree) && (task.worktreeState === 'active' || task.worktreeState === 'conflict') && !canStop;
   const basePath = task.worktree?.worktreePath ?? task.effectiveCwd;
@@ -522,7 +741,7 @@ function renderTaskCard(task: TaskRecord, now: number): string {
   const recentTools = task.toolActivities.slice(-5);
 
   return `
-    <article class="ac-card">
+    <article class="ac-card" data-key="task:${escapeHtml(task.taskId)}">
       <div class="ac-card-row">
         <div>
           <span class="${statusBadgeClass(task.status)}">${statusLabel(task.status)}</span>
@@ -532,7 +751,7 @@ function renderTaskCard(task: TaskRecord, now: number): string {
           ${renderTaskBadges(task)}
         </div>
         <div class="ac-muted ac-mono">
-          ${escapeHtml(task.taskId)} · ${duration}
+          ${escapeHtml(task.taskId)} · ${durationHtml}
         </div>
       </div>
 
@@ -583,8 +802,8 @@ function renderTaskCard(task: TaskRecord, now: number): string {
 
       ${
         task.outputText
-          ? `<details ${task.status === 'completed' ? '' : ''}>
-              <summary class="ac-muted" style="cursor:pointer;">查看输出摘要 (${task.outputText.length} 字符)</summary>
+          ? `<details data-preserve-open data-key="task-out:${escapeHtml(task.taskId)}">
+              <summary class="ac-muted" style="cursor:pointer;">查看输出摘要 (${outputLen} 字符)</summary>
               <pre class="ac-pre">${escapeHtml(task.outputText.slice(0, 4000))}</pre>
             </details>`
           : ''
@@ -763,6 +982,7 @@ function renderAgentsTab(state: DashboardState): string {
   const defaultAgent = agents.find((a) => a.id === settings.defaultAgentId);
   const models = defaultAgent?.models ?? [];
   const reasoningOpts = defaultAgent?.reasoningOptions ?? [];
+  const probingDefaultAgent = Boolean(defaultAgent?.probing && models.length === 0);
   const editingAgent = editingAgentId
     ? settings.agents.find((a) => a.id === editingAgentId)
     : undefined;
@@ -789,7 +1009,7 @@ function renderAgentsTab(state: DashboardState): string {
           <div class="ac-field">
             <label class="ac-label">默认模型 (由 ACP 实时读取)</label>
             <select class="ac-select" id="select-default-model" ${busyAction || models.length === 0 ? 'disabled' : ''}>
-              <option value="">跟随目标 Agent 默认模型</option>
+              ${probingDefaultAgent ? '<option value="">正在探测可用模型…</option>' : '<option value="">跟随目标 Agent 默认模型</option>'}
               ${renderGroupedModelOptions(models, settings.defaultModel)}
             </select>
           </div>
@@ -822,12 +1042,13 @@ function renderAgentsTab(state: DashboardState): string {
           const badgeText = !a.installed ? '未安装' : a.connected ? 'ACP 已连接' : '已就绪';
           const providers = [...new Set(a.models.map((m) => m.provider).filter(Boolean))] as string[];
           return `
-          <div class="ac-card">
+          <div class="ac-card" data-key="agent:${escapeHtml(a.id)}">
             <div class="ac-card-row">
               <div>
                 <strong>${escapeHtml(a.name)}</strong>
                 <span class="ac-badge" style="margin-left:5px;">${escapeHtml(a.protocol.toUpperCase())}</span>
                 <span class="${badgeClass}" style="margin-left:4px;">${badgeText}</span>
+                ${a.probing ? '<span class="ac-badge ac-badge--info ac-badge--probing" style="margin-left:4px;">探测中…</span>' : ''}
                 ${a.models.length > 0 ? `<span class="ac-badge" style="margin-left:4px;">${a.models.length} 模型</span>` : ''}
                 ${providers.map((p) => `<span class="ac-badge ac-badge--info" style="margin-left:4px;">${escapeHtml(p)}</span>`).join('')}
                 ${
@@ -1000,7 +1221,7 @@ function renderAgentQuotaCard(item: AgentUsageSummary, state: DashboardState): s
       : '';
 
   return `
-    <div class="ac-card ac-quota-card">
+    <div class="ac-card ac-quota-card" data-key="quota:${escapeHtml(item.agentId)}">
       <div class="ac-card-row">
         <div>
           <strong>${escapeHtml(item.agentName)}</strong>
@@ -1244,31 +1465,68 @@ function reportInlineSize(): void {
   // Hosts only accept inline height notifications; fullscreen/independent views
   // own their viewport and must never be resized from inside the app.
   if (closed || hostContext?.displayMode !== 'inline') return;
-  const height = measureContentHeight();
-  if (height <= 0) return;
-  void app.sendSizeChanged({ height }).catch(() => undefined);
+  if (sizeReportRaf !== undefined) return;
+  sizeReportRaf = window.requestAnimationFrame(() => {
+    sizeReportRaf = undefined;
+    if (closed || hostContext?.displayMode !== 'inline') return;
+    const height = measureContentHeight();
+    if (height <= 0 || height === lastReportedHeight) return;
+    lastReportedHeight = height;
+    void app.sendSizeChanged({ height }).catch(() => undefined);
+  });
 }
 
-function render(): void {
-  const root = document.getElementById('app');
-  if (!root) return;
+function renderHeaderSlot(state: DashboardState): string {
+  const { settings } = state;
+  return `
+    <header class="ac-header">
+      <div class="ac-header-top">
+        <div class="ac-brand">
+          <span class="ac-brand-title">Agent Commander</span>
+          <span class="ac-badge ${settings.commanderEnabled ? 'ac-badge--ok' : 'ac-badge--warn'}">
+            ${settings.commanderEnabled ? '指挥模式开启' : '指挥模式暂停'}
+          </span>
+        </div>
+        <div class="ac-control-group">
+          <button class="ac-toggle" data-action="toggle-commander" ${busyAction ? 'disabled' : ''}>
+            <span class="ac-dot ${settings.commanderEnabled ? 'ac-dot--on' : ''}"></span>
+            <span>${settings.commanderEnabled ? '停用指挥' : '启用指挥'}</span>
+          </button>
+          <button class="ac-btn ac-btn--sm" data-action="refresh" ${busyAction ? 'disabled' : ''}>刷新探测</button>
+        </div>
+      </div>
 
-  if (!currentState) {
-    root.innerHTML = `<div class="ac-shell"><div class="ac-empty">正在连接 Agent Commander 服务...</div></div>`;
-    reportInlineSize();
-    return;
-  }
+      <div class="ac-controls">
+        <div class="ac-control-group">
+          <span class="ac-label">默认权限:</span>
+          <div class="ac-segmented" role="group" aria-label="默认权限等级">
+            ${PERMISSION_TIERS.map(
+              (t) =>
+                `<button class="ac-seg-btn ${settings.defaultPermission === t.id ? 'is-active' : ''}" data-action="set-tier" data-tier="${t.id}" ${busyAction ? 'disabled' : ''}>${t.label}</button>`,
+            ).join('')}
+          </div>
+        </div>
 
-  const { settings, pendingApprovals, tasks } = currentState;
-  const tiers: Array<{ id: PermissionTier; label: string }> = [
-    { id: 'read-only', label: '只读' },
-    { id: 'workspace-write', label: '工作区写入' },
-    { id: 'full-access', label: '完全权限' },
-  ];
-  const hasQuotaDanger = currentState.agents.some(
+        <button class="ac-toggle" data-action="toggle-worktree" ${busyAction ? 'disabled' : ''} title="并行写入任务自动创建独立 Git Worktree 隔离分支">
+          <span class="ac-dot ${settings.autoWorktree ? 'ac-dot--on' : ''}"></span>
+          <span>自动 Worktree 隔离</span>
+        </button>
+      </div>
+    </header>
+  `;
+}
+
+function renderToastSlot(): string {
+  if (!toastMessage) return '';
+  return `<div class="ac-toast ${toastMessage.isError ? 'ac-toast--error' : ''}"><span>${escapeHtml(toastMessage.text)}</span><button class="ac-btn ac-btn--sm" data-action="dismiss-toast">×</button></div>`;
+}
+
+function renderTabsSlot(state: DashboardState): string {
+  const { tasks, agents } = state;
+  const hasQuotaDanger = agents.some(
     (agent) => agent.quotaStatus?.level === 'exceeded',
   );
-  const hasQuotaWarning = currentState.agents.some(
+  const hasQuotaWarning = agents.some(
     (agent) => agent.quotaStatus?.level === 'warning',
   );
   const quotaTabDot = hasQuotaDanger
@@ -1277,72 +1535,68 @@ function render(): void {
       ? '<span class="ac-tab-dot ac-tab-dot--warn" title="存在额度预警 Agent"></span>'
       : '';
 
-  root.innerHTML = `
-    <div class="ac-shell">
-      <header class="ac-header">
-        <div class="ac-header-top">
-          <div class="ac-brand">
-            <span class="ac-brand-title">Agent Commander</span>
-            <span class="ac-badge ${settings.commanderEnabled ? 'ac-badge--ok' : 'ac-badge--warn'}">
-              ${settings.commanderEnabled ? '指挥模式开启' : '指挥模式暂停'}
-            </span>
-          </div>
-          <div class="ac-control-group">
-            <button class="ac-toggle" data-action="toggle-commander" ${busyAction ? 'disabled' : ''}>
-              <span class="ac-dot ${settings.commanderEnabled ? 'ac-dot--on' : ''}"></span>
-              <span>${settings.commanderEnabled ? '停用指挥' : '启用指挥'}</span>
-            </button>
-            <button class="ac-btn ac-btn--sm" data-action="refresh" ${busyAction ? 'disabled' : ''}>刷新探测</button>
-          </div>
-        </div>
-
-        <div class="ac-controls">
-          <div class="ac-control-group">
-            <span class="ac-label">默认权限:</span>
-            <div class="ac-segmented" role="group" aria-label="默认权限等级">
-              ${tiers
-                .map(
-                  (t) =>
-                    `<button class="ac-seg-btn ${settings.defaultPermission === t.id ? 'is-active' : ''}" data-action="set-tier" data-tier="${t.id}" ${busyAction ? 'disabled' : ''}>${t.label}</button>`,
-                )
-                .join('')}
-            </div>
-          </div>
-
-          <button class="ac-toggle" data-action="toggle-worktree" ${busyAction ? 'disabled' : ''} title="并行写入任务自动创建独立 Git Worktree 隔离分支">
-            <span class="ac-dot ${settings.autoWorktree ? 'ac-dot--on' : ''}"></span>
-            <span>自动 Worktree 隔离</span>
-          </button>
-        </div>
-      </header>
-
-      ${
-        toastMessage
-          ? `<div class="ac-toast ${toastMessage.isError ? 'ac-toast--error' : ''}"><span>${escapeHtml(toastMessage.text)}</span><button class="ac-btn ac-btn--sm" data-action="dismiss-toast">×</button></div>`
-          : ''
-      }
-
-      ${renderPendingApprovals(pendingApprovals)}
-
-      <nav class="ac-tabs">
-        <button class="ac-tab ${activeTab === 'workers' ? 'is-active' : ''}" data-action="tab" data-tab="workers">运行看板 (${tasks.length})</button>
-        <button class="ac-tab ${activeTab === 'agents' ? 'is-active' : ''}" data-action="tab" data-tab="agents">Agent 与模型 (${currentState.agents.length})</button>
-        <button class="ac-tab ${activeTab === 'usage' ? 'is-active' : ''}" data-action="tab" data-tab="usage">用量与额度${quotaTabDot}</button>
-      </nav>
-
-      <main>
-        ${
-          activeTab === 'workers'
-            ? renderWorkersTab(currentState)
-            : activeTab === 'agents'
-              ? renderAgentsTab(currentState)
-              : renderUsageTab(currentState)
-        }
-      </main>
-    </div>
-    ${renderDiffModal()}
-    ${renderExportModal()}
+  return `
+    <nav class="ac-tabs">
+      <button class="ac-tab ${activeTab === 'workers' ? 'is-active' : ''}" data-action="tab" data-tab="workers">运行看板 (${tasks.length})</button>
+      <button class="ac-tab ${activeTab === 'agents' ? 'is-active' : ''}" data-action="tab" data-tab="agents">Agent 与模型 (${agents.length})</button>
+      <button class="ac-tab ${activeTab === 'usage' ? 'is-active' : ''}" data-action="tab" data-tab="usage">用量与额度${quotaTabDot}</button>
+    </nav>
   `;
+}
+
+function renderMainSlot(state: DashboardState): string {
+  const content =
+    activeTab === 'workers'
+      ? renderWorkersTab(state)
+      : activeTab === 'agents'
+        ? renderAgentsTab(state)
+        : renderUsageTab(state);
+  return `<main>${content}</main>`;
+}
+
+function ensureShell(root: HTMLElement): ShellSlots {
+  if (shellSlots && root.contains(shellSlots.main)) {
+    return shellSlots;
+  }
+  root.innerHTML = SHELL_SKELETON_HTML;
+  const getSlot = (id: string): HTMLElement => {
+    const element = root.querySelector<HTMLElement>(`#${id}`);
+    if (!element) throw new Error(`Missing control panel slot #${id}`);
+    return element;
+  };
+  shellSlots = {
+    header: getSlot('ac-header-slot'),
+    toast: getSlot('ac-toast-slot'),
+    approvals: getSlot('ac-approvals-slot'),
+    tabs: getSlot('ac-tabs-slot'),
+    main: getSlot('ac-main-slot'),
+    diffModal: getSlot('ac-diff-modal-slot'),
+    exportModal: getSlot('ac-export-modal-slot'),
+  };
+  return shellSlots;
+}
+
+function render(): void {
+  const root = document.getElementById('app');
+  if (!root) return;
+
+  if (!currentState) {
+    shellSlots = undefined;
+    root.innerHTML = CONNECTING_HTML;
+    reportInlineSize();
+    return;
+  }
+
+  const slots = ensureShell(root);
+  const state = currentState;
+  patchElementHtml(slots.header, renderHeaderSlot(state));
+  patchElementHtml(slots.toast, renderToastSlot());
+  patchElementHtml(slots.approvals, renderPendingApprovals(state.pendingApprovals));
+  patchElementHtml(slots.tabs, renderTabsSlot(state));
+  patchElementHtml(slots.main, renderMainSlot(state));
+  patchElementHtml(slots.diffModal, renderDiffModal());
+  patchElementHtml(slots.exportModal, renderExportModal());
+  syncElapsedTicker();
   reportInlineSize();
 }
 
@@ -1410,6 +1664,9 @@ document.addEventListener('click', (event) => {
           ? 'usage'
           : 'workers';
     render();
+    if (activeTab === 'usage' && needsUsageFetch()) {
+      void fetchUsageForCurrentTab();
+    }
     return;
   }
   if (action === 'dismiss-toast') {
@@ -1439,7 +1696,7 @@ document.addEventListener('click', (event) => {
     if (!range || !['today', '7d', '30d', 'all'].includes(range)) return;
     usageRange = range;
     void runAction(async () => {
-      const sc = await callServer('app_get_state', { usageRange });
+      const sc = await callServer('app_get_state', { usageRange, includeUsage: true });
       if (sc) applyPayload(sc);
     });
     return;
@@ -1472,7 +1729,7 @@ document.addEventListener('click', (event) => {
   if (action === 'confirm-reset-usage') {
     confirmResetUsage = false;
     void runAction(async () => {
-      const sc = await callServer('app_reset_usage_ledger', { usageRange });
+      const sc = await callServer('app_reset_usage_ledger', { ...usageQueryArgs() });
       if (sc) {
         await applyMutationState(sc);
         const removed = typeof sc.removed === 'number' ? sc.removed : 0;
@@ -1502,7 +1759,7 @@ document.addEventListener('click', (event) => {
     void runAction(async () => {
       const sc = await callServer('app_delete_agent_quota', {
         agentId: id,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (sc) {
         editingQuotaAgentId = undefined;
@@ -1540,7 +1797,10 @@ document.addEventListener('click', (event) => {
     const tier = target.dataset.tier as PermissionTier | undefined;
     if (!tier) return;
     void runAction(async () => {
-      const sc = await callServer('app_update_settings', { defaultPermission: tier });
+      const sc = await callServer('app_update_settings', {
+        defaultPermission: tier,
+        ...usageQueryArgs(),
+      });
       if (sc) {
         applyPayload(sc);
         setToast(`默认权限已切换为 ${tier}`);
@@ -1553,7 +1813,10 @@ document.addEventListener('click', (event) => {
     if (!currentState) return;
     const nextVal = !currentState.settings.commanderEnabled;
     void runAction(async () => {
-      const sc = await callServer('app_update_settings', { commanderEnabled: nextVal });
+      const sc = await callServer('app_update_settings', {
+        commanderEnabled: nextVal,
+        ...usageQueryArgs(),
+      });
       if (sc) applyPayload(sc);
     });
     return;
@@ -1563,7 +1826,10 @@ document.addEventListener('click', (event) => {
     if (!currentState) return;
     const nextVal = !currentState.settings.autoWorktree;
     void runAction(async () => {
-      const sc = await callServer('app_update_settings', { autoWorktree: nextVal });
+      const sc = await callServer('app_update_settings', {
+        autoWorktree: nextVal,
+        ...usageQueryArgs(),
+      });
       if (sc) applyPayload(sc);
     });
     return;
@@ -1580,7 +1846,11 @@ document.addEventListener('click', (event) => {
   if (action === 'approve' || action === 'deny') {
     const decision = action === 'approve' ? 'allow' : 'deny';
     void runAction(async () => {
-      const sc = await callServer('app_resolve_approval', { approvalId: id, decision });
+      const sc = await callServer('app_resolve_approval', {
+        approvalId: id,
+        decision,
+        ...usageQueryArgs(),
+      });
       if (sc) applyPayload(sc);
     });
     return;
@@ -1594,7 +1864,7 @@ document.addEventListener('click', (event) => {
       const sc = await callServer('app_resolve_approvals_batch', {
         approvalIds,
         decision,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (sc) {
         await applyMutationState(sc);
@@ -1611,7 +1881,7 @@ document.addEventListener('click', (event) => {
     void runAction(async () => {
       const sc = await callServer('app_manage_workflow', {
         action: 'prune_worktrees',
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (!sc) return;
       await applyMutationState(sc);
@@ -1638,7 +1908,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'cancel-task') {
     void runAction(async () => {
-      const sc = await callServer('app_cancel_task', { taskId: id });
+      const sc = await callServer('app_cancel_task', { taskId: id, ...usageQueryArgs() });
       if (sc) applyPayload(sc);
     });
     return;
@@ -1662,7 +1932,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'merge-task') {
     void runAction(async () => {
-      const sc = await callServer('app_merge_task', { taskId: id });
+      const sc = await callServer('app_merge_task', { taskId: id, ...usageQueryArgs() });
       if (sc) {
         applyPayload(sc);
         const mergeRes = sc.mergeResult as { merged?: boolean; note?: string; error?: string } | undefined;
@@ -1678,7 +1948,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'discard-task') {
     void runAction(async () => {
-      const sc = await callServer('app_discard_task', { taskId: id });
+      const sc = await callServer('app_discard_task', { taskId: id, ...usageQueryArgs() });
       if (sc) {
         applyPayload(sc);
         setToast(`已清理任务 ${id} 的 Worktree`);
@@ -1719,7 +1989,7 @@ document.addEventListener('click', (event) => {
       const sc = await callServer('app_manage_workflow', {
         workflowId,
         action: workflowAction,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (sc) {
         await applyMutationState(sc);
@@ -1744,7 +2014,7 @@ document.addEventListener('click', (event) => {
         workflowId,
         action: 'retry_node',
         nodeId,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (sc) {
         await applyMutationState(sc);
@@ -1766,7 +2036,7 @@ document.addEventListener('click', (event) => {
         action: 'approve_gate',
         nodeId,
         decision,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (sc) {
         await applyMutationState(sc);
@@ -1786,7 +2056,7 @@ document.addEventListener('click', (event) => {
         action: 'select_winner',
         winnerNodeId,
         autoMerge: true,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (!sc) return;
       await applyMutationState(sc);
@@ -1815,7 +2085,7 @@ document.addEventListener('click', (event) => {
       const sc = await callServer('app_merge_workflow', {
         workflowId,
         dryRun,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (!sc) return;
       await applyMutationState(sc);
@@ -1857,7 +2127,7 @@ document.addEventListener('click', (event) => {
       const sc = await callServer('app_manage_workflow', {
         workflowId,
         action: 'spawn_conflict_resolver',
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (!sc) return;
       await applyMutationState(sc);
@@ -1874,6 +2144,7 @@ document.addEventListener('click', (event) => {
       const sc = await callServer('app_save_agent', {
         ...agent,
         enabled: !agent.enabled,
+        ...usageQueryArgs(),
       });
       if (sc) applyPayload(sc);
     });
@@ -1882,7 +2153,7 @@ document.addEventListener('click', (event) => {
 
   if (action === 'delete-agent') {
     void runAction(async () => {
-      const sc = await callServer('app_delete_agent', { agentId: id });
+      const sc = await callServer('app_delete_agent', { agentId: id, ...usageQueryArgs() });
       if (sc) {
         applyPayload(sc);
         setToast(`已删除自定义 Agent: ${id}`);
@@ -1909,6 +2180,7 @@ document.addEventListener('change', (event) => {
         defaultAgentId: el.value,
         defaultModel: null,
         defaultReasoningEffort: null,
+        ...usageQueryArgs(),
       });
       if (sc) applyPayload(sc);
     });
@@ -1920,6 +2192,7 @@ document.addEventListener('change', (event) => {
       const sc = await callServer('app_update_settings', {
         defaultModel: el.value || null,
         defaultReasoningEffort: null,
+        ...usageQueryArgs(),
       });
       if (sc) applyPayload(sc);
     });
@@ -1930,6 +2203,7 @@ document.addEventListener('change', (event) => {
     void runAction(async () => {
       const sc = await callServer('app_update_settings', {
         defaultReasoningEffort: el.value || null,
+        ...usageQueryArgs(),
       });
       if (sc) applyPayload(sc);
     });
@@ -1999,7 +2273,7 @@ document.addEventListener('submit', (event) => {
       return;
     }
     void runAction(async () => {
-      const sc = await callServer('app_save_agent_quota', { ...payload, usageRange });
+      const sc = await callServer('app_save_agent_quota', { ...payload, ...usageQueryArgs() });
       if (sc) {
         editingQuotaAgentId = undefined;
         await applyMutationState(sc);
@@ -2020,7 +2294,7 @@ document.addEventListener('submit', (event) => {
     void runAction(async () => {
       const sc = await callServer('app_update_scheduling', {
         ...payload,
-        usageRange,
+        ...usageQueryArgs(),
       });
       if (sc) {
         await applyMutationState(sc);
@@ -2078,7 +2352,7 @@ document.addEventListener('submit', (event) => {
   }
 
   void runAction(async () => {
-    const sc = await callServer('app_save_agent', payload);
+    const sc = await callServer('app_save_agent', { ...payload, ...usageQueryArgs() });
     if (sc) {
       showAgentForm = false;
       editingAgentId = undefined;
@@ -2090,7 +2364,13 @@ document.addEventListener('submit', (event) => {
 
 function handleWindowResize(): void {
   if (closed || hostContext?.displayMode !== 'inline') return;
-  reportInlineSize();
+  if (resizeTimer !== undefined) {
+    window.clearTimeout(resizeTimer);
+  }
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = undefined;
+    reportInlineSize();
+  }, 100);
 }
 
 function dispose(): void {
@@ -2104,6 +2384,16 @@ function dispose(): void {
     window.clearTimeout(toastTimer);
     toastTimer = undefined;
   }
+  if (resizeTimer !== undefined) {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = undefined;
+  }
+  if (sizeReportRaf !== undefined) {
+    window.cancelAnimationFrame(sizeReportRaf);
+    sizeReportRaf = undefined;
+  }
+  stopElapsedTicker();
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   window.removeEventListener('resize', handleWindowResize);
 }
 
@@ -2146,11 +2436,15 @@ function applyHostContext(ctx: McpUiHostContext | undefined): void {
     } else if (deepLinkUrl.startsWith('/usage')) {
       activeTab = 'usage';
       render();
+      if (currentState && needsUsageFetch()) {
+        void fetchUsageForCurrentTab();
+      }
     }
   }
 }
 
 function renderStandalonePreview(): void {
+  standalonePreview = true;
   const root = document.getElementById('app');
   if (!root) return;
   root.innerHTML = `
@@ -2186,6 +2480,7 @@ app.onteardown = async () => {
 
 window.addEventListener('resize', handleWindowResize);
 window.addEventListener('pagehide', dispose);
+document.addEventListener('visibilitychange', handleVisibilityChange);
 
 async function boot(): Promise<void> {
   // Standalone browser preview has no host transport: show guidance instead of

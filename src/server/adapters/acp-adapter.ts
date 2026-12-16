@@ -18,7 +18,8 @@ import type {
   ExternalAgentAdapter,
 } from './types.js';
 
-const PROBE_CACHE_TTL_MS = 60_000;
+export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
+export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
 
 function matchModelChoice(models: ModelOption[], requested: string): string | undefined {
   const needle = requested.trim();
@@ -179,15 +180,23 @@ export class AcpAdapter implements ExternalAgentAdapter {
     return this.client.isConnected();
   }
 
+  hasFreshProbeCache(preferredModel?: string, now = Date.now()): boolean {
+    if (!this.cachedProbe) return false;
+    if (preferredModel !== this.lastProbedPreferredModel) return false;
+    const ttl =
+      this.cachedProbe.installed && !this.cachedProbe.error
+        ? PROBE_CACHE_HEALTHY_TTL_MS
+        : PROBE_CACHE_NEGATIVE_TTL_MS;
+    return now - this.cachedProbe.probedAt < ttl;
+  }
+
+  getCachedProbe(): AdapterProbeResult | undefined {
+    return this.cachedProbe;
+  }
+
   async probe(cwd?: string, force = false, preferredModel?: string): Promise<AdapterProbeResult> {
     const now = Date.now();
-    const cacheValid =
-      !force &&
-      this.cachedProbe &&
-      now - this.cachedProbe.probedAt < PROBE_CACHE_TTL_MS &&
-      preferredModel === this.lastProbedPreferredModel;
-
-    if (cacheValid && this.cachedProbe) {
+    if (!force && this.hasFreshProbeCache(preferredModel, now) && this.cachedProbe) {
       return {
         ...this.cachedProbe,
         connected: this.isConnected(),
@@ -209,6 +218,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
     }
 
     if (!installed) {
+      this.lastProbedPreferredModel = preferredModel;
       this.cachedProbe = {
         installed: false,
         connected: false,
@@ -220,6 +230,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
     }
 
     if (!this.config.enabled) {
+      this.lastProbedPreferredModel = preferredModel;
       this.cachedProbe = {
         installed: true,
         resolvedExecutable,
@@ -277,6 +288,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
       return this.cachedProbe;
     } catch (error) {
       const authProbeError = this.formatAuthProbeError(error);
+      this.lastProbedPreferredModel = preferredModel;
       this.cachedProbe = {
         installed: true,
         resolvedExecutable,

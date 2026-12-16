@@ -36,6 +36,7 @@ export interface UsageSummaryOptions {
   quotas?: Record<string, AgentQuotaConfig>;
   agentId?: string;
   now?: number;
+  precomputedQuotaByAgent?: ReadonlyMap<string, AgentQuotaStatus>;
 }
 
 interface AggregateStats {
@@ -294,6 +295,7 @@ export class UsageLedger {
   private readonly recentRequests = new Map<string, RecentRequestStart[]>();
   private writeQueue: Promise<void> = Promise.resolve();
   private fileEndsWithNewline = true;
+  private revision = 0;
 
   constructor(readonly dataDir: string) {
     this.ledgerPath = path.join(dataDir, 'usage-ledger.jsonl');
@@ -303,6 +305,7 @@ export class UsageLedger {
     this.entries = [];
     this.sessionCumulativeCost.clear();
     this.fileEndsWithNewline = true;
+    this.revision += 1;
 
     await mkdir(this.dataDir, { recursive: true });
     if (!existsSync(this.ledgerPath)) return;
@@ -352,6 +355,30 @@ export class UsageLedger {
     return structuredClone(this.entries);
   }
 
+  getRevision(): number {
+    return this.revision;
+  }
+
+  hasQuotaTraffic(agentIds: ReadonlySet<string>, now = Date.now()): boolean {
+    if (agentIds.size === 0) return false;
+    const cutoff = now - ROLLING_WINDOW_MS;
+    for (const [agentId, starts] of this.recentRequests.entries()) {
+      if (!agentIds.has(agentId)) continue;
+      for (const start of starts) {
+        if (start.timestamp >= cutoff && start.timestamp <= now) {
+          return true;
+        }
+      }
+    }
+    for (const entry of this.entries) {
+      if (!agentIds.has(entry.agentId)) continue;
+      if (entry.timestamp >= cutoff && entry.timestamp <= now) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   resolveTurnCost(
     usage: UsageInfo | undefined,
     pricing: PricingConfig | undefined,
@@ -395,6 +422,7 @@ export class UsageLedger {
       pruned.splice(0, pruned.length - 10_000);
     }
     this.recentRequests.set(agentId, pruned);
+    this.revision += 1;
   }
 
   getRpmBackoffDelayMs(agentId: string, rpmLimit?: number, now = Date.now()): number {
@@ -491,6 +519,7 @@ export class UsageLedger {
     };
 
     this.entries.push(entry);
+    this.revision += 1;
     const compactNeeded = this.entries.length > MAX_LEDGER_ENTRIES;
     if (compactNeeded) {
       this.entries = this.entries.slice(-MAX_LEDGER_ENTRIES);
@@ -671,9 +700,19 @@ export class UsageLedger {
       }
     }
 
+    const entriesByAgent = new Map<string, UsageLedgerEntry[]>();
+    for (const entry of filtered) {
+      let agentEntries = entriesByAgent.get(entry.agentId);
+      if (!agentEntries) {
+        agentEntries = [];
+        entriesByAgent.set(entry.agentId, agentEntries);
+      }
+      agentEntries.push(entry);
+    }
+
     const byAgent: AgentUsageSummary[] = [];
     for (const [agentId, agentName] of agentInfo.entries()) {
-      const agentEntries = filtered.filter((entry) => entry.agentId === agentId);
+      const agentEntries = entriesByAgent.get(agentId) ?? [];
       const agentStats = aggregateEntries(agentEntries);
       byAgent.push({
         agentId,
@@ -697,11 +736,9 @@ export class UsageLedger {
         ...(agentStats.avgCharsPerSec !== undefined
           ? { avgCharsPerSec: agentStats.avgCharsPerSec }
           : {}),
-        quotaStatus: this.evaluateAgentQuota(
-          agentId,
-          options.quotas?.[agentId],
-          now,
-        ),
+        quotaStatus:
+          options.precomputedQuotaByAgent?.get(agentId) ??
+          this.evaluateAgentQuota(agentId, options.quotas?.[agentId], now),
       });
     }
 
@@ -783,6 +820,7 @@ export class UsageLedger {
         }
       }
       this.entries = kept;
+      this.revision += 1;
       if (!options?.beforeTimestamp) {
         if (options?.agentId) {
           this.recentRequests.delete(options.agentId);

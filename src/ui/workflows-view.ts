@@ -537,7 +537,7 @@ export function renderWorkflowDagSvg(
   const svgLabel = `工作流 ${workflow.name || workflow.workflowId} DAG 拓扑`;
 
   return `
-    <div class="ac-dag-wrap">
+    <div class="ac-dag-wrap" data-preserve-scroll="dag:${escapeHtml(workflow.workflowId)}">
       <svg class="ac-dag-svg" width="${svgWidth}" height="${svgHeight}" viewBox="0 0 ${svgWidth} ${svgHeight}" role="img" aria-label="${escapeHtml(svgLabel)}" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <marker id="${escapeHtml(markerId)}" markerWidth="8" markerHeight="8" refX="8" refY="4" orient="auto" markerUnits="userSpaceOnUse">
@@ -894,8 +894,13 @@ function renderWorkflowCard(
 ): string {
   const totalNodes = workflow.nodes.length;
   const completedNodes = workflow.nodes.filter((node) => node.status === 'completed').length;
-  const elapsedEnd = workflow.completedAt ?? (isLiveWorkflowStatus(workflow.status) ? now : workflow.updatedAt);
+  const liveWorkflow = isLiveWorkflowStatus(workflow.status);
+  const elapsedEnd = workflow.completedAt ?? (liveWorkflow ? now : workflow.updatedAt);
   const elapsedMs = Math.max(0, elapsedEnd - workflow.createdAt);
+  const elapsedHtml =
+    liveWorkflow && workflow.completedAt === undefined
+      ? `<span data-elapsed-start="${workflow.createdAt}">${escapeHtml(formatDuration(elapsedMs))}</span>`
+      : escapeHtml(formatDuration(elapsedMs));
   const selectedNodeId =
     options.selectedNode !== undefined &&
     options.selectedNode.workflowId === workflow.workflowId
@@ -913,7 +918,7 @@ function renderWorkflowCard(
     : '';
 
   return `
-    <article class="ac-card ac-wf-card" data-wf-id="${escapeHtml(workflow.workflowId)}">
+    <article class="ac-card ac-wf-card" data-key="wf:${escapeHtml(workflow.workflowId)}" data-wf-id="${escapeHtml(workflow.workflowId)}">
       <div class="ac-card-row">
         <div>
           <span class="ac-badge ac-badge--info">${escapeHtml(patternLabel)}</span>
@@ -923,7 +928,7 @@ function renderWorkflowCard(
           ${budgetWarning}
         </div>
         <div class="ac-muted ac-mono">
-          节点 ${completedNodes} / ${totalNodes} · 耗时 ${escapeHtml(formatDuration(elapsedMs))}
+          节点 ${completedNodes} / ${totalNodes} · 耗时 ${elapsedHtml}
         </div>
       </div>
       <div class="ac-muted ac-mono">
@@ -1097,7 +1102,7 @@ export function renderSchedulingSettingsCard(
 
   return `
     <div class="ac-card ac-sched-settings-card">
-      <details class="ac-sched-settings" open>
+      <details class="ac-sched-settings" open data-preserve-open data-key="sched-settings">
         <summary class="ac-sched-settings-summary">
           <strong>调度并发与容错配置</strong>
           <span class="ac-muted">全局并发 · Per-Agent 并发上限 · RPM 退避 · 默认超时 · Fallback 链</span>

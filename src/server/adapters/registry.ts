@@ -6,22 +6,82 @@ import type { AdapterProbeResult, ExternalAgentAdapter } from './types.js';
 
 export type AdapterFactory = (config: AgentConfig, dataDir: string) => ExternalAgentAdapter;
 
+export interface ListRuntimeInfoOptions {
+  cwd?: string;
+  forceProbe?: boolean;
+  probeDisabled?: boolean;
+  agentIds?: string[];
+  backgroundProbe?: boolean;
+}
+
+export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
+export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
+export const MAX_CONCURRENT_PROBES = 4;
+export const PROBE_TIMEOUT_MS = 10_000;
+
+function isProbeResultFresh(probe: AdapterProbeResult | undefined, now: number): boolean {
+  if (!probe) return false;
+  const ttl =
+    probe.installed && !probe.error
+      ? PROBE_CACHE_HEALTHY_TTL_MS
+      : PROBE_CACHE_NEGATIVE_TTL_MS;
+  return now - probe.probedAt < ttl;
+}
+
+function unrefTimerIfPossible(timer: ReturnType<typeof setTimeout>): void {
+  const maybeUnref = (timer as unknown as { unref?: () => void }).unref;
+  if (typeof maybeUnref === 'function') {
+    maybeUnref.call(timer);
+  }
+}
+
 function defaultAdapterFactory(config: AgentConfig, dataDir: string): ExternalAgentAdapter {
   return config.protocol === 'acp'
     ? new AcpAdapter(config, undefined, dataDir)
     : new CliAdapter(config);
 }
 
+type RuntimeInfoPlan =
+  | { kind: 'info'; info: AgentRuntimeInfo }
+  | { kind: 'probe'; cfg: AgentConfig; promise: Promise<AdapterProbeResult> };
+
 export class AdapterRegistry {
   private readonly adapters = new Map<string, ExternalAgentAdapter>();
   private readonly lastProbes = new Map<string, AdapterProbeResult>();
   private readonly factory: AdapterFactory;
+  private probeRevision = 0;
+  private readonly probeListeners = new Set<() => void>();
+  private readonly inFlightProbes = new Map<string, Promise<AdapterProbeResult>>();
+  private readonly inFlightProbeInfo = new Map<
+    string,
+    { force: boolean; preferredModel: string | undefined; adapter: ExternalAgentAdapter }
+  >();
+  private readonly probingAgentIds = new Set<string>();
+  private readonly disposeProbeHandlers = new Set<() => void>();
+  private readonly probeSlotWaiters: Array<(granted: boolean) => void> = [];
+  private activeProbeSlots = 0;
+  private disposed = false;
 
   constructor(
     private readonly configStore: ConfigStore,
     factory?: AdapterFactory,
   ) {
     this.factory = factory ?? defaultAdapterFactory;
+  }
+
+  getProbeRevision(): number {
+    return this.probeRevision;
+  }
+
+  isProbing(): boolean {
+    return this.probingAgentIds.size > 0 || this.inFlightProbes.size > 0;
+  }
+
+  onProbeUpdate(listener: () => void): () => void {
+    this.probeListeners.add(listener);
+    return () => {
+      this.probeListeners.delete(listener);
+    };
   }
 
   getAdapter(agentId?: string): ExternalAgentAdapter {
@@ -41,6 +101,10 @@ export class AdapterRegistry {
     }
 
     if (existing) {
+      this.lastProbes.delete(targetId);
+      this.inFlightProbes.delete(targetId);
+      this.inFlightProbeInfo.delete(targetId);
+      this.probingAgentIds.delete(targetId);
       void existing.dispose().catch(() => undefined);
     }
     const created = this.factory(config, this.configStore.dataDir);
@@ -51,48 +115,53 @@ export class AdapterRegistry {
   async syncFromConfig(): Promise<void> {
     const settings = this.configStore.getSettings();
     const validIds = new Set(settings.agents.map((a) => a.id));
+    const removedOrChanged = new Set<string>();
 
-    for (const [id, adapter] of this.adapters.entries()) {
+    for (const [id, adapter] of [...this.adapters.entries()]) {
       const cfg = settings.agents.find((a) => a.id === id);
-      if (!validIds.has(id) || !cfg || !cfg.enabled || JSON.stringify(adapter.config) !== JSON.stringify(cfg)) {
+      const configChanged = !cfg || JSON.stringify(adapter.config) !== JSON.stringify(cfg);
+      if (
+        !validIds.has(id) ||
+        !cfg ||
+        !cfg.enabled ||
+        JSON.stringify(adapter.config) !== JSON.stringify(cfg)
+      ) {
         this.adapters.delete(id);
+        if (configChanged) {
+          removedOrChanged.add(id);
+        }
+        this.inFlightProbes.delete(id);
+        this.inFlightProbeInfo.delete(id);
+        this.probingAgentIds.delete(id);
         await adapter.dispose().catch(() => undefined);
       }
     }
+
+    for (const id of [...this.lastProbes.keys()]) {
+      const cfg = settings.agents.find((a) => a.id === id);
+      if (!cfg || removedOrChanged.has(id)) {
+        this.lastProbes.delete(id);
+      }
+    }
+
+    this.probeRevision += 1;
   }
 
-  async listRuntimeInfo(options?: {
-    cwd?: string;
-    forceProbe?: boolean;
-    probeDisabled?: boolean;
-  }): Promise<AgentRuntimeInfo[]> {
+  async listRuntimeInfo(options?: ListRuntimeInfoOptions): Promise<AgentRuntimeInfo[]> {
     const settings = this.configStore.getSettings();
-    const results: AgentRuntimeInfo[] = [];
+    const forceProbe = Boolean(options?.forceProbe);
+    const deferProbes = Boolean(options?.backgroundProbe) && !forceProbe;
+    const targetIds =
+      options?.agentIds && options.agentIds.length > 0 ? new Set(options.agentIds) : undefined;
+    const now = Date.now();
+    const plans: RuntimeInfoPlan[] = [];
 
     for (const cfg of settings.agents) {
       if (!cfg.enabled && !options?.probeDisabled) {
         const prev = this.lastProbes.get(cfg.id);
-        results.push({
-          id: cfg.id,
-          name: cfg.name,
-          description: cfg.description,
-          protocol: cfg.protocol,
-          enabled: cfg.enabled,
-          builtin: Boolean(cfg.builtin),
-          command: cfg.command,
-          ...(cfg.fallbackCommands?.length
-            ? { fallbackCommands: [...cfg.fallbackCommands] }
-            : {}),
-          args: [...cfg.args],
-          installed: prev?.installed ?? false,
-          resolvedExecutable: prev?.resolvedExecutable,
-          connected: false,
-          models: prev?.models ?? [],
-          currentModel: prev?.currentModel,
-          reasoningOptions: prev?.reasoningOptions ?? [],
-          currentReasoningEffort: prev?.currentReasoningEffort,
-          lastProbeAt: prev?.probedAt,
-          probeError: prev?.error,
+        plans.push({
+          kind: 'info',
+          info: this.buildRuntimeInfo(cfg, prev, false, true),
         });
         continue;
       }
@@ -101,46 +170,308 @@ export class AdapterRegistry {
       if (!adapter || JSON.stringify(adapter.config) !== JSON.stringify(cfg)) {
         if (adapter) {
           await adapter.dispose().catch(() => undefined);
+          this.inFlightProbes.delete(cfg.id);
+          this.inFlightProbeInfo.delete(cfg.id);
+          this.probingAgentIds.delete(cfg.id);
         }
+        this.lastProbes.delete(cfg.id);
         adapter = this.factory(cfg, this.configStore.dataDir);
         this.adapters.set(cfg.id, adapter);
       }
 
       const preferredModel =
         cfg.id === settings.defaultAgentId ? settings.defaultModel : undefined;
-      const probe = await adapter.probe(options?.cwd, options?.forceProbe, preferredModel);
-      this.lastProbes.set(cfg.id, probe);
+      const forceForAgent = forceProbe && (!targetIds || targetIds.has(cfg.id));
+      const cached = forceForAgent
+        ? adapter.getCachedProbe?.() ?? this.lastProbes.get(cfg.id)
+        : this.getFreshCachedProbe(adapter, cfg.id, preferredModel, now);
 
-      results.push({
-        id: cfg.id,
-        name: cfg.name,
-        description: cfg.description,
-        protocol: cfg.protocol,
-        enabled: cfg.enabled,
-        builtin: Boolean(cfg.builtin),
-        command: cfg.command,
-        ...(cfg.fallbackCommands?.length
-          ? { fallbackCommands: [...cfg.fallbackCommands] }
-          : {}),
-        args: [...cfg.args],
-        installed: probe.installed,
-        resolvedExecutable: probe.resolvedExecutable,
-        connected: probe.connected,
-        models: probe.models,
-        currentModel: probe.currentModel,
-        reasoningOptions: probe.reasoningOptions,
-        currentReasoningEffort: probe.currentReasoningEffort,
-        lastProbeAt: probe.probedAt,
-        probeError: probe.error,
-      });
+      if (!forceForAgent && cached) {
+        this.lastProbes.set(cfg.id, cached);
+        plans.push({
+          kind: 'info',
+          info: this.buildRuntimeInfo(cfg, cached, false, false),
+        });
+        continue;
+      }
+
+      const existingInFlight = this.inFlightProbes.get(cfg.id);
+      if (deferProbes) {
+        if (!existingInFlight) {
+          this.startProbe(cfg.id, adapter, options?.cwd, false, preferredModel);
+        }
+        this.probingAgentIds.add(cfg.id);
+        const placeholder =
+          cached ?? adapter.getCachedProbe?.() ?? this.lastProbes.get(cfg.id);
+        plans.push({
+          kind: 'info',
+          info: this.buildRuntimeInfo(cfg, placeholder, true, false),
+        });
+        continue;
+      }
+
+      let probePromise: Promise<AdapterProbeResult>;
+      const existingInfo = this.inFlightProbeInfo.get(cfg.id);
+      const canReuseExisting =
+        Boolean(existingInFlight) &&
+        (!forceForAgent ||
+          (existingInfo?.force === true &&
+            existingInfo.preferredModel === preferredModel &&
+            existingInfo.adapter === adapter));
+      if (canReuseExisting && existingInFlight) {
+        probePromise = existingInFlight;
+      } else {
+        probePromise = this.startProbe(
+          cfg.id,
+          adapter,
+          options?.cwd,
+          forceForAgent,
+          preferredModel,
+        );
+      }
+      plans.push({ kind: 'probe', cfg, promise: probePromise });
     }
 
+    const results: AgentRuntimeInfo[] = [];
+    for (const plan of plans) {
+      if (plan.kind === 'info') {
+        results.push(plan.info);
+      } else {
+        const probe = await plan.promise;
+        results.push(this.buildRuntimeInfo(plan.cfg, probe, false, false));
+      }
+    }
     return results;
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    const handlers = [...this.disposeProbeHandlers];
+    this.disposeProbeHandlers.clear();
+    for (const handler of handlers) {
+      try {
+        handler();
+      } catch {
+        // Ignore disposal handler failures.
+      }
+    }
+    const waiters = this.probeSlotWaiters.splice(0);
+    for (const resolve of waiters) {
+      resolve(false);
+    }
+    this.activeProbeSlots = 0;
+    this.inFlightProbes.clear();
+    this.inFlightProbeInfo.clear();
+    this.probingAgentIds.clear();
+    this.lastProbes.clear();
+    this.probeListeners.clear();
+
     const all = [...this.adapters.values()];
     this.adapters.clear();
     await Promise.all(all.map((adapter) => adapter.dispose().catch(() => undefined)));
+  }
+
+  private getFreshCachedProbe(
+    adapter: ExternalAgentAdapter,
+    agentId: string,
+    preferredModel: string | undefined,
+    now: number,
+  ): AdapterProbeResult | undefined {
+    if (typeof adapter.hasFreshProbeCache === 'function') {
+      if (!adapter.hasFreshProbeCache(preferredModel)) {
+        return undefined;
+      }
+      return adapter.getCachedProbe?.() ?? this.lastProbes.get(agentId);
+    }
+    const cached = this.lastProbes.get(agentId);
+    return isProbeResultFresh(cached, now) ? cached : undefined;
+  }
+
+  private buildRuntimeInfo(
+    cfg: AgentConfig,
+    probe: AdapterProbeResult | undefined,
+    probing: boolean,
+    disconnected: boolean,
+  ): AgentRuntimeInfo {
+    return {
+      id: cfg.id,
+      name: cfg.name,
+      description: cfg.description,
+      protocol: cfg.protocol,
+      enabled: cfg.enabled,
+      builtin: Boolean(cfg.builtin),
+      command: cfg.command,
+      ...(cfg.fallbackCommands?.length ? { fallbackCommands: [...cfg.fallbackCommands] } : {}),
+      args: [...cfg.args],
+      installed: probe?.installed ?? false,
+      resolvedExecutable: probe?.resolvedExecutable,
+      connected: disconnected ? false : probe?.connected ?? false,
+      models: probe?.models ?? [],
+      currentModel: probe?.currentModel,
+      reasoningOptions: probe?.reasoningOptions ?? [],
+      currentReasoningEffort: probe?.currentReasoningEffort,
+      lastProbeAt: probe?.probedAt,
+      probeError: probe?.error,
+      ...(probing ? { probing: true } : {}),
+    };
+  }
+
+  private startProbe(
+    agentId: string,
+    adapter: ExternalAgentAdapter,
+    cwd: string | undefined,
+    force: boolean,
+    preferredModel: string | undefined,
+  ): Promise<AdapterProbeResult> {
+    const promise = this.executeProbe(agentId, adapter, cwd, force, preferredModel);
+    this.inFlightProbes.set(agentId, promise);
+    this.inFlightProbeInfo.set(agentId, { force, preferredModel, adapter });
+    this.probingAgentIds.add(agentId);
+    void promise.then((probe) => {
+      const isCurrent = this.inFlightProbes.get(agentId) === promise;
+      if (isCurrent) {
+        this.inFlightProbes.delete(agentId);
+        this.inFlightProbeInfo.delete(agentId);
+        this.probingAgentIds.delete(agentId);
+        if (!this.disposed && this.adapters.get(agentId) === adapter) {
+          this.lastProbes.set(agentId, probe);
+        }
+      }
+      if (!this.disposed) {
+        this.probeRevision += 1;
+        this.notifyProbeListeners();
+      }
+    });
+    return promise;
+  }
+
+  private notifyProbeListeners(): void {
+    for (const listener of [...this.probeListeners]) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener errors so probe bookkeeping still completes.
+      }
+    }
+  }
+
+  private executeProbe(
+    agentId: string,
+    adapter: ExternalAgentAdapter,
+    cwd: string | undefined,
+    force: boolean,
+    preferredModel: string | undefined,
+  ): Promise<AdapterProbeResult> {
+    return new Promise<AdapterProbeResult>((resolve) => {
+      let settled = false;
+      let acquired = false;
+      let released = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const releaseSlotOnce = (): void => {
+        if (!acquired || released) return;
+        released = true;
+        this.releaseProbeSlot();
+      };
+
+      const finish = (result: AdapterProbeResult): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        this.disposeProbeHandlers.delete(onDispose);
+        releaseSlotOnce();
+        resolve(result);
+      };
+
+      const onDispose = (): void => {
+        finish(this.buildProbeFailureResult(agentId, 'Probe cancelled: registry disposed'));
+      };
+      this.disposeProbeHandlers.add(onDispose);
+
+      timer = setTimeout(() => {
+        finish(
+          this.buildProbeFailureResult(agentId, `Probe timed out after ${PROBE_TIMEOUT_MS}ms`),
+        );
+      }, PROBE_TIMEOUT_MS);
+      unrefTimerIfPossible(timer);
+
+      void (async () => {
+        try {
+          const granted = await this.acquireProbeSlot();
+          acquired = granted;
+          if (!granted) {
+            finish(this.buildProbeFailureResult(agentId, 'Probe cancelled: registry disposed'));
+            return;
+          }
+          if (settled) {
+            releaseSlotOnce();
+            return;
+          }
+          try {
+            const result = await adapter.probe(cwd, force, preferredModel);
+            finish(result);
+          } catch (error) {
+            finish(
+              this.buildProbeFailureResult(
+                agentId,
+                error instanceof Error ? error.message : String(error),
+              ),
+            );
+          }
+        } catch (error) {
+          finish(
+            this.buildProbeFailureResult(
+              agentId,
+              error instanceof Error ? error.message : String(error),
+            ),
+          );
+        } finally {
+          releaseSlotOnce();
+        }
+      })();
+    });
+  }
+
+  private buildProbeFailureResult(agentId: string, error: string): AdapterProbeResult {
+    const prev = this.lastProbes.get(agentId);
+    return {
+      installed: prev?.installed ?? false,
+      ...(prev?.resolvedExecutable !== undefined
+        ? { resolvedExecutable: prev.resolvedExecutable }
+        : {}),
+      connected: false,
+      models: prev?.models ?? [],
+      ...(prev?.currentModel !== undefined ? { currentModel: prev.currentModel } : {}),
+      reasoningOptions: prev?.reasoningOptions ?? [],
+      ...(prev?.currentReasoningEffort !== undefined
+        ? { currentReasoningEffort: prev.currentReasoningEffort }
+        : {}),
+      error,
+      probedAt: Date.now(),
+    };
+  }
+
+  private acquireProbeSlot(): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    if (this.activeProbeSlots < MAX_CONCURRENT_PROBES) {
+      this.activeProbeSlots += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      this.probeSlotWaiters.push(resolve);
+    });
+  }
+
+  private releaseProbeSlot(): void {
+    if (this.disposed) return;
+    const next = this.probeSlotWaiters.shift();
+    if (next) {
+      next(true);
+      return;
+    }
+    this.activeProbeSlots = Math.max(0, this.activeProbeSlots - 1);
   }
 }

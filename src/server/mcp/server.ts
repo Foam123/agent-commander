@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -16,13 +16,18 @@ import type {
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { ConfigStore } from '../config/store.js';
-import type { TaskManager } from '../tasks/manager.js';
+import type { DashboardStateOrUnchangedOptions, TaskManager } from '../tasks/manager.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
 import {
+  AppCancelTaskInputSchema,
   AppDeleteAgentInputSchema,
   AppDeleteAgentQuotaInputSchema,
+  AppDiscardTaskInputSchema,
   AppExportUsageLedgerInputSchema,
   AppGetStateInputSchema,
+  AppManageWorktreeInputSchema,
+  AppMergeTaskInputSchema,
+  AppResolveApprovalInputSchema,
   AppResetUsageLedgerInputSchema,
   AppSaveAgentInputSchema,
   AppSaveAgentQuotaInputSchema,
@@ -313,23 +318,44 @@ function formatManageWorktreeText(res: ManageWorktreeResult): string {
   }
 }
 
+interface PanelHtmlCacheEntry {
+  resolvedPath: string;
+  mtimeMs: number;
+  html: string;
+}
+
+const panelHtmlCache = new Map<string, PanelHtmlCacheEntry>();
+
 async function resolvePanelHtml(): Promise<string> {
   const override = process.env.AGENT_COMMANDER_APP_HTML;
+  const candidates: string[] = [];
   if (override && existsSync(override)) {
-    return await readFile(override, 'utf8');
+    candidates.push(override);
   }
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
+  candidates.push(
     path.resolve(currentDir, '../ui/commander.html'),
     path.resolve(currentDir, '../../dist/ui/commander.html'),
     path.resolve(currentDir, '../../../dist/ui/commander.html'),
-  ];
+  );
 
   for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return await readFile(candidate, 'utf8');
+    let mtimeMs: number;
+    try {
+      const info = await stat(candidate);
+      if (!info.isFile()) continue;
+      mtimeMs = info.mtimeMs;
+    } catch {
+      continue;
     }
+    const cached = panelHtmlCache.get(candidate);
+    if (cached && cached.mtimeMs === mtimeMs) {
+      return cached.html;
+    }
+    const html = await readFile(candidate, 'utf8');
+    panelHtmlCache.set(candidate, { resolvedPath: candidate, mtimeMs, html });
+    return html;
   }
 
   return '<!doctype html><html><body><p>Agent Commander UI bundle not found. Run npm run build.</p></body></html>';
@@ -740,7 +766,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     async (args) => {
       const state = await taskManager.getDashboardState({
         cwd: args.cwd,
+        backgroundProbe: true,
         usageRange: args.usageRange,
+        includeUsage: args.includeUsage ?? true,
       });
       return {
         content: [
@@ -771,7 +799,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       _meta: SETTINGS_TOOL_META,
     },
     async () => {
-      const state = await taskManager.getDashboardState();
+      const state = await taskManager.getDashboardState({ backgroundProbe: true });
       const summary = [
         `Agent Commander settings (defaultAgent=${state.settings.defaultAgentId}, defaultPermission=${state.settings.defaultPermission}, autoWorktree=${state.settings.autoWorktree})`,
         `agents=${state.agents.length} tasks=${state.tasks.length} pendingApprovals=${state.pendingApprovals.length}`,
@@ -805,11 +833,19 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const state = await taskManager.getDashboardState({
+      const options: DashboardStateOrUnchangedOptions = {
         cwd: args.cwd,
         forceProbe: args.forceProbe,
+        probeAgentIds: args.probeAgentIds,
+        backgroundProbe: !args.forceProbe,
         usageRange: args.usageRange,
-      });
+        includeUsage: args.includeUsage,
+        knownVersion: args.knownVersion,
+      };
+      const state =
+        typeof taskManager.getDashboardStateOrUnchanged === 'function'
+          ? await taskManager.getDashboardStateOrUnchanged(options)
+          : await taskManager.getDashboardState(options);
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -832,7 +868,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const needModelReprobe =
         args.defaultModel !== undefined || args.defaultAgentId !== undefined;
       const state = await taskManager.getDashboardState({
-        forceProbe: needModelReprobe,
+        ...(needModelReprobe
+          ? { forceProbe: true, probeAgentIds: [settings.defaultAgentId] }
+          : { backgroundProbe: true }),
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
       });
       return {
         content: [{ type: 'text', text: `Updated settings (permission=${settings.defaultPermission})` }],
@@ -853,7 +893,13 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     async (args) => {
       await configStore.saveAgent(args);
       await registry.syncFromConfig();
-      const state = await taskManager.getDashboardState({ forceProbe: true });
+      const state = await taskManager.getDashboardState({
+        forceProbe: args.enabled !== false,
+        probeAgentIds: [args.id],
+        backgroundProbe: args.enabled === false,
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+      });
       return {
         content: [{ type: 'text', text: `Saved agent ${args.id}` }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -873,7 +919,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     async (args) => {
       await configStore.deleteAgent(args.agentId);
       await registry.syncFromConfig();
-      const state = await taskManager.getDashboardState();
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: `Deleted agent ${args.agentId}` }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -895,6 +945,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         cwd: args.cwd,
         forceProbe: true,
         usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
       });
       return {
         content: [{ type: 'text', text: 'Probes refreshed' }],
@@ -909,7 +960,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'App Resolve Approval',
       description: 'Approve or reject a pending permission request from the control panel.',
-      inputSchema: ResolveApprovalInputSchema.shape,
+      inputSchema: AppResolveApprovalInputSchema.shape,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -923,7 +974,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
           ...(args.workflowId !== undefined ? { workflowId: args.workflowId } : {}),
           decision: args.decision,
         });
-        const state = await taskManager.getDashboardState();
+        const state = await taskManager.getDashboardState({
+          usageRange: args.usageRange,
+          includeUsage: args.includeUsage,
+          backgroundProbe: true,
+        });
         return {
           content: [
             {
@@ -942,7 +997,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         throw new Error('Either approvalId, approvalIds, or workflowId must be provided.');
       }
       const res = await taskManager.resolveApproval(args.approvalId, args.decision);
-      const state = await taskManager.getDashboardState();
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: `Approval ${res.decision}` }],
         structuredContent: {
@@ -959,12 +1018,16 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'App Cancel Task',
       description: 'Cancel a running task from the control panel.',
-      inputSchema: CancelTaskInputSchema.shape,
+      inputSchema: AppCancelTaskInputSchema.shape,
       _meta: APP_ONLY_META,
     },
     async (args) => {
       await taskManager.cancelTask(args.taskId);
-      const state = await taskManager.getDashboardState();
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: `Cancelled ${args.taskId}` }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -978,7 +1041,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'App Merge Task',
       description: 'Merge a completed worktree task into main workspace from the panel.',
-      inputSchema: MergeTaskInputSchema.shape,
+      inputSchema: AppMergeTaskInputSchema.shape,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -989,7 +1052,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         keepBranch: args.keepBranch,
         keepWorktree: args.keepWorktree,
       });
-      const state = await taskManager.getDashboardState();
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: mergeResult.merged ? 'Merged' : mergeResult.error ?? 'Failed' }],
         structuredContent: {
@@ -1006,12 +1073,16 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'App Discard Task',
       description: 'Discard a task worktree from the panel.',
-      inputSchema: DiscardTaskInputSchema.shape,
+      inputSchema: AppDiscardTaskInputSchema.shape,
       _meta: APP_ONLY_META,
     },
     async (args) => {
       await taskManager.discardTask(args.taskId);
-      const state = await taskManager.getDashboardState();
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: `Discarded ${args.taskId}` }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -1052,9 +1123,13 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const { usageRange, ...quotaInput } = args;
+      const { usageRange, includeUsage, ...quotaInput } = args;
       await configStore.saveAgentQuota(quotaInput);
-      const state = await taskManager.getDashboardState({ usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange,
+        includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: `Saved quota for agent ${args.agentId}` }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -1073,7 +1148,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     },
     async (args) => {
       await configStore.deleteAgentQuota(args.agentId);
-      const state = await taskManager.getDashboardState({ usageRange: args.usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: `Deleted quota for agent ${args.agentId}` }],
         structuredContent: state as unknown as Record<string, unknown>,
@@ -1099,7 +1178,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
             ? { beforeTimestamp: args.beforeTimestamp }
             : {}),
         })) ?? { removed: 0, remaining: 0 };
-      const state = await taskManager.getDashboardState({ usageRange: args.usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [
           {
@@ -1150,12 +1233,17 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       title: 'App Manage Worktrees',
       description:
         'List, preflight, sync, or prune managed and orphan Git worktrees from the control panel.',
-      inputSchema: ManageWorktreeInputSchema.shape,
+      inputSchema: AppManageWorktreeInputSchema.shape,
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const result = await taskManager.manageWorktree(args);
-      const state = await taskManager.getDashboardState();
+      const { usageRange, includeUsage, ...manageInput } = args;
+      const result = await taskManager.manageWorktree(manageInput);
+      const state = await taskManager.getDashboardState({
+        usageRange,
+        includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: formatManageWorktreeText(result) }],
         structuredContent: {

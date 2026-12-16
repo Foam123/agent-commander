@@ -233,10 +233,12 @@ export const AppGetWorkflowsInputSchema = z.object({
 
 export const AppManageWorkflowInputSchema = ManageWorkflowInputSchema.extend({
   usageRange: UsageTimeRangeInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppMergeWorkflowInputSchema = MergeWorkflowInputSchema.extend({
   usageRange: UsageTimeRangeInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppResolveApprovalsBatchInputSchema = z.object({
@@ -244,6 +246,7 @@ export const AppResolveApprovalsBatchInputSchema = z.object({
   workflowId: z.string().min(1).optional(),
   decision: z.enum(['allow', 'deny']),
   usageRange: UsageTimeRangeInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppUpdateSchedulingInputSchema = z.object({
@@ -254,6 +257,7 @@ export const AppUpdateSchedulingInputSchema = z.object({
   defaultTaskTimeoutMs: z.number().finite().min(0).nullable().optional(),
   fallbackChains: z.record(z.string(), z.array(FallbackTargetInputSchema)).optional(),
   usageRange: UsageTimeRangeInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 const APP_ONLY_META = {
@@ -650,9 +654,13 @@ export function registerWorkflowMcpTools(
     },
     async (args) => {
       const engine = await resolveWorkflowEngine();
-      const { usageRange, ...manageInput } = args;
+      const { usageRange, includeUsage, ...manageInput } = args;
       const result = await engine.manageWorkflow(manageInput as ManageWorkflowInput);
-      const state = await taskManager.getDashboardState({ usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange,
+        includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: formatManageResultText(result) }],
         structuredContent: { result, state } as unknown as Record<string, unknown>,
@@ -671,9 +679,13 @@ export function registerWorkflowMcpTools(
     },
     async (args) => {
       const engine = await resolveWorkflowEngine();
-      const { usageRange, ...mergeInput } = args;
+      const { usageRange, includeUsage, ...mergeInput } = args;
       const mergeResult = await engine.mergeWorkflow(mergeInput as MergeWorkflowInput);
-      const state = await taskManager.getDashboardState({ usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange,
+        includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [{ type: 'text', text: formatMergeResultText(mergeResult) }],
         structuredContent: { mergeResult, state } as unknown as Record<string, unknown>,
@@ -691,13 +703,17 @@ export function registerWorkflowMcpTools(
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const { usageRange, approvalIds, workflowId, decision } = args;
+      const { usageRange, includeUsage, approvalIds, workflowId, decision } = args;
       const resolutions = await taskManager.resolveApprovalsBatch({
         ...(approvalIds !== undefined ? { approvalIds } : {}),
         ...(workflowId !== undefined ? { workflowId } : {}),
         decision,
       });
-      const state = await taskManager.getDashboardState({ usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange,
+        includeUsage,
+        backgroundProbe: true,
+      });
       return {
         content: [
           {
@@ -721,7 +737,7 @@ export function registerWorkflowMcpTools(
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const { usageRange, ...schedule } = args;
+      const { usageRange, includeUsage, ...schedule } = args;
       const patch: SchedulingSettingsPatch = {};
       if (schedule.maxConcurrentTasks !== undefined) {
         patch.maxConcurrentTasks = schedule.maxConcurrentTasks;
@@ -742,7 +758,11 @@ export function registerWorkflowMcpTools(
         patch.fallbackChains = schedule.fallbackChains;
       }
       await configStore.updateSchedulingSettings(patch);
-      const state = await taskManager.getDashboardState({ usageRange });
+      const state = await taskManager.getDashboardState({
+        usageRange,
+        includeUsage,
+        backgroundProbe: true,
+      });
       const effectiveScheduling = state.scheduling ?? taskManager.getSchedulingSnapshot();
       return {
         content: [

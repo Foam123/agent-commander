@@ -48,7 +48,8 @@ async function main() {
 
   const bundledJsRaw = uiBundle.outputFiles[0]?.text ?? '';
   const safeJs = bundledJsRaw.replace(/<\/script>/gi, '<\\/script>');
-  const cssText = await readFile(path.join(rootDir, 'src', 'ui', 'styles.css'), 'utf8');
+  const cssRaw = await readFile(path.join(rootDir, 'src', 'ui', 'styles.css'), 'utf8');
+  const { code: cssText } = await esbuild.transform(cssRaw, { loader: 'css', minify: true });
   const htmlTemplate = await readFile(path.join(rootDir, 'src', 'ui', 'index.html'), 'utf8');
 
   const finalHtml = htmlTemplate

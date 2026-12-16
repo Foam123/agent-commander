@@ -119,12 +119,16 @@ export const OpenCommanderPanelInputSchema = z.object({
   cwd: z.string().optional().describe('Optional workspace path for context.'),
   tab: z.enum(['workers', 'agents', 'usage']).optional().describe('Optional initial UI tab.'),
   usageRange: UsageTimeRangeSchema.optional().describe('Optional usage dashboard time range.'),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppGetStateInputSchema = z.object({
   cwd: z.string().optional(),
   forceProbe: z.boolean().optional(),
   usageRange: UsageTimeRangeSchema.optional(),
+  knownVersion: z.string().min(1).optional(),
+  includeUsage: z.boolean().optional(),
+  probeAgentIds: z.array(z.string().min(1)).optional(),
 });
 
 export const AppUpdateSettingsInputSchema = z.object({
@@ -136,6 +140,8 @@ export const AppUpdateSettingsInputSchema = z.object({
   autoWorktree: z.boolean().optional(),
   defaultWaitMs: z.number().int().min(0).max(150000).optional(),
   worktreeDefaults: WorktreeDefaultsInputSchema.nullable().optional(),
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppSaveAgentInputSchema = z.object({
@@ -166,10 +172,14 @@ export const AppSaveAgentInputSchema = z.object({
         .optional(),
     })
     .optional(),
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppDeleteAgentInputSchema = z.object({
   agentId: z.string().min(1),
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const GetUsageStatsInputSchema = z.object({
@@ -197,17 +207,20 @@ export const AppSaveAgentQuotaInputSchema = z.object({
   warnThresholdPct: z.number().finite().min(1).max(100).optional(),
   enforcement: z.enum(['warn', 'block']).default('warn'),
   pricing: PricingConfigInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppDeleteAgentQuotaInputSchema = z.object({
   agentId: z.string().min(1),
   usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppResetUsageLedgerInputSchema = z.object({
   agentId: z.string().min(1).optional(),
   beforeTimestamp: z.number().finite().optional(),
   usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
 
 export const AppExportUsageLedgerInputSchema = z.object({
@@ -246,4 +259,29 @@ export const ManageWorktreeInputSchema = z.object({
   maxAgeHours: z.number().finite().min(0).max(8760).optional().describe('Minimum age in hours before clean/orphan worktrees are pruned.'),
   force: z.boolean().optional().describe('Include dirty/unmerged inactive worktrees when pruning (alias for includeDirty; default false).'),
   includeDirty: z.boolean().optional().describe('Include dirty/unmerged inactive worktrees when pruning (default false).'),
+});
+
+export const AppResolveApprovalInputSchema = ResolveApprovalInputSchema.extend({
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppCancelTaskInputSchema = CancelTaskInputSchema.extend({
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppMergeTaskInputSchema = MergeTaskInputSchema.extend({
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppDiscardTaskInputSchema = DiscardTaskInputSchema.extend({
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppManageWorktreeInputSchema = ManageWorktreeInputSchema.extend({
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
 });
