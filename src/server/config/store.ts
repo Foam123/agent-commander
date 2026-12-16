@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import type {
   AgentConfig,
+  AgentQuotaConfig,
   CliAdapterOptions,
   CliPermissionTier,
   CommanderSettings,
@@ -44,6 +45,28 @@ export const AgentConfigSchema = z.object({
   cliOptions: CliAdapterOptionsSchema.optional(),
 });
 
+const nonNegativeFiniteNumber = z.number().finite().min(0);
+
+export const PricingConfigSchema = z.object({
+  currency: z.string().trim().min(1),
+  inputPerMillion: nonNegativeFiniteNumber,
+  outputPerMillion: nonNegativeFiniteNumber,
+  cachedInputPerMillion: nonNegativeFiniteNumber.optional(),
+});
+
+export const AgentQuotaConfigSchema = z.object({
+  agentId: z.string().min(1),
+  dailyTokenLimit: nonNegativeFiniteNumber.optional(),
+  monthlyTokenLimit: nonNegativeFiniteNumber.optional(),
+  dailyCostLimit: nonNegativeFiniteNumber.optional(),
+  monthlyCostLimit: nonNegativeFiniteNumber.optional(),
+  rpmLimit: nonNegativeFiniteNumber.optional(),
+  tpmLimit: nonNegativeFiniteNumber.optional(),
+  warnThresholdPct: z.number().finite().min(1).max(100).optional(),
+  enforcement: z.enum(['warn', 'block']),
+  pricing: PricingConfigSchema.optional(),
+});
+
 const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
@@ -53,6 +76,7 @@ const CommanderSettingsSchema = z.object({
   autoWorktree: z.boolean().default(true),
   defaultWaitMs: z.number().int().min(0).max(150000).default(120000),
   agents: z.array(AgentConfigSchema).default([]),
+  quotas: z.record(z.string(), AgentQuotaConfigSchema).optional(),
 });
 
 export interface ResolveDefaultDataDirOptions {
@@ -274,8 +298,10 @@ export class ConfigStore {
       const validated = CommanderSettingsSchema.parse(parsedJson);
       const mergedAgents = mergeAgentsWithBuiltins(validated.agents);
       const defaultAgentExists = mergedAgents.some((a) => a.id === validated.defaultAgentId);
+      const quotas = validated.quotas;
       this.settings = {
         ...validated,
+        ...(quotas ? { quotas } : {}),
         defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
         agents: mergedAgents,
       };
@@ -367,11 +393,51 @@ export class ConfigStore {
     const defaultAgentId =
       this.settings.defaultAgentId === agentId ? 'dsh' : this.settings.defaultAgentId;
 
-    this.settings = {
+    const next: CommanderSettings = {
       ...this.settings,
       defaultAgentId,
       agents,
     };
+    if (next.quotas) {
+      const remaining = { ...next.quotas };
+      delete remaining[agentId];
+      if (Object.keys(remaining).length > 0) {
+        next.quotas = remaining;
+      } else {
+        delete next.quotas;
+      }
+    }
+    this.settings = next;
+    await this.save();
+    return this.getSettings();
+  }
+
+  async saveAgentQuota(input: AgentQuotaConfig): Promise<CommanderSettings> {
+    const parsed = AgentQuotaConfigSchema.parse(input);
+    const quotas = {
+      ...(this.settings.quotas ?? {}),
+      [parsed.agentId]: parsed,
+    };
+    this.settings = {
+      ...this.settings,
+      quotas,
+    };
+    await this.save();
+    return this.getSettings();
+  }
+
+  async deleteAgentQuota(agentId: string): Promise<CommanderSettings> {
+    const next: CommanderSettings = { ...this.settings };
+    if (next.quotas) {
+      const remaining = { ...next.quotas };
+      delete remaining[agentId];
+      if (Object.keys(remaining).length > 0) {
+        next.quotas = remaining;
+      } else {
+        delete next.quotas;
+      }
+    }
+    this.settings = next;
     await this.save();
     return this.getSettings();
   }

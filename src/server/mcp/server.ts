@@ -8,19 +8,28 @@ import {
   registerAppTool,
 } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { TaskRecord } from '../../shared/types.js';
+import type {
+  AgentQuotaStatus,
+  TaskRecord,
+  UsageDashboardSummary,
+} from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { ConfigStore } from '../config/store.js';
 import type { TaskManager } from '../tasks/manager.js';
 import {
   AppDeleteAgentInputSchema,
+  AppDeleteAgentQuotaInputSchema,
+  AppExportUsageLedgerInputSchema,
   AppGetStateInputSchema,
+  AppResetUsageLedgerInputSchema,
   AppSaveAgentInputSchema,
+  AppSaveAgentQuotaInputSchema,
   AppUpdateSettingsInputSchema,
   CancelTaskInputSchema,
   DiscardTaskInputSchema,
   DispatchTaskInputSchema,
   GetTaskStatusInputSchema,
+  GetUsageStatsInputSchema,
   InspectTaskDiffInputSchema,
   ListAgentsInputSchema,
   MergeTaskInputSchema,
@@ -109,8 +118,102 @@ function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
     changedFiles: task.diffSummary?.changedFiles,
     diffStat: task.diffSummary?.statText,
     usage: task.usage,
+    metrics: task.metrics,
     durationMs: (task.completedAt ?? Date.now()) - task.createdAt,
   };
+}
+
+function formatCostText(amount: number, currency: string, estimated?: boolean): string {
+  const formatted = Number.isInteger(amount)
+    ? String(amount)
+    : String(Math.round(amount * 1_000_000) / 1_000_000);
+  return `${formatted} ${currency}${estimated ? ' (est)' : ''}`;
+}
+
+function formatTaskUsageLine(task: TaskRecord): string | undefined {
+  if (task.status !== 'completed') return undefined;
+  const usage = task.usage;
+  const metrics = task.metrics;
+  if (!usage && !metrics) return undefined;
+
+  const parts: string[] = [];
+  if (usage) {
+    const totalTokens = usage.totalTokens ?? usage.used;
+    const detailParts: string[] = [];
+    if (usage.inputTokens !== undefined) detailParts.push(`in=${usage.inputTokens}`);
+    if (usage.outputTokens !== undefined) detailParts.push(`out=${usage.outputTokens}`);
+    if (usage.cachedInputTokens !== undefined) {
+      detailParts.push(`cached=${usage.cachedInputTokens}`);
+    }
+    parts.push(
+      `tokens=${totalTokens}${detailParts.length > 0 ? ` (${detailParts.join(' ')})` : ''}`,
+    );
+    if (usage.cost) {
+      parts.push(
+        `cost=${formatCostText(usage.cost.amount, usage.cost.currency, usage.cost.estimated)}`,
+      );
+    }
+  }
+  if (metrics) {
+    parts.push(`duration=${metrics.durationMs}ms`);
+    if (metrics.ttftMs !== undefined) {
+      parts.push(`ttft=${Math.round(metrics.ttftMs)}ms`);
+    }
+    if (metrics.outputTokensPerSec !== undefined) {
+      parts.push(`speed=${metrics.outputTokensPerSec} tok/s`);
+    }
+    if (metrics.charsPerSec !== undefined) {
+      parts.push(`chars/s=${metrics.charsPerSec}`);
+    }
+    if (metrics.apiDurationMs !== undefined) {
+      parts.push(`api=${metrics.apiDurationMs}ms`);
+    }
+  }
+  return `Usage: ${parts.join(', ')}`;
+}
+
+function formatQuotaBrief(quota: AgentQuotaStatus): string {
+  const parts = [
+    `todayTokens=${quota.todayTokens}`,
+    `todayCost=${quota.todayCost} ${quota.currency}`,
+  ];
+  if (quota.blocked) {
+    parts.push(
+      `[QUOTA BLOCKED]${quota.reasons.length > 0 ? ` ${quota.reasons.join('; ')}` : ''}`,
+    );
+  } else if (quota.level === 'warning' || quota.level === 'exceeded') {
+    parts.push(
+      `[QUOTA WARNING]${quota.reasons.length > 0 ? ` ${quota.reasons.join('; ')}` : ''}`,
+    );
+  }
+  return parts.join(' ');
+}
+
+function formatUsageSummaryText(summary: UsageDashboardSummary): string {
+  const totals = summary.totals;
+  const costText =
+    Object.entries(totals.totalCostByCurrency)
+      .map(([currency, amount]) => `${amount} ${currency}`)
+      .join(', ') || 'none';
+  const lines = [
+    `Usage (${summary.range}): tasks=${totals.totalTasks} completed=${totals.succeededTasks} failed=${totals.failedTasks} cancelled=${totals.cancelledTasks} tokens=${totals.totalTokens} cost=${costText} currentRpm=${totals.currentRpm} currentTpm=${totals.currentTpm}`,
+    ...summary.byAgent.map((agent) => {
+      const quota = agent.quotaStatus;
+      const agentCost =
+        Object.entries(agent.totalCostByCurrency)
+          .map(([currency, amount]) => `${amount} ${currency}`)
+          .join(', ') || 'none';
+      const quotaFlag = quota.blocked
+        ? ' [QUOTA BLOCKED]'
+        : quota.level === 'warning' || quota.level === 'exceeded'
+          ? ' [QUOTA WARNING]'
+          : '';
+      return `- ${agent.agentId} (${agent.agentName}): tasks=${agent.totalTasks} active=${agent.activeTasks} tokens=${agent.totalTokens} cost=${agentCost} quota=${quota.level}${quotaFlag}${
+        quota.reasons.length > 0 ? ` (${quota.reasons.join('; ')})` : ''
+      }`;
+    }),
+  ];
+  return lines.join('\n');
 }
 
 function summarizeTaskText(task: TaskRecord): string {
@@ -134,7 +237,8 @@ function summarizeTaskText(task: TaskRecord): string {
           .join(', ')}`
       : '';
   const body = task.outputText ? `\n\n${task.outputText.slice(0, 12000)}` : '';
-  return `${header}${filesInfo}${body}`;
+  const usageLine = formatTaskUsageLine(task);
+  return `${header}${filesInfo}${body}${usageLine ? `\n${usageLine}` : ''}`;
 }
 
 async function resolvePanelHtml(): Promise<string> {
@@ -168,7 +272,7 @@ export function createCommanderMcpServer(deps: {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.2.0',
+    version: '0.3.0',
   });
 
   // 1. Register MCP App UI HTML resource
@@ -205,9 +309,13 @@ export function createCommanderMcpServer(deps: {
     },
     async (args) => {
       const settings = configStore.getSettings();
-      const agents = await registry.listRuntimeInfo({
+      const runtimeAgents = await registry.listRuntimeInfo({
         cwd: args.cwd,
         forceProbe: args.forceProbe,
+      });
+      const agents = runtimeAgents.map((agent) => {
+        const quotaStatus = taskManager.getAgentQuotaStatus?.(agent.id);
+        return quotaStatus ? { ...agent, quotaStatus } : agent;
       });
       const activeTasks = taskManager
         .listTasks()
@@ -233,7 +341,7 @@ export function createCommanderMcpServer(deps: {
           (a) =>
             `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
               a.probeError ? ` error="${a.probeError}"` : ''
-            }`,
+            }${a.quotaStatus ? ` ${formatQuotaBrief(a.quotaStatus)}` : ''}`,
         ),
         `activeTasks=${activeTasks.length} pendingApprovals=${pendingApprovals.length}`,
       ].join('\n');
@@ -241,6 +349,36 @@ export function createCommanderMcpServer(deps: {
       return {
         content: [{ type: 'text', text: summary }],
         structuredContent: payload,
+      };
+    },
+  );
+
+  server.registerTool(
+    'get_usage_stats',
+    {
+      title: 'Get Agent Usage Statistics',
+      description:
+        'Inspect token, cost, speed, request-rate, and quota usage statistics for external agents across today, 7d, 30d, or all time.',
+      inputSchema: GetUsageStatsInputSchema,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args) => {
+      const range = args.range ?? args.usageRange ?? 'today';
+      const summary = taskManager.getUsageSummary?.(range, args.agentId);
+      if (!summary) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Usage statistics are unavailable for the configured task manager.',
+            },
+          ],
+          structuredContent: { range } as unknown as Record<string, unknown>,
+        };
+      }
+      return {
+        content: [{ type: 'text', text: formatUsageSummaryText(summary) }],
+        structuredContent: summary as unknown as Record<string, unknown>,
       };
     },
   );
@@ -434,7 +572,10 @@ export function createCommanderMcpServer(deps: {
       _meta: OPEN_PANEL_TOOL_META,
     },
     async (args) => {
-      const state = await taskManager.getDashboardState({ cwd: args.cwd });
+      const state = await taskManager.getDashboardState({
+        cwd: args.cwd,
+        usageRange: args.usageRange,
+      });
       return {
         content: [
           {
@@ -501,6 +642,7 @@ export function createCommanderMcpServer(deps: {
       const state = await taskManager.getDashboardState({
         cwd: args.cwd,
         forceProbe: args.forceProbe,
+        usageRange: args.usageRange,
       });
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -586,6 +728,7 @@ export function createCommanderMcpServer(deps: {
       const state = await taskManager.getDashboardState({
         cwd: args.cwd,
         forceProbe: true,
+        usageRange: args.usageRange,
       });
       return {
         content: [{ type: 'text', text: 'Probes refreshed' }],
@@ -694,6 +837,106 @@ export function createCommanderMcpServer(deps: {
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: diffResult as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_save_agent_quota',
+    {
+      title: 'App Save Agent Quota',
+      description:
+        'Create or update token, cost, RPM/TPM, warning threshold, enforcement mode, and pricing quota settings for an agent.',
+      inputSchema: AppSaveAgentQuotaInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const { usageRange, ...quotaInput } = args;
+      await configStore.saveAgentQuota(quotaInput);
+      const state = await taskManager.getDashboardState({ usageRange });
+      return {
+        content: [{ type: 'text', text: `Saved quota for agent ${args.agentId}` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_delete_agent_quota',
+    {
+      title: 'App Delete Agent Quota',
+      description: 'Remove quota configuration for an agent.',
+      inputSchema: AppDeleteAgentQuotaInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      await configStore.deleteAgentQuota(args.agentId);
+      const state = await taskManager.getDashboardState({ usageRange: args.usageRange });
+      return {
+        content: [{ type: 'text', text: `Deleted quota for agent ${args.agentId}` }],
+        structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_reset_usage_ledger',
+    {
+      title: 'App Reset Usage Ledger',
+      description:
+        'Clear usage ledger entries, optionally scoped to one agent and/or entries before a timestamp.',
+      inputSchema: AppResetUsageLedgerInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const result =
+        (await taskManager.resetUsageLedger?.({
+          ...(args.agentId ? { agentId: args.agentId } : {}),
+          ...(args.beforeTimestamp !== undefined
+            ? { beforeTimestamp: args.beforeTimestamp }
+            : {}),
+        })) ?? { removed: 0, remaining: 0 };
+      const state = await taskManager.getDashboardState({ usageRange: args.usageRange });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Reset usage ledger (removed=${result.removed}, remaining=${result.remaining})`,
+          },
+        ],
+        structuredContent: {
+          removed: result.removed,
+          remaining: result.remaining,
+          state,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_export_usage_ledger',
+    {
+      title: 'App Export Usage Ledger',
+      description: 'Export filtered usage ledger entries as JSON or CSV.',
+      inputSchema: AppExportUsageLedgerInputSchema.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const range = args.range ?? args.usageRange ?? 'today';
+      const exported = taskManager.exportUsageLedger?.(args.format, range, args.agentId) ?? '';
+      return {
+        content: [{ type: 'text', text: exported }],
+        structuredContent: {
+          format: args.format,
+          range,
+          ...(args.agentId ? { agentId: args.agentId } : {}),
+          content: exported,
+        },
       };
     },
   );

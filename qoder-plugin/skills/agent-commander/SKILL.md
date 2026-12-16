@@ -18,16 +18,19 @@ descriptionZh: >-
 # Agent Commander Runbook (Qoder)
 
 You are the Commander. Call the `commander` MCP server tools directly — `list_agents`,
-`dispatch_task`, `wait_task`, `get_task_status`, `cancel_task`, `resolve_approval`,
-`inspect_task_diff`, `merge_task`, `discard_task`, `open_commander_panel` — instead of describing
-them to the user.
+`get_usage_stats`, `dispatch_task`, `wait_task`, `get_task_status`, `cancel_task`,
+`resolve_approval`, `inspect_task_diff`, `merge_task`, `discard_task`, `open_commander_panel` —
+instead of describing them to the user.
 
 ## Commander Role & Division of Labor
 
 1. Call `list_agents` before starting any implementation work (optionally with the workspace
    `cwd`) to read `commanderEnabled`, `defaultPermission`, `defaultAgentId`, `autoWorktree`,
    the installed workers with their live `models` / `reasoningOptions`, active tasks, and
-   `pendingApprovals`.
+   `pendingApprovals`. It also reports each agent's `quotaStatus` (`ok` / `warning` / `exceeded` /
+   `blocked`, with reasons, today/month tokens & cost, and live `RPM` / `TPM`): avoid blocked
+   agents unless the user explicitly overrides, and inform the user when an agent is warned or
+   exceeded so they can switch agents or adjust quota.
 2. When `commanderEnabled` is `true`, keep **planning, read-only codebase exploration, task
    decomposition, diff review, and final reporting in Qoder**, and delegate **file edits,
    refactoring, debugging, test authoring, and build/test commands** to external workers via
@@ -90,7 +93,8 @@ them to the user.
 ## 6. Open the Agent Commander Control Panel
 
 Call `open_commander_panel` to show the interactive panel; pass `tab: "agents"` to land on worker,
-model, and permission configuration, or omit it for the Workers dashboard.
+model, and permission configuration, `tab: "usage"` to open the **用量与额度** usage/quota tab, or
+omit it for the Workers dashboard.
 
 Users can open the same panel without the tool:
 
@@ -98,4 +102,14 @@ Users can open the same panel without the tool:
 - Session right sidebar **+ → Apps → Agent Commander**
 
 Use the panel to switch the permission tier (`read-only` / `workspace-write` / `full-access`),
-toggle commander mode, register custom ACP or CLI agents, and approve or merge tasks visually.
+toggle commander mode, register custom ACP or CLI agents, approve or merge tasks visually, and
+manage per-agent quotas, pricing, ledger export (JSON/CSV), and ledger reset in the usage tab.
+
+## 7. Usage, Quota & Rate Monitoring
+
+1. Call the read-only `get_usage_stats({ range?: "today" | "7d" | "30d" | "all", agentId? })` tool
+   for token/cost totals, average speed/TTFT, live RPM/TPM, per-agent quota status, per-model
+   breakdown, and the 14-day usage series.
+2. If `dispatch_task` is rejected by a blocking quota, relay the quota reasons to the user and
+   suggest adjusting the quota or pricing in the Agent Commander usage tab, switching to another
+   agent, or explicitly confirming `ignoreQuota: true`.

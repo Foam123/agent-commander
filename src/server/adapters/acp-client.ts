@@ -364,7 +364,7 @@ export class AcpClientManager {
         {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: 'agent-commander', version: '0.2.0' },
+          clientInfo: { name: 'agent-commander', version: '0.3.0' },
         },
         signal ? { cancellationSignal: signal } : undefined,
       );
@@ -451,7 +451,20 @@ export class AcpClientManager {
         break;
       }
       case 'usage_update': {
-        listener?.onUsage?.({ used: update.used, size: update.size });
+        const rawCost = update.cost;
+        const cost =
+          rawCost &&
+          typeof rawCost.amount === 'number' &&
+          Number.isFinite(rawCost.amount) &&
+          typeof rawCost.currency === 'string' &&
+          rawCost.currency.trim()
+            ? { amount: rawCost.amount, currency: rawCost.currency.trim() }
+            : undefined;
+        listener?.onUsage?.({
+          used: update.used,
+          size: update.size,
+          ...(cost ? { cost } : {}),
+        });
         break;
       }
       case 'config_option_update': {

@@ -67,6 +67,24 @@ function matchReasoningChoice(options: ReasoningOption[], requested: string): st
   return options.find((o) => o.name.toLowerCase() === lower || o.value.toLowerCase() === lower)?.value;
 }
 
+function isSameUsageInfo(a: UsageInfo | undefined, b: UsageInfo | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.used === b.used &&
+    a.size === b.size &&
+    a.totalTokens === b.totalTokens &&
+    a.inputTokens === b.inputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cachedWriteTokens === b.cachedWriteTokens &&
+    a.thoughtTokens === b.thoughtTokens &&
+    a.cost?.amount === b.cost?.amount &&
+    a.cost?.currency === b.cost?.currency &&
+    a.cost?.estimated === b.cost?.estimated
+  );
+}
+
 type SessionResponseWithLegacyModels = {
   models?: LegacyAcpSessionModels | null;
 };
@@ -439,6 +457,32 @@ export class AcpAdapter implements ExternalAgentAdapter {
         sessionId,
         prompt: [{ type: 'text', text: request.prompt }],
       });
+
+      const promptUsage = promptRes.usage;
+      if (promptUsage) {
+        const nextUsage: UsageInfo = {
+          ...(latestUsage ?? { used: promptUsage.totalTokens, size: 0 }),
+          totalTokens: promptUsage.totalTokens,
+          inputTokens: promptUsage.inputTokens,
+          outputTokens: promptUsage.outputTokens,
+          ...(typeof promptUsage.thoughtTokens === 'number' &&
+          Number.isFinite(promptUsage.thoughtTokens)
+            ? { thoughtTokens: promptUsage.thoughtTokens }
+            : {}),
+          ...(typeof promptUsage.cachedReadTokens === 'number' &&
+          Number.isFinite(promptUsage.cachedReadTokens)
+            ? { cachedInputTokens: promptUsage.cachedReadTokens }
+            : {}),
+          ...(typeof promptUsage.cachedWriteTokens === 'number' &&
+          Number.isFinite(promptUsage.cachedWriteTokens)
+            ? { cachedWriteTokens: promptUsage.cachedWriteTokens }
+            : {}),
+        };
+        if (!isSameUsageInfo(latestUsage, nextUsage)) {
+          latestUsage = nextUsage;
+          callbacks.onUsage?.(nextUsage);
+        }
+      }
 
       if (this.cachedProbe && parsedConfig.models.length > 0) {
         this.cachedProbe = {

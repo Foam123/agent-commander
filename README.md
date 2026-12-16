@@ -132,17 +132,17 @@ If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.2
 
 #### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
 
-1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.2.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.3.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
 2. Verify the SHA-256 checksum:
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.2.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.2.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.3.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.3.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.2.0.zip.sha256
-   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.2.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.3.0.zip.sha256
+   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.3.0.zip.sha256
    ```
 3. The archive has a **flat root** (it directly contains `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs`), so extract its contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (not loosely into `~/.gemini/config/plugins/`).
 4. Optional: pre-warm the ACP model probe cache:
@@ -169,7 +169,7 @@ npm run smoke:powertools     # Optional: verify Companion Protocol v1 behavior
 ```
 
 - **Coexistence**: Runs independently from both `agy-powertools` and full `agent-commander`. Contains no `rules/AGENTS.md` and never touches Powertools files or OS keyrings.
-- **Paths & Uninstall**: Reads `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback, read-only, optional) and stores its own cache/session mapping in `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`. Run `npm run uninstall:powertools` or delete those folders to uninstall cleanly. See [`powertools-mod/README.md`](./powertools-mod/README.md).
+- **Paths & Uninstall**: Reads `~/.gemini/antigravity/plugin_data/agent-commander/config.json` (falling back to `~/.gemini/config/plugin-data/agent-commander/config.json`, with legacy `settings.json` fallback in either directory; read-only, optional) and stores its own cache/session mapping in `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`. Run `npm run uninstall:powertools` or delete those folders to uninstall cleanly. See [`powertools-mod/README.md`](./powertools-mod/README.md).
 
 ### Optional End-to-End Verification
 

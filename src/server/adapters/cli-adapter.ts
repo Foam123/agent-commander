@@ -6,6 +6,7 @@ import type {
   CliAdapterOptions,
   CliNdjsonDialect,
   CliPermissionTier,
+  CostInfo,
   UsageInfo,
 } from '../../shared/types.js';
 import { detectCommand, resolveSpawnSpec } from '../config/presets.js';
@@ -81,6 +82,60 @@ function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+function pickFiniteNumber(rec: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = asFiniteNumber(rec[key]);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function extractThoughtTokens(rec: Record<string, unknown>): number | undefined {
+  const direct = pickFiniteNumber(rec, [
+    'thought_tokens',
+    'thoughtTokens',
+    'reasoning_tokens',
+    'reasoningTokens',
+    'thinking_tokens',
+    'thinkingTokens',
+  ]);
+  if (direct !== undefined) return direct;
+  const details = asRecord(rec.output_tokens_details) ?? asRecord(rec.outputTokensDetails);
+  return details
+    ? pickFiniteNumber(details, ['reasoning_tokens', 'reasoningTokens', 'thought_tokens'])
+    : undefined;
+}
+
+function extractCachedWriteTokens(rec: Record<string, unknown>): number | undefined {
+  return pickFiniteNumber(rec, [
+    'cache_creation_input_tokens',
+    'cached_write_tokens',
+    'cachedWriteTokens',
+    'cache_write_input_tokens',
+  ]);
+}
+
+function extractCostInfo(rec: Record<string, unknown>): CostInfo | undefined {
+  const costRec = asRecord(rec.cost);
+  if (costRec) {
+    const amount = asFiniteNumber(costRec.amount);
+    const currency = typeof costRec.currency === 'string' ? costRec.currency.trim() : '';
+    if (amount !== undefined && currency) {
+      const estimated = typeof costRec.estimated === 'boolean' ? costRec.estimated : undefined;
+      return {
+        amount,
+        currency,
+        ...(estimated !== undefined ? { estimated } : {}),
+      };
+    }
+  }
+  const totalCostUsd = pickFiniteNumber(rec, ['total_cost_usd', 'totalCostUsd']);
+  if (totalCostUsd !== undefined) {
+    return { amount: totalCostUsd, currency: 'USD' };
+  }
+  return undefined;
+}
+
 function truncatePreview(text: string, maxLen = 600): string {
   const trimmed = text.trim();
   if (!trimmed) return '';
@@ -132,16 +187,24 @@ function extractClaudeUsage(rawUsage: unknown, modelUsage?: unknown): UsageInfo 
   const output = asFiniteNumber(rec.output_tokens) ?? 0;
   const inputTokens = input + cacheCreation;
   const used = inputTokens + cacheRead + output;
-  if (used === 0 && input === 0 && output === 0 && cacheRead === 0) {
+  if (used === 0 && input === 0 && output === 0 && cacheRead === 0 && cacheCreation === 0) {
     return undefined;
   }
   const size = extractContextWindowFromModelUsage(modelUsage);
+  const totalTokens = pickFiniteNumber(rec, ['total_tokens', 'totalTokens']) ?? used;
+  const cachedWriteTokens = extractCachedWriteTokens(rec);
+  const thoughtTokens = extractThoughtTokens(rec);
+  const cost = extractCostInfo(rec);
   return {
     used,
     size,
+    totalTokens,
     inputTokens,
     outputTokens: output,
     cachedInputTokens: cacheRead,
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cost ? { cost } : {}),
   };
 }
 
@@ -151,16 +214,24 @@ function extractCodexUsage(rawUsage: unknown): UsageInfo | undefined {
   const inputTokens = asFiniteNumber(rec.input_tokens) ?? 0;
   const cachedInputTokens = asFiniteNumber(rec.cached_input_tokens) ?? 0;
   const outputTokens = asFiniteNumber(rec.output_tokens) ?? 0;
-  const used = asFiniteNumber(rec.total_tokens) ?? inputTokens + outputTokens;
+  const totalTokens = asFiniteNumber(rec.total_tokens) ?? inputTokens + outputTokens;
+  const used = totalTokens;
   if (used === 0 && inputTokens === 0 && outputTokens === 0) {
     return undefined;
   }
+  const cachedWriteTokens = extractCachedWriteTokens(rec);
+  const thoughtTokens = extractThoughtTokens(rec);
+  const cost = extractCostInfo(rec);
   return {
     used,
     size: 0,
+    totalTokens,
     inputTokens,
     outputTokens,
     cachedInputTokens,
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cost ? { cost } : {}),
   };
 }
 
@@ -170,17 +241,25 @@ function extractGeminiUsage(rawStats: unknown): UsageInfo | undefined {
   const inputTokens = asFiniteNumber(rec.input_tokens) ?? asFiniteNumber(rec.prompt_tokens) ?? 0;
   const outputTokens = asFiniteNumber(rec.output_tokens) ?? asFiniteNumber(rec.candidates_tokens) ?? 0;
   const cachedInputTokens = asFiniteNumber(rec.cached) ?? asFiniteNumber(rec.cached_tokens) ?? 0;
-  const used = asFiniteNumber(rec.total_tokens) ?? inputTokens + outputTokens;
+  const totalTokens = asFiniteNumber(rec.total_tokens) ?? inputTokens + outputTokens;
+  const used = totalTokens;
   if (used === 0 && inputTokens === 0 && outputTokens === 0) {
     return undefined;
   }
   const size = asFiniteNumber(rec.context_window) ?? 0;
+  const cachedWriteTokens = extractCachedWriteTokens(rec);
+  const thoughtTokens = extractThoughtTokens(rec);
+  const cost = extractCostInfo(rec);
   return {
     used,
     size,
+    totalTokens,
     inputTokens,
     outputTokens,
     cachedInputTokens,
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+    ...(cost ? { cost } : {}),
   };
 }
 
@@ -190,18 +269,28 @@ function extractGenericUsage(rawUsage: unknown): UsageInfo | undefined {
   const directUsed = asFiniteNumber(rec.used);
   const directSize = asFiniteNumber(rec.size);
   if (directUsed !== undefined) {
+    const totalTokens = pickFiniteNumber(rec, ['totalTokens', 'total_tokens']) ?? directUsed;
+    const inputTokens = pickFiniteNumber(rec, ['inputTokens', 'input_tokens']);
+    const outputTokens = pickFiniteNumber(rec, ['outputTokens', 'output_tokens']);
+    const cachedInputTokens = pickFiniteNumber(rec, [
+      'cachedInputTokens',
+      'cached_input_tokens',
+      'cachedReadTokens',
+      'cache_read_input_tokens',
+    ]);
+    const cachedWriteTokens = extractCachedWriteTokens(rec);
+    const thoughtTokens = extractThoughtTokens(rec);
+    const cost = extractCostInfo(rec);
     return {
       used: directUsed,
       size: directSize ?? 0,
-      ...(asFiniteNumber(rec.inputTokens) !== undefined
-        ? { inputTokens: asFiniteNumber(rec.inputTokens) }
-        : {}),
-      ...(asFiniteNumber(rec.outputTokens) !== undefined
-        ? { outputTokens: asFiniteNumber(rec.outputTokens) }
-        : {}),
-      ...(asFiniteNumber(rec.cachedInputTokens) !== undefined
-        ? { cachedInputTokens: asFiniteNumber(rec.cachedInputTokens) }
-        : {}),
+      totalTokens,
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+      ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+      ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
+      ...(cost ? { cost } : {}),
     };
   }
   return extractClaudeUsage(rec) ?? extractCodexUsage(rec) ?? extractGeminiUsage(rec);
@@ -219,6 +308,7 @@ interface NdjsonParseState {
   sawGeminiDelta: boolean;
   startedToolCalls: Set<string>;
   completedItemIds: Set<string>;
+  apiDurationMs?: number;
 }
 
 interface NdjsonDispatchContext {
@@ -391,8 +481,16 @@ function handleClaudeNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispat
   }
 
   if (type === 'result') {
+    const apiDurationMs = asFiniteNumber(evt.duration_api_ms);
+    if (apiDurationMs !== undefined) {
+      state.apiDurationMs = apiDurationMs;
+    }
     const resultUsage = extractClaudeUsage(evt.usage, evt.modelUsage);
     if (resultUsage) {
+      const outerCost = extractCostInfo(evt);
+      if (outerCost) {
+        resultUsage.cost = outerCost;
+      }
       ctx.emitUsage(resultUsage);
     }
     const subtype = typeof evt.subtype === 'string' ? evt.subtype : '';
@@ -976,6 +1074,7 @@ export class CliAdapter implements ExternalAgentAdapter {
       outputText: finalText,
       ...(state.thoughtSummary.trim() ? { thoughtSummary: state.thoughtSummary.trim() } : {}),
       ...(state.latestUsage ? { usage: state.latestUsage } : {}),
+      ...(state.apiDurationMs !== undefined ? { apiDurationMs: state.apiDurationMs } : {}),
     };
   }
 

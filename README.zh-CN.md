@@ -132,17 +132,17 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 #### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
 
-1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.2.0`）。
+1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.3.0`）。
 2. 校验 SHA-256 指纹：
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.2.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.2.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.3.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.3.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.2.0.zip.sha256
-   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.2.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.3.0.zip.sha256
+   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.3.0.zip.sha256
    ```
 3. 该 ZIP 压缩包根目录直接包含 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`（扁平结构），请将压缩包内容直接解压**到** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` 目录内（注意不要直接解压到 `~/.gemini/config/plugins/` 散落存放）。
 4. 可选：预热 ACP 模型列表缓存（将冷启动探测结果写入伴生插件私有缓存）：
@@ -169,7 +169,7 @@ npm run smoke:powertools     # 可选：运行 Companion Protocol v1 冒烟验�
 ```
 
 - **和平共存**：与 `agy-powertools` 及完整版 `agent-commander` 互不覆盖；伴生包内不含 `rules/AGENTS.md`，不触碰 Powertools 本体或系统钥匙串。
-- **路径与卸载**：仅可选只读 `~/.gemini/config/plugin-data/agent-commander/config.json`（兼容旧版 `settings.json`），私有缓存与会话映射存放在 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`；运行 `npm run uninstall:powertools` 或直接删除目录即可彻底卸载，详情见 [`powertools-mod/README.md`](./powertools-mod/README.md)。
+- **路径与卸载**：仅可选只读 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`（不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`，两处均兼容旧版 `settings.json`），私有缓存与会话映射存放在 `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`；运行 `npm run uninstall:powertools` 或直接删除目录即可彻底卸载，详情见 [`powertools-mod/README.md`](./powertools-mod/README.md)。
 
 ### 可选：端到端冒烟验证
 

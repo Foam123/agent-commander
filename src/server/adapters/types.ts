@@ -60,6 +60,7 @@ export interface AdapterTurnResult {
   currentModel?: string;
   reasoningOptions?: ReasoningOption[];
   currentReasoningEffort?: string;
+  apiDurationMs?: number;
 }
 
 export interface AdapterProbeResult {

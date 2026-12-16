@@ -7,12 +7,18 @@ import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import type {
   AgentConfig,
+  AgentQuotaStatus,
   AgentRuntimeInfo,
+  AgentUsageSummary,
+  CostInfo,
   DashboardState,
   DiffSummary,
+  ModelUsageSummary,
   PendingApproval,
   PermissionTier,
   TaskRecord,
+  UsageDashboardSummary,
+  UsageTimeRange,
 } from '../shared/types.js';
 
 const ToggleAuxPaneSchema = z.object({ isError: z.boolean().optional() }).passthrough();
@@ -20,13 +26,17 @@ const EmptyOrErrorSchema = z.object({ isError: z.boolean().optional() }).passthr
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.2.0' },
+  { name: 'Agent Commander', version: '0.3.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
 
 let currentState: DashboardState | undefined;
-let activeTab: 'workers' | 'agents' = 'workers';
+let activeTab: 'workers' | 'agents' | 'usage' = 'workers';
+let usageRange: UsageTimeRange = 'today';
+let editingQuotaAgentId: string | undefined;
+let exportModal: { format: 'json' | 'csv'; content: string } | undefined;
+let confirmResetUsage = false;
 let busyAction = false;
 let inFlightPoll = false;
 let pollTimer: number | undefined;
@@ -93,6 +103,195 @@ function statusLabel(status: TaskRecord['status']): string {
   }
 }
 
+function trimFixed(value: number, digits = 1): string {
+  return value.toFixed(digits).replace(/\.?0+$/, '');
+}
+
+function formatCompactNumber(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) return `${trimFixed(value / 1_000_000_000)}B`;
+  if (abs >= 1_000_000) return `${trimFixed(value / 1_000_000)}M`;
+  if (abs >= 1_000) return `${trimFixed(value / 1_000)}k`;
+  return String(Math.round(value));
+}
+
+function currencySymbol(currency: string): string {
+  const upper = currency.trim().toUpperCase();
+  if (upper === 'USD' || upper === 'US$') return '$';
+  if (upper === 'CNY' || upper === 'RMB' || upper === '¥') return '¥';
+  return `${currency.trim() || 'USD'} `;
+}
+
+function formatCostAmount(amount: number, currency: string, estimated?: boolean): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const abs = Math.abs(safe);
+  let digits = 2;
+  if (abs > 0 && abs < 0.0001) digits = 8;
+  else if (abs < 0.01) digits = 6;
+  else if (abs < 0.1) digits = 4;
+  else if (abs < 1) digits = 3;
+  let formatted = safe.toFixed(digits);
+  if (digits > 2) {
+    formatted = formatted.replace(/(\.\d{2}\d*?)0+$/, '$1');
+  }
+  return `${estimated ? '~' : ''}${currencySymbol(currency)}${formatted}`;
+}
+
+function formatCostText(cost: CostInfo | undefined): string {
+  if (!cost) return '';
+  return formatCostAmount(cost.amount, cost.currency, cost.estimated);
+}
+
+function formatCostGrouped(costs: Record<string, number>): string {
+  const entries = Object.entries(costs);
+  if (entries.length === 0) return '--';
+  return entries.map(([currency, amount]) => formatCostAmount(amount, currency)).join(' · ');
+}
+
+function formatAverageSpeed(
+  avgOutputTokensPerSec: number | undefined,
+  avgCharsPerSec: number | undefined,
+): string {
+  if (avgOutputTokensPerSec !== undefined) return `${avgOutputTokensPerSec.toFixed(1)} tok/s`;
+  if (avgCharsPerSec !== undefined) return `${avgCharsPerSec.toFixed(1)} chars/s`;
+  return '--';
+}
+
+function formatTtftSeconds(ttftMs: number | undefined): string {
+  if (ttftMs === undefined || !Number.isFinite(ttftMs)) return '--';
+  return `${(ttftMs / 1000).toFixed(1)}s`;
+}
+
+function formatPctText(pct: number): string {
+  const rounded = Math.round(pct * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`;
+}
+
+function quotaBadge(quota: AgentQuotaStatus): { label: string; className: string } {
+  if (quota.blocked) return { label: '已阻断', className: 'ac-badge ac-badge--danger' };
+  if (quota.level === 'exceeded') return { label: '超额', className: 'ac-badge ac-badge--danger' };
+  if (quota.level === 'warning') return { label: '预警', className: 'ac-badge ac-badge--warn' };
+  return { label: '正常', className: 'ac-badge ac-badge--ok' };
+}
+
+function enforcementText(enforcement: AgentQuotaStatus['enforcement']): string {
+  return enforcement === 'block' ? '超额阻断' : '仅预警';
+}
+
+interface PricingPreset {
+  key: string;
+  label: string;
+  currency: string;
+  inputPerMillion: number;
+  outputPerMillion: number;
+  cachedInputPerMillion: number;
+}
+
+const PRICING_PRESETS: PricingPreset[] = [
+  {
+    key: 'deepseek',
+    label: 'DeepSeek',
+    currency: 'USD',
+    inputPerMillion: 0.27,
+    outputPerMillion: 1.1,
+    cachedInputPerMillion: 0.07,
+  },
+  {
+    key: 'claude-sonnet',
+    label: 'Claude Sonnet',
+    currency: 'USD',
+    inputPerMillion: 3,
+    outputPerMillion: 15,
+    cachedInputPerMillion: 0.3,
+  },
+  {
+    key: 'gpt-4o',
+    label: 'GPT-4o',
+    currency: 'USD',
+    inputPerMillion: 2.5,
+    outputPerMillion: 10,
+    cachedInputPerMillion: 1.25,
+  },
+  {
+    key: 'gemini-pro',
+    label: 'Gemini Pro',
+    currency: 'USD',
+    inputPerMillion: 1.25,
+    outputPerMillion: 10,
+    cachedInputPerMillion: 0.3125,
+  },
+];
+
+function renderTaskMetricsBar(task: TaskRecord): string {
+  const usage = task.usage;
+  const metrics = task.metrics;
+  if (!usage && !metrics) return '';
+
+  const pills: string[] = [];
+  if (usage) {
+    const totalTokens = usage.totalTokens ?? usage.used;
+    const breakdown: string[] = [];
+    if (usage.inputTokens !== undefined) {
+      breakdown.push(`↑ ${formatCompactNumber(usage.inputTokens)} in`);
+    }
+    if (usage.outputTokens !== undefined) {
+      breakdown.push(`↓ ${formatCompactNumber(usage.outputTokens)} out`);
+    }
+    if (usage.cachedInputTokens !== undefined) {
+      breakdown.push(`⚡ ${formatCompactNumber(usage.cachedInputTokens)} cache`);
+    }
+    if (usage.thoughtTokens !== undefined) {
+      breakdown.push(`💭 ${formatCompactNumber(usage.thoughtTokens)} thought`);
+    }
+    pills.push(
+      `<span class="ac-metric-pill ac-metric-pill--strong">${escapeHtml(formatCompactNumber(totalTokens))} tok</span>`,
+    );
+    if (breakdown.length > 0) {
+      pills.push(
+        `<span class="ac-metric-pill ac-metric-pill--muted">${escapeHtml(breakdown.join(' · '))}</span>`,
+      );
+    }
+    if (usage.size > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((usage.used / usage.size) * 100)));
+      const fillClass =
+        pct >= 100 ? 'ac-ctx-fill ac-ctx-fill--danger' : pct >= 80 ? 'ac-ctx-fill ac-ctx-fill--warn' : 'ac-ctx-fill';
+      pills.push(
+        `<span class="ac-metric-pill ac-ctx" title="上下文占用"><span>Ctx ${pct}% (${escapeHtml(formatCompactNumber(usage.used))}/${escapeHtml(formatCompactNumber(usage.size))})</span><span class="ac-ctx-bar"><span class="${fillClass}" style="width:${pct}%"></span></span></span>`,
+      );
+    }
+    if (usage.cost) {
+      pills.push(
+        `<span class="ac-metric-pill ac-metric-cost">${escapeHtml(formatCostText(usage.cost))}</span>`,
+      );
+    }
+  }
+
+  if (metrics) {
+    if (metrics.outputTokensPerSec !== undefined) {
+      pills.push(
+        `<span class="ac-metric-pill">${escapeHtml(`${metrics.outputTokensPerSec.toFixed(1)} tok/s`)}</span>`,
+      );
+    } else if (metrics.charsPerSec !== undefined) {
+      pills.push(
+        `<span class="ac-metric-pill">${escapeHtml(`${metrics.charsPerSec.toFixed(1)} chars/s`)}</span>`,
+      );
+    }
+    if (metrics.ttftMs !== undefined) {
+      pills.push(
+        `<span class="ac-metric-pill">${escapeHtml(`TTFT ${(metrics.ttftMs / 1000).toFixed(1)}s`)}</span>`,
+      );
+    }
+    if (metrics.approvalWaitMs >= 1000) {
+      pills.push(
+        `<span class="ac-metric-pill ac-metric-pill--warn">${escapeHtml(`审批暂停 ${(metrics.approvalWaitMs / 1000).toFixed(1)}s`)}</span>`,
+      );
+    }
+  }
+
+  return `<div class="ac-metrics-bar">${pills.join('')}</div>`;
+}
+
 function setToast(text: string, isError = false): void {
   if (closed) return;
   toastMessage = { text, isError };
@@ -118,11 +317,30 @@ function applyPayload(structured: unknown): void {
   } else if (obj.settings && obj.agents && obj.tasks) {
     currentState = obj as unknown as DashboardState;
   }
-  if (obj.initialTab === 'workers' || obj.initialTab === 'agents') {
+  if (obj.initialTab === 'usage') {
+    activeTab = 'usage';
+    const summary = currentState?.usageSummary;
+    if (summary && ['today', '7d', '30d', 'all'].includes(summary.range)) {
+      usageRange = summary.range;
+    }
+  } else if (obj.initialTab === 'workers' || obj.initialTab === 'agents') {
     activeTab = obj.initialTab;
   }
   schedulePolling();
   render();
+}
+
+async function applyMutationState(sc: Record<string, unknown> | undefined): Promise<void> {
+  if (!sc) return;
+  applyPayload(sc);
+  const stateObj = (
+    sc.state && typeof sc.state === 'object' ? sc.state : sc
+  ) as { usageSummary?: UsageDashboardSummary };
+  const summary = stateObj.usageSummary;
+  if (summary && summary.range !== usageRange) {
+    const fresh = await callServer('app_get_state', { usageRange });
+    if (fresh) applyPayload(fresh);
+  }
 }
 
 function schedulePolling(): void {
@@ -163,14 +381,22 @@ async function callServer(name: string, args: Record<string, unknown>): Promise<
 
 async function refreshState(forceProbe = false): Promise<void> {
   if (closed || inFlightPoll) return;
-  if (!forceProbe && (busyAction || showAgentForm || diffModal)) {
+  if (
+    !forceProbe &&
+    (busyAction ||
+      showAgentForm ||
+      diffModal ||
+      editingQuotaAgentId ||
+      exportModal ||
+      confirmResetUsage)
+  ) {
     schedulePolling();
     return;
   }
   inFlightPoll = true;
   try {
     const tool = forceProbe ? 'app_refresh_agents' : 'app_get_state';
-    const sc = await callServer(tool, {});
+    const sc = await callServer(tool, { usageRange });
     if (sc && !busyAction) applyPayload(sc);
   } catch (err) {
     if (forceProbe) {
@@ -294,6 +520,8 @@ function renderTaskCard(task: TaskRecord, now: number): string {
       <div class="ac-muted ac-mono">
         cwd: ${escapeHtml(task.effectiveCwd)}${task.model ? ` · model: ${escapeHtml(task.model)}` : ''}${task.sessionId ? ` · ses: ${escapeHtml(task.sessionId.slice(0, 12))}` : ''}
       </div>
+
+      ${renderTaskMetricsBar(task)}
 
       ${task.isolationFallbackReason ? `<div class="ac-muted">ⓘ ${escapeHtml(task.isolationFallbackReason)}</div>` : ''}
 
@@ -544,6 +772,11 @@ function renderAgentsTab(state: DashboardState): string {
                 <span class="${badgeClass}" style="margin-left:4px;">${badgeText}</span>
                 ${a.models.length > 0 ? `<span class="ac-badge" style="margin-left:4px;">${a.models.length} 模型</span>` : ''}
                 ${providers.map((p) => `<span class="ac-badge ac-badge--info" style="margin-left:4px;">${escapeHtml(p)}</span>`).join('')}
+                ${
+                  a.quotaStatus && a.quotaStatus.level !== 'ok'
+                    ? `<span class="ac-badge ${a.quotaStatus.blocked ? 'ac-badge--danger' : 'ac-badge--warn'}" style="margin-left:4px;" title="${escapeHtml(a.quotaStatus.reasons.join('; '))}">${a.quotaStatus.blocked ? '已超额阻断' : '额度预警'}</span>`
+                    : ''
+                }
               </div>
               <div class="ac-control-group">
                 <button class="ac-btn ac-btn--sm" data-action="toggle-agent" data-id="${escapeHtml(a.id)}" ${busyAction ? 'disabled' : ''}>${a.enabled ? '已启用' : '已禁用'}</button>
@@ -563,6 +796,360 @@ function renderAgentsTab(state: DashboardState): string {
         `;
         })
         .join('')}
+    </div>
+  `;
+}
+
+function renderQuotaForm(item: AgentUsageSummary, state: DashboardState): string {
+  const quota = state.settings.quotas?.[item.agentId];
+  const pricing = quota?.pricing;
+  const status = item.quotaStatus;
+  const currency = pricing?.currency ?? status.currency ?? 'USD';
+  const currencyOptions = ['USD', 'CNY'];
+  if (!currencyOptions.includes(currency)) currencyOptions.push(currency);
+  const enforcement = quota?.enforcement ?? status.enforcement ?? 'warn';
+  const inputValue = (value: number | undefined): string =>
+    value !== undefined && Number.isFinite(value) ? String(value) : '';
+  const warnThresholdPct =
+    quota?.warnThresholdPct !== undefined ? String(quota.warnThresholdPct) : '80';
+
+  return `
+    <form id="quota-form" class="ac-quota-form" data-agent-id="${escapeHtml(item.agentId)}">
+      <input type="hidden" name="agentId" value="${escapeHtml(item.agentId)}" />
+      <div class="ac-card-row">
+        <strong>额度与单价配置 · ${escapeHtml(item.agentName)}</strong>
+        <span class="ac-muted">数值留空表示不限制 / 不启用该项</span>
+      </div>
+      <div class="ac-grid">
+        <div class="ac-field">
+          <label class="ac-label">每日 Token 上限</label>
+          <input class="ac-input" type="number" min="0" step="any" name="dailyTokenLimit" value="${escapeHtml(inputValue(quota?.dailyTokenLimit))}" placeholder="例如 2000000" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">每月 Token 上限</label>
+          <input class="ac-input" type="number" min="0" step="any" name="monthlyTokenLimit" value="${escapeHtml(inputValue(quota?.monthlyTokenLimit))}" placeholder="例如 30000000" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">每日费用上限</label>
+          <input class="ac-input" type="number" min="0" step="any" name="dailyCostLimit" value="${escapeHtml(inputValue(quota?.dailyCostLimit))}" placeholder="例如 5" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">每月费用上限</label>
+          <input class="ac-input" type="number" min="0" step="any" name="monthlyCostLimit" value="${escapeHtml(inputValue(quota?.monthlyCostLimit))}" placeholder="例如 100" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">每分钟请求上限 (RPM)</label>
+          <input class="ac-input" type="number" min="0" step="any" name="rpmLimit" value="${escapeHtml(inputValue(quota?.rpmLimit))}" placeholder="例如 60" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">每分钟 Token 上限 (TPM)</label>
+          <input class="ac-input" type="number" min="0" step="any" name="tpmLimit" value="${escapeHtml(inputValue(quota?.tpmLimit))}" placeholder="例如 50000" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">预警阈值 (%)</label>
+          <input class="ac-input" type="number" min="1" max="100" step="1" name="warnThresholdPct" value="${escapeHtml(warnThresholdPct)}" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">执行策略</label>
+          <select class="ac-select" name="enforcement">
+            <option value="warn" ${enforcement === 'warn' ? 'selected' : ''}>仅预警 (warn)</option>
+            <option value="block" ${enforcement === 'block' ? 'selected' : ''}>超额阻断 (block)</option>
+          </select>
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">计价币种</label>
+          <select class="ac-select" name="currency">
+            ${currencyOptions
+              .map(
+                (code) =>
+                  `<option value="${escapeHtml(code)}" ${currency === code ? 'selected' : ''}>${escapeHtml(code)}</option>`,
+              )
+              .join('')}
+          </select>
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">输入单价 (每百万 Token)</label>
+          <input class="ac-input" type="number" min="0" step="any" name="inputPerMillion" value="${escapeHtml(inputValue(pricing?.inputPerMillion))}" placeholder="例如 2" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">输出单价 (每百万 Token)</label>
+          <input class="ac-input" type="number" min="0" step="any" name="outputPerMillion" value="${escapeHtml(inputValue(pricing?.outputPerMillion))}" placeholder="例如 8" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">缓存输入单价 (每百万 Token，可选)</label>
+          <input class="ac-input" type="number" min="0" step="any" name="cachedInputPerMillion" value="${escapeHtml(inputValue(pricing?.cachedInputPerMillion))}" placeholder="例如 0.5" />
+        </div>
+        <div class="ac-field" style="grid-column: 1 / -1;">
+          <label class="ac-label">参考价预设（仅作参考，可手动修改，不会自动提交）</label>
+          <div class="ac-preset-bar">
+            ${PRICING_PRESETS.map(
+              (preset) =>
+                `<button type="button" class="ac-btn ac-btn--sm" data-action="apply-pricing-preset" data-preset="${escapeHtml(preset.key)}">${escapeHtml(preset.label)}</button>`,
+            ).join('')}
+          </div>
+        </div>
+      </div>
+      <div class="ac-control-group">
+        <button type="submit" class="ac-btn ac-btn--primary ac-btn--sm" ${busyAction ? 'disabled' : ''}>保存额度配置</button>
+        <button type="button" class="ac-btn ac-btn--danger ac-btn--sm" data-action="delete-quota" data-id="${escapeHtml(item.agentId)}" ${busyAction ? 'disabled' : ''}>清除配置</button>
+        <button type="button" class="ac-btn ac-btn--sm" data-action="cancel-quota-form" ${busyAction ? 'disabled' : ''}>取消</button>
+      </div>
+    </form>
+  `;
+}
+
+function renderAgentQuotaCard(item: AgentUsageSummary, state: DashboardState): string {
+  const quota = item.quotaStatus;
+  const status = quotaBadge(quota);
+  const avgSpeed = formatAverageSpeed(item.avgOutputTokensPerSec, item.avgCharsPerSec);
+  const warnThresholdPct = state.settings.quotas?.[item.agentId]?.warnThresholdPct ?? 80;
+  const progressItems: Array<{ label: string; pct: number | undefined }> = [
+    { label: '日 Token', pct: quota.dailyTokenPct },
+    { label: '月 Token', pct: quota.monthlyTokenPct },
+    { label: '日费用', pct: quota.dailyCostPct },
+    { label: '月费用', pct: quota.monthlyCostPct },
+    { label: 'RPM', pct: quota.rpmPct },
+    { label: 'TPM', pct: quota.tpmPct },
+  ];
+  const configuredProgress = progressItems.filter(
+    (entry): entry is { label: string; pct: number } => entry.pct !== undefined,
+  );
+  const progressHtml =
+    configuredProgress.length > 0
+      ? configuredProgress
+          .map((entry) => {
+            const width = Math.max(0, Math.min(100, entry.pct));
+            const fillClass =
+              entry.pct >= 100
+                ? 'ac-progress-fill ac-progress-fill--danger'
+                : entry.pct >= warnThresholdPct
+                  ? 'ac-progress-fill ac-progress-fill--warn'
+                  : 'ac-progress-fill';
+            return `
+              <div class="ac-progress-row">
+                <div class="ac-progress-head"><span>${escapeHtml(entry.label)}</span><span>${escapeHtml(formatPctText(entry.pct))}</span></div>
+                <div class="ac-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(width)}">
+                  <div class="${fillClass}" style="width:${width}%"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')
+      : `<div class="ac-muted">未配置额度上限（仅统计消耗）</div>`;
+  const reasonsHtml =
+    quota.reasons.length > 0
+      ? `<ul class="ac-reasons">${quota.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join('')}</ul>`
+      : '';
+
+  return `
+    <div class="ac-card ac-quota-card">
+      <div class="ac-card-row">
+        <div>
+          <strong>${escapeHtml(item.agentName)}</strong>
+          <span class="ac-muted ac-mono" style="margin-left:5px;">${escapeHtml(item.agentId)}</span>
+          <span class="${status.className}" style="margin-left:5px;" title="${escapeHtml(quota.reasons.join('; '))}">${status.label}</span>
+          <span class="ac-badge ${quota.enforcement === 'block' ? 'ac-badge--danger' : 'ac-badge--info'}" style="margin-left:4px;">${escapeHtml(enforcementText(quota.enforcement))}</span>
+        </div>
+        <button class="ac-btn ac-btn--sm" data-action="edit-quota" data-id="${escapeHtml(item.agentId)}" ${busyAction ? 'disabled' : ''}>配置额度与单价</button>
+      </div>
+      <div class="ac-muted ac-mono">
+        RPM ${quota.rpm}/min · TPM ${escapeHtml(formatCompactNumber(quota.tpm))}/min · 平均速率 ${escapeHtml(avgSpeed)} · 任务 ${item.totalTasks}（活跃 ${item.activeTasks}）
+      </div>
+      <div class="ac-muted ac-mono">
+        今日 ${escapeHtml(formatCompactNumber(quota.todayTokens))} tok · ${escapeHtml(formatCostAmount(quota.todayCost, quota.currency))} · 本月 ${escapeHtml(formatCompactNumber(quota.monthTokens))} tok · ${escapeHtml(formatCostAmount(quota.monthCost, quota.currency))}
+      </div>
+      ${progressHtml}
+      ${reasonsHtml}
+      ${editingQuotaAgentId === item.agentId ? renderQuotaForm(item, state) : ''}
+    </div>
+  `;
+}
+
+function renderDailyChart(series: UsageDashboardSummary['dailySeries']): string {
+  const maxTokens = Math.max(1, ...series.map((point) => point.totalTokens));
+  const cols = series
+    .map((point) => {
+      const heightPct =
+        point.totalTokens > 0 ? Math.max(4, Math.round((point.totalTokens / maxTokens) * 100)) : 0;
+      const costText = formatCostGrouped(point.costByCurrency);
+      const tooltip = `${point.date} · ${formatCompactNumber(point.totalTokens)} tokens · ${point.tasks} 任务 · ${costText}`;
+      const barClass = point.totalTokens > 0 ? 'ac-chart-bar' : 'ac-chart-bar is-empty';
+      return `
+        <div class="ac-chart-col" title="${escapeHtml(tooltip)}">
+          <div class="ac-chart-bar-area">
+            <div class="${barClass}" style="height:${heightPct}%"></div>
+          </div>
+          <div class="ac-chart-label">${escapeHtml(point.date.slice(5))}</div>
+        </div>
+      `;
+    })
+    .join('');
+  return `<div class="ac-chart" role="img" aria-label="近 14 天用量趋势">${cols}</div>`;
+}
+
+function renderModelTable(byModel: ModelUsageSummary[]): string {
+  if (byModel.length === 0) {
+    return `<div class="ac-empty">当前时间范围内暂无模型用量数据。</div>`;
+  }
+  const rows = byModel
+    .map(
+      (item) => `
+        <tr>
+          <td>${escapeHtml(item.agentName)}<span class="ac-muted ac-mono" style="margin-left:4px;">${escapeHtml(item.agentId)}</span></td>
+          <td>${escapeHtml(item.model)}</td>
+          <td class="ac-num">${item.totalTasks}</td>
+          <td class="ac-num">${escapeHtml(formatCompactNumber(item.inputTokens))}</td>
+          <td class="ac-num">${escapeHtml(formatCompactNumber(item.outputTokens))}</td>
+          <td class="ac-num">${escapeHtml(formatCompactNumber(item.cachedInputTokens))}</td>
+          <td class="ac-num">${escapeHtml(formatAverageSpeed(item.avgOutputTokensPerSec, item.avgCharsPerSec))}</td>
+          <td class="ac-num">${escapeHtml(formatTtftSeconds(item.avgTtftMs))}</td>
+          <td class="ac-num">${escapeHtml(formatCostGrouped(item.totalCostByCurrency))}</td>
+        </tr>
+      `,
+    )
+    .join('');
+  return `
+    <div class="ac-table-wrap">
+      <table class="ac-table">
+        <thead>
+          <tr>
+            <th>Agent</th>
+            <th>模型</th>
+            <th class="ac-num">任务数</th>
+            <th class="ac-num">Input</th>
+            <th class="ac-num">Output</th>
+            <th class="ac-num">Cache</th>
+            <th class="ac-num">平均速率</th>
+            <th class="ac-num">TTFT</th>
+            <th class="ac-num">费用</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderUsageTab(state: DashboardState): string {
+  const summary = state.usageSummary;
+  const ranges: Array<{ value: UsageTimeRange; label: string }> = [
+    { value: 'today', label: '今日' },
+    { value: '7d', label: '近 7 天' },
+    { value: '30d', label: '近 30 天' },
+    { value: 'all', label: '全部' },
+  ];
+  const toolbar = `
+    <div class="ac-card">
+      <div class="ac-usage-toolbar">
+        <div class="ac-control-group">
+          <span class="ac-label">统计范围</span>
+          <div class="ac-segmented" role="group" aria-label="用量统计时间范围">
+            ${ranges
+              .map(
+                (range) =>
+                  `<button class="ac-seg-btn ${usageRange === range.value ? 'is-active' : ''}" data-action="set-usage-range" data-range="${range.value}" ${busyAction ? 'disabled' : ''}>${range.label}</button>`,
+              )
+              .join('')}
+          </div>
+        </div>
+        <div class="ac-control-group">
+          <button class="ac-btn ac-btn--sm" data-action="export-usage" data-format="json" ${busyAction ? 'disabled' : ''}>导出 JSON</button>
+          <button class="ac-btn ac-btn--sm" data-action="export-usage" data-format="csv" ${busyAction ? 'disabled' : ''}>导出 CSV</button>
+          ${
+            confirmResetUsage
+              ? `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="confirm-reset-usage" ${busyAction ? 'disabled' : ''}>确认清空全部记录</button>
+                 <button class="ac-btn ac-btn--sm" data-action="cancel-reset-usage" ${busyAction ? 'disabled' : ''}>取消</button>`
+              : `<button class="ac-btn ac-btn--sm" data-action="ask-reset-usage" ${busyAction ? 'disabled' : ''}>清空账本</button>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
+
+  if (!summary) {
+    return `<div class="ac-list">${toolbar}<div class="ac-empty">正在加载用量统计...</div></div>`;
+  }
+
+  const totals = summary.totals;
+  const successRate =
+    totals.totalTasks > 0
+      ? `${Math.round((totals.succeededTasks / totals.totalTasks) * 100)}%`
+      : '--';
+  const tokenSub = `in ${formatCompactNumber(totals.inputTokens)} / out ${formatCompactNumber(totals.outputTokens)} / cache ${formatCompactNumber(totals.cachedInputTokens)}${totals.cachedWriteTokens > 0 ? ` / write ${formatCompactNumber(totals.cachedWriteTokens)}` : ''}${totals.thoughtTokens > 0 ? ` / thought ${formatCompactNumber(totals.thoughtTokens)}` : ''}`;
+
+  return `
+    <div class="ac-list">
+      ${toolbar}
+      <div class="ac-kpi-grid">
+        <div class="ac-kpi-card">
+          <div class="ac-kpi-label">总 Token 消耗</div>
+          <div class="ac-kpi-value">${escapeHtml(formatCompactNumber(totals.totalTokens))}</div>
+          <div class="ac-kpi-sub">${escapeHtml(tokenSub)}</div>
+        </div>
+        <div class="ac-kpi-card">
+          <div class="ac-kpi-label">累计费用</div>
+          <div class="ac-kpi-value">${escapeHtml(formatCostGrouped(totals.totalCostByCurrency))}</div>
+          <div class="ac-kpi-sub">按币种汇总 · ${summary.ledgerCount} 条记录</div>
+        </div>
+        <div class="ac-kpi-card">
+          <div class="ac-kpi-label">平均速率 & 首字延迟</div>
+          <div class="ac-kpi-value">${escapeHtml(formatAverageSpeed(totals.avgOutputTokensPerSec, totals.avgCharsPerSec))}</div>
+          <div class="ac-kpi-sub">平均 TTFT ${escapeHtml(formatTtftSeconds(totals.avgTtftMs))}</div>
+        </div>
+        <div class="ac-kpi-card">
+          <div class="ac-kpi-label">任务统计与实时频率</div>
+          <div class="ac-kpi-value">${totals.totalTasks} 任务</div>
+          <div class="ac-kpi-sub">成功率 ${successRate} · RPM ${totals.currentRpm} · TPM ${escapeHtml(formatCompactNumber(totals.currentTpm))}</div>
+        </div>
+      </div>
+
+      <div class="ac-card">
+        <div class="ac-card-row">
+          <strong>近 14 天用量趋势</strong>
+          <span class="ac-muted">Token 消耗 · 任务数 · 费用（悬停查看明细）</span>
+        </div>
+        ${renderDailyChart(summary.dailySeries)}
+      </div>
+
+      <div class="ac-card">
+        <div class="ac-card-row">
+          <strong>Agent 额度与速率监控</strong>
+          <span class="ac-muted">${summary.byAgent.length} 个 Agent</span>
+        </div>
+        ${
+          summary.byAgent.length > 0
+            ? `<div class="ac-list">${summary.byAgent.map((item) => renderAgentQuotaCard(item, state)).join('')}</div>`
+            : `<div class="ac-empty">暂无 Agent 用量数据。</div>`
+        }
+      </div>
+
+      <div class="ac-card">
+        <div class="ac-card-row">
+          <strong>模型用量明细</strong>
+          <span class="ac-muted">${summary.byModel.length} 个模型</span>
+        </div>
+        ${renderModelTable(summary.byModel)}
+      </div>
+    </div>
+  `;
+}
+
+function renderExportModal(): string {
+  if (!exportModal) return '';
+  return `
+    <div class="ac-modal-backdrop" id="export-backdrop">
+      <div class="ac-modal">
+        <div class="ac-card-row">
+          <strong>导出用量账本 (${escapeHtml(exportModal.format.toUpperCase())})</strong>
+          <div class="ac-control-group">
+            <button class="ac-btn ac-btn--primary ac-btn--sm" data-action="copy-export">复制</button>
+            <button class="ac-btn ac-btn--sm" data-action="close-export">关闭</button>
+          </div>
+        </div>
+        <div class="ac-modal-body">
+          <pre class="ac-pre" style="max-height:none;">${escapeHtml(exportModal.content || '(无记录)')}</pre>
+        </div>
+      </div>
     </div>
   `;
 }
@@ -620,6 +1207,17 @@ function render(): void {
     { id: 'workspace-write', label: '工作区写入' },
     { id: 'full-access', label: '完全权限' },
   ];
+  const hasQuotaDanger = currentState.agents.some(
+    (agent) => agent.quotaStatus?.level === 'exceeded',
+  );
+  const hasQuotaWarning = currentState.agents.some(
+    (agent) => agent.quotaStatus?.level === 'warning',
+  );
+  const quotaTabDot = hasQuotaDanger
+    ? '<span class="ac-tab-dot ac-tab-dot--danger" title="存在超额或已阻断 Agent"></span>'
+    : hasQuotaWarning
+      ? '<span class="ac-tab-dot ac-tab-dot--warn" title="存在额度预警 Agent"></span>'
+      : '';
 
   root.innerHTML = `
     <div class="ac-shell">
@@ -671,22 +1269,73 @@ function render(): void {
       <nav class="ac-tabs">
         <button class="ac-tab ${activeTab === 'workers' ? 'is-active' : ''}" data-action="tab" data-tab="workers">运行看板 (${tasks.length})</button>
         <button class="ac-tab ${activeTab === 'agents' ? 'is-active' : ''}" data-action="tab" data-tab="agents">Agent 与模型 (${currentState.agents.length})</button>
+        <button class="ac-tab ${activeTab === 'usage' ? 'is-active' : ''}" data-action="tab" data-tab="usage">用量与额度${quotaTabDot}</button>
       </nav>
 
       <main>
-        ${activeTab === 'workers' ? renderWorkersTab(currentState) : renderAgentsTab(currentState)}
+        ${
+          activeTab === 'workers'
+            ? renderWorkersTab(currentState)
+            : activeTab === 'agents'
+              ? renderAgentsTab(currentState)
+              : renderUsageTab(currentState)
+        }
       </main>
     </div>
     ${renderDiffModal()}
+    ${renderExportModal()}
   `;
   reportInlineSize();
+}
+
+function applyPricingPreset(presetKey: string): void {
+  const preset = PRICING_PRESETS.find((item) => item.key === presetKey);
+  const form = document.getElementById('quota-form') as HTMLFormElement | null;
+  if (!preset || !form) return;
+  const setValue = (name: string, value: string): void => {
+    const field = form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | null;
+    if (field) field.value = value;
+  };
+  setValue('currency', preset.currency);
+  setValue('inputPerMillion', String(preset.inputPerMillion));
+  setValue('outputPerMillion', String(preset.outputPerMillion));
+  setValue('cachedInputPerMillion', String(preset.cachedInputPerMillion));
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the legacy textarea copying path below.
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return copied;
+  } catch {
+    return false;
+  }
 }
 
 document.addEventListener('click', (event) => {
   const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
   if (!target) {
-    if ((event.target as HTMLElement | null)?.id === 'diff-backdrop') {
+    const backdropId = (event.target as HTMLElement | null)?.id;
+    if (backdropId === 'diff-backdrop') {
       diffModal = undefined;
+      render();
+    } else if (backdropId === 'export-backdrop') {
+      exportModal = undefined;
       render();
     }
     return;
@@ -696,7 +1345,12 @@ document.addEventListener('click', (event) => {
   const id = target.dataset.id ?? '';
 
   if (action === 'tab') {
-    activeTab = target.dataset.tab === 'agents' ? 'agents' : 'workers';
+    activeTab =
+      target.dataset.tab === 'agents'
+        ? 'agents'
+        : target.dataset.tab === 'usage'
+          ? 'usage'
+          : 'workers';
     render();
     return;
   }
@@ -708,6 +1362,96 @@ document.addEventListener('click', (event) => {
   if (action === 'close-diff') {
     diffModal = undefined;
     render();
+    return;
+  }
+  if (action === 'close-export') {
+    exportModal = undefined;
+    render();
+    return;
+  }
+  if (action === 'copy-export') {
+    if (!exportModal) return;
+    void copyTextToClipboard(exportModal.content).then((copied) => {
+      setToast(copied ? '已复制导出内容' : '复制失败，请手动选择内容复制', !copied);
+    });
+    return;
+  }
+  if (action === 'set-usage-range') {
+    const range = target.dataset.range as UsageTimeRange | undefined;
+    if (!range || !['today', '7d', '30d', 'all'].includes(range)) return;
+    usageRange = range;
+    void runAction(async () => {
+      const sc = await callServer('app_get_state', { usageRange });
+      if (sc) applyPayload(sc);
+    });
+    return;
+  }
+  if (action === 'export-usage') {
+    const format = target.dataset.format === 'csv' ? 'csv' : 'json';
+    void runAction(async () => {
+      const sc = await callServer('app_export_usage_ledger', {
+        format,
+        range: usageRange,
+      });
+      if (sc) {
+        const content = typeof sc.content === 'string' ? sc.content : '';
+        exportModal = { format, content };
+        render();
+      }
+    });
+    return;
+  }
+  if (action === 'ask-reset-usage') {
+    confirmResetUsage = true;
+    render();
+    return;
+  }
+  if (action === 'cancel-reset-usage') {
+    confirmResetUsage = false;
+    render();
+    return;
+  }
+  if (action === 'confirm-reset-usage') {
+    confirmResetUsage = false;
+    void runAction(async () => {
+      const sc = await callServer('app_reset_usage_ledger', { usageRange });
+      if (sc) {
+        await applyMutationState(sc);
+        const removed = typeof sc.removed === 'number' ? sc.removed : 0;
+        setToast(`已清空 ${removed} 条用量记录`);
+      }
+    });
+    return;
+  }
+  if (action === 'edit-quota' || action === 'open-quota-form') {
+    if (!id) return;
+    editingQuotaAgentId = id;
+    render();
+    return;
+  }
+  if (action === 'cancel-quota-form') {
+    editingQuotaAgentId = undefined;
+    render();
+    return;
+  }
+  if (action === 'apply-pricing-preset') {
+    const preset = target.dataset.preset;
+    if (preset) applyPricingPreset(preset);
+    return;
+  }
+  if (action === 'delete-quota') {
+    if (!id) return;
+    void runAction(async () => {
+      const sc = await callServer('app_delete_agent_quota', {
+        agentId: id,
+        usageRange,
+      });
+      if (sc) {
+        editingQuotaAgentId = undefined;
+        await applyMutationState(sc);
+        setToast(`已清除 ${id} 的额度配置`);
+      }
+    });
     return;
   }
   if (action === 'open-agent-form') {
@@ -906,7 +1650,77 @@ document.addEventListener('change', (event) => {
 
 document.addEventListener('submit', (event) => {
   const form = event.target as HTMLFormElement | null;
-  if (!form || form.id !== 'agent-form') return;
+  if (!form) return;
+  if (form.id === 'quota-form') {
+    event.preventDefault();
+    const fd = new FormData(form);
+    const agentId = String(fd.get('agentId') ?? '').trim();
+    if (!agentId) return;
+    const readOptionalNumber = (name: string): number | undefined => {
+      const raw = String(fd.get(name) ?? '').trim();
+      if (!raw) return undefined;
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0) {
+        throw new Error(`字段 ${name} 必须是非负数字`);
+      }
+      return value;
+    };
+    let payload: Record<string, unknown>;
+    try {
+      const warnRaw = String(fd.get('warnThresholdPct') ?? '').trim();
+      const warnThresholdPct = warnRaw ? Number(warnRaw) : 80;
+      if (!Number.isFinite(warnThresholdPct) || warnThresholdPct < 1 || warnThresholdPct > 100) {
+        throw new Error('预警阈值必须在 1 到 100 之间');
+      }
+      const enforcement = String(fd.get('enforcement') ?? 'warn') === 'block' ? 'block' : 'warn';
+      const currency = String(fd.get('currency') ?? 'USD').trim() || 'USD';
+      const dailyTokenLimit = readOptionalNumber('dailyTokenLimit');
+      const monthlyTokenLimit = readOptionalNumber('monthlyTokenLimit');
+      const dailyCostLimit = readOptionalNumber('dailyCostLimit');
+      const monthlyCostLimit = readOptionalNumber('monthlyCostLimit');
+      const rpmLimit = readOptionalNumber('rpmLimit');
+      const tpmLimit = readOptionalNumber('tpmLimit');
+      const inputPerMillion = readOptionalNumber('inputPerMillion');
+      const outputPerMillion = readOptionalNumber('outputPerMillion');
+      const cachedInputPerMillion = readOptionalNumber('cachedInputPerMillion');
+      const pricing =
+        inputPerMillion !== undefined ||
+        outputPerMillion !== undefined ||
+        cachedInputPerMillion !== undefined
+          ? {
+              currency,
+              inputPerMillion: inputPerMillion ?? 0,
+              outputPerMillion: outputPerMillion ?? 0,
+              ...(cachedInputPerMillion !== undefined ? { cachedInputPerMillion } : {}),
+            }
+          : undefined;
+      payload = {
+        agentId,
+        ...(dailyTokenLimit !== undefined ? { dailyTokenLimit } : {}),
+        ...(monthlyTokenLimit !== undefined ? { monthlyTokenLimit } : {}),
+        ...(dailyCostLimit !== undefined ? { dailyCostLimit } : {}),
+        ...(monthlyCostLimit !== undefined ? { monthlyCostLimit } : {}),
+        ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+        ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+        warnThresholdPct,
+        enforcement,
+        ...(pricing ? { pricing } : {}),
+      };
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err), true);
+      return;
+    }
+    void runAction(async () => {
+      const sc = await callServer('app_save_agent_quota', { ...payload, usageRange });
+      if (sc) {
+        editingQuotaAgentId = undefined;
+        await applyMutationState(sc);
+        setToast(`已保存 ${agentId} 的额度配置`);
+      }
+    });
+    return;
+  }
+  if (form.id !== 'agent-form') return;
   event.preventDefault();
 
   const fd = new FormData(form);
@@ -1019,6 +1833,9 @@ function applyHostContext(ctx: McpUiHostContext | undefined): void {
       render();
     } else if (deepLinkUrl.startsWith('/workers')) {
       activeTab = 'workers';
+      render();
+    } else if (deepLinkUrl.startsWith('/usage')) {
+      activeTab = 'usage';
       render();
     }
   }

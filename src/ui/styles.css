@@ -578,6 +578,307 @@ body {
   flex: 1;
 }
 
+.ac-tab-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--ac-warning);
+  box-shadow: 0 0 0 2px var(--ac-warning-bg);
+}
+
+.ac-tab-dot--warn {
+  background: var(--ac-warning);
+  box-shadow: 0 0 0 2px var(--ac-warning-bg);
+}
+
+.ac-tab-dot--danger {
+  background: var(--ac-danger);
+  box-shadow: 0 0 0 2px var(--ac-danger-bg);
+}
+
+.ac-usage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ac-metrics-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ac-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-border-secondary);
+  background: var(--ac-bg);
+  color: var(--ac-text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.ac-metric-pill--strong {
+  color: var(--ac-text);
+  font-weight: 700;
+  border-color: var(--ac-border);
+}
+
+.ac-metric-pill--muted {
+  color: var(--ac-text-secondary);
+}
+
+.ac-metric-pill--warn {
+  color: var(--ac-warning);
+  background: var(--ac-warning-bg);
+  border-color: var(--ac-warning-border);
+}
+
+.ac-metric-cost {
+  color: var(--ac-text);
+  font-weight: 600;
+  background: var(--ac-info-bg);
+  border-color: var(--ac-info-border);
+}
+
+.ac-ctx-bar {
+  position: relative;
+  display: inline-block;
+  width: 56px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ac-bg-tertiary);
+  border: 1px solid var(--ac-border-secondary);
+  overflow: hidden;
+  vertical-align: middle;
+}
+
+.ac-ctx-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ac-accent);
+  transition: width 0.2s ease;
+}
+
+.ac-ctx-fill--warn {
+  background: var(--ac-warning);
+}
+
+.ac-ctx-fill--danger {
+  background: var(--ac-danger);
+}
+
+.ac-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ac-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--ac-bg-secondary);
+  border: 1px solid var(--ac-border);
+}
+
+.ac-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ac-text-secondary);
+}
+
+.ac-kpi-value {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.ac-kpi-sub {
+  font-size: 11px;
+  color: var(--ac-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.ac-progress-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ac-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ac-text-secondary);
+}
+
+.ac-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ac-bg-tertiary);
+  border: 1px solid var(--ac-border-secondary);
+  overflow: hidden;
+}
+
+.ac-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ac-success);
+  transition: width 0.2s ease;
+}
+
+.ac-progress-fill--warn {
+  background: var(--ac-warning);
+}
+
+.ac-progress-fill--danger {
+  background: var(--ac-danger);
+}
+
+.ac-reasons {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  color: var(--ac-warning);
+}
+
+.ac-reasons li {
+  margin: 1px 0;
+}
+
+.ac-quota-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--ac-border);
+}
+
+.ac-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  min-height: 150px;
+  padding: 10px 10px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+  overflow-x: auto;
+}
+
+.ac-chart-col {
+  flex: 1 1 0;
+  min-width: 16px;
+  height: 126px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.ac-chart-bar-area {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.ac-chart-bar {
+  width: 72%;
+  max-width: 26px;
+  min-height: 2px;
+  border-radius: 4px 4px 0 0;
+  background: var(--ac-accent);
+  opacity: 0.85;
+  transition: opacity 0.15s ease;
+}
+
+.ac-chart-col:hover .ac-chart-bar {
+  opacity: 1;
+}
+
+.ac-chart-bar.is-empty {
+  background: var(--ac-border-secondary);
+  opacity: 0.55;
+}
+
+.ac-chart-label {
+  font-size: 9.5px;
+  color: var(--ac-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.ac-table-wrap {
+  overflow-x: auto;
+  border-radius: 10px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-bg);
+}
+
+.ac-table {
+  width: 100%;
+  min-width: 640px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ac-table th,
+.ac-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--ac-border-secondary);
+  white-space: nowrap;
+}
+
+.ac-table th {
+  position: sticky;
+  top: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ac-text-secondary);
+  background: var(--ac-bg-tertiary);
+}
+
+.ac-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ac-table .ac-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ac-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
 /* Keyboard accessibility across both hosts (inline cards and fullscreen views). */
 .ac-btn:focus-visible,
 .ac-toggle:focus-visible,
@@ -604,6 +905,46 @@ body {
 
   .ac-grid {
     grid-template-columns: 1fr;
+  }
+
+  .ac-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .ac-kpi-card {
+    padding: 8px 10px;
+  }
+
+  .ac-kpi-value {
+    font-size: 16px;
+  }
+
+  .ac-metrics-bar {
+    gap: 4px;
+  }
+
+  .ac-metric-pill {
+    font-size: 10.5px;
+    padding: 2px 6px;
+  }
+
+  .ac-chart {
+    gap: 2px;
+    padding: 8px 6px 4px;
+  }
+
+  .ac-chart-col {
+    min-width: 12px;
+    height: 110px;
+  }
+
+  .ac-chart-label {
+    font-size: 8.5px;
+  }
+
+  .ac-table {
+    min-width: 560px;
   }
 
   .ac-modal {

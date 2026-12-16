@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const PermissionTierSchema = z.enum(['read-only', 'workspace-write', 'full-access']);
 export const IsolationModeSchema = z.enum(['auto', 'worktree', 'none']);
+export const UsageTimeRangeSchema = z.enum(['today', '7d', '30d', 'all']);
 
 export const ListAgentsInputSchema = z.object({
   cwd: z.string().optional().describe('Optional absolute workspace path used when probing ACP agents.'),
@@ -18,6 +19,10 @@ export const DispatchTaskInputSchema = z.object({
   permission: PermissionTierSchema.optional().describe('Permission tier override for this task.'),
   isolation: IsolationModeSchema.optional().describe('Worktree isolation mode: auto (default), worktree, or none.'),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Sync wait budget in ms (0 for async fan-out, default 120000).'),
+  ignoreQuota: z
+    .boolean()
+    .optional()
+    .describe('Bypass blocking quota enforcement for this task (use only when explicitly intended).'),
 });
 
 export const WaitTaskInputSchema = z.object({
@@ -55,12 +60,14 @@ export const DiscardTaskInputSchema = z.object({
 
 export const OpenCommanderPanelInputSchema = z.object({
   cwd: z.string().optional().describe('Optional workspace path for context.'),
-  tab: z.enum(['workers', 'agents']).optional().describe('Optional initial UI tab.'),
+  tab: z.enum(['workers', 'agents', 'usage']).optional().describe('Optional initial UI tab.'),
+  usageRange: UsageTimeRangeSchema.optional().describe('Optional usage dashboard time range.'),
 });
 
 export const AppGetStateInputSchema = z.object({
   cwd: z.string().optional(),
   forceProbe: z.boolean().optional(),
+  usageRange: UsageTimeRangeSchema.optional(),
 });
 
 export const AppUpdateSettingsInputSchema = z.object({
@@ -105,4 +112,49 @@ export const AppSaveAgentInputSchema = z.object({
 
 export const AppDeleteAgentInputSchema = z.object({
   agentId: z.string().min(1),
+});
+
+export const GetUsageStatsInputSchema = z.object({
+  range: UsageTimeRangeSchema.optional().describe('Usage time range: today (default), 7d, 30d, or all.'),
+  usageRange: UsageTimeRangeSchema.optional().describe('Alias for range.'),
+  agentId: z.string().optional().describe('Optional agent ID filter.'),
+});
+
+const PricingConfigInputSchema = z.object({
+  currency: z.string().min(1),
+  inputPerMillion: z.number().finite().min(0),
+  outputPerMillion: z.number().finite().min(0),
+  cachedInputPerMillion: z.number().finite().min(0).optional(),
+});
+
+export const AppSaveAgentQuotaInputSchema = z.object({
+  agentId: z.string().min(1),
+  usageRange: UsageTimeRangeSchema.optional(),
+  dailyTokenLimit: z.number().finite().min(0).optional(),
+  monthlyTokenLimit: z.number().finite().min(0).optional(),
+  dailyCostLimit: z.number().finite().min(0).optional(),
+  monthlyCostLimit: z.number().finite().min(0).optional(),
+  rpmLimit: z.number().finite().min(0).optional(),
+  tpmLimit: z.number().finite().min(0).optional(),
+  warnThresholdPct: z.number().finite().min(1).max(100).optional(),
+  enforcement: z.enum(['warn', 'block']).default('warn'),
+  pricing: PricingConfigInputSchema.optional(),
+});
+
+export const AppDeleteAgentQuotaInputSchema = z.object({
+  agentId: z.string().min(1),
+  usageRange: UsageTimeRangeSchema.optional(),
+});
+
+export const AppResetUsageLedgerInputSchema = z.object({
+  agentId: z.string().min(1).optional(),
+  beforeTimestamp: z.number().finite().optional(),
+  usageRange: UsageTimeRangeSchema.optional(),
+});
+
+export const AppExportUsageLedgerInputSchema = z.object({
+  format: z.enum(['json', 'csv']),
+  range: UsageTimeRangeSchema.optional(),
+  usageRange: UsageTimeRangeSchema.optional(),
+  agentId: z.string().min(1).optional(),
 });

@@ -1,7 +1,73 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runExecAction, runProbeAction, runWarmupAction } from './adapter-runner.js';
+import type { UsageTimeRange } from '../shared/types.js';
+import {
+  runExecAction,
+  runExportAction,
+  runProbeAction,
+  runResetUsageAction,
+  runStatsAction,
+  runWarmupAction,
+} from './adapter-runner.js';
+
+const USAGE_RANGES: readonly UsageTimeRange[] = ['today', '7d', '30d', 'all'];
+
+interface CompanionCliOptions {
+  range?: UsageTimeRange;
+  agentId?: string;
+  format?: 'json' | 'csv';
+  beforeTimestamp?: number;
+}
+
+function parseCliOptions(args: string[]): CompanionCliOptions {
+  const options: CompanionCliOptions = {};
+  for (let index = 0; index < args.length; index += 1) {
+    const raw = args[index] ?? '';
+    if (!raw.startsWith('--')) continue;
+    let flag = raw.slice(2);
+    let value: string | undefined;
+    const eqIdx = flag.indexOf('=');
+    if (eqIdx >= 0) {
+      value = flag.slice(eqIdx + 1);
+      flag = flag.slice(0, eqIdx);
+    } else {
+      const next = args[index + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        value = next;
+        index += 1;
+      }
+    }
+    if (value === undefined) continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    switch (flag.toLowerCase()) {
+      case 'range':
+        if ((USAGE_RANGES as readonly string[]).includes(trimmed)) {
+          options.range = trimmed as UsageTimeRange;
+        }
+        break;
+      case 'agent':
+        options.agentId = trimmed;
+        break;
+      case 'format':
+        if (trimmed === 'json' || trimmed === 'csv') {
+          options.format = trimmed;
+        }
+        break;
+      case 'before': {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) {
+          options.beforeTimestamp = parsed;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return options;
+}
 
 function readAdapterVersion(): string {
   const dir = path.dirname(fileURLToPath(import.meta.url));
@@ -17,7 +83,7 @@ function readAdapterVersion(): string {
       // Ignore unreadable manifest
     }
   }
-  return '0.2.0';
+  return '0.3.0';
 }
 
 async function readStdinText(): Promise<string> {
@@ -37,11 +103,57 @@ function emitLine(payload: unknown): void {
 
 async function main(): Promise<void> {
   const cliAction = (process.argv[2] ?? '').trim().toLowerCase();
+  const cliArgs = process.argv.slice(3);
   const version = readAdapterVersion();
 
   if (cliAction === 'warmup') {
     const result = await runWarmupAction({ version });
     emitLine({ ok: true, ...result });
+    return;
+  }
+
+  if (cliAction === 'stats') {
+    const options = parseCliOptions(cliArgs);
+    const result = await runStatsAction(
+      {
+        ...(options.range ? { range: options.range } : {}),
+        ...(options.agentId ? { agentId: options.agentId } : {}),
+      },
+      { version },
+    );
+    emitLine(result);
+    return;
+  }
+
+  if (cliAction === 'export') {
+    const options = parseCliOptions(cliArgs);
+    const result = await runExportAction(
+      {
+        ...(options.format ? { format: options.format } : {}),
+        ...(options.range ? { range: options.range } : {}),
+        ...(options.agentId ? { agentId: options.agentId } : {}),
+      },
+      { version },
+    );
+    process.stdout.write(result);
+    if (!result.endsWith('\n')) {
+      process.stdout.write('\n');
+    }
+    return;
+  }
+
+  if (cliAction === 'reset-usage' || cliAction === 'reset') {
+    const options = parseCliOptions(cliArgs);
+    const result = await runResetUsageAction(
+      {
+        ...(options.agentId ? { agentId: options.agentId } : {}),
+        ...(options.beforeTimestamp !== undefined
+          ? { beforeTimestamp: options.beforeTimestamp }
+          : {}),
+      },
+      { version },
+    );
+    emitLine({ ok: true, removed: result.removed, remaining: result.remaining });
     return;
   }
 

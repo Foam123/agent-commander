@@ -17,11 +17,13 @@ Use `call_mcp_tool` against server `agent-commander_commander` to dispatch work 
    - `commanderEnabled` and `defaultPermission` (`read-only`, `workspace-write`, `full-access`)
    - `defaultAgentId`, `defaultModel`, `defaultReasoningEffort`, and `autoWorktree`
    - Installed external agents with live `models` and `reasoningOptions`
+   - Per-agent `quotaStatus` (`level`: `ok` / `warning` / `exceeded`, `blocked`, `reasons`, today/month token & cost, live `RPM`/`TPM`). Avoid dispatching to blocked agents unless the user explicitly requests an override, and inform the user about warning/exceeded agents so they can switch agents or adjust quotas.
    - Any currently active tasks or `pendingApprovals`
 2. Built-in presets to route between: `dsh`, `qoder-desktop`, `qoder-cli`, `claude-acp`, `codex-acp`, `opencode-acp`, and `gemini-cli`. Prefer one whose `installed` and `connected` are both `true`.
 3. Choose models appropriately:
    - Leave `model` / `reasoningEffort` omitted to use the console's configured default.
    - Override `model` or `reasoningEffort` for a task when complexity warrants a stronger or faster model from the probed `models` list, or when the user specifies one.
+4. For token, cost, speed/TTFT, RPM/TPM, or quota checks, call the read-only `get_usage_stats` tool with `range: "today" | "7d" | "30d" | "all"` and optional `agentId`. It returns totals, per-agent quotas, per-model breakdown, and a 14-day series.
 
 ## 2. Single Task & Long-Running Tasks
 1. Call `dispatch_task({ prompt, cwd, ... })` with an absolute `cwd` and clear acceptance criteria.
@@ -46,4 +48,7 @@ When splitting independent work across modules or files:
 4. To abandon changes, call `discard_task({ taskId })`.
 
 ## 6. Control Panel
-Call `open_commander_panel` (or guide the user to the side pane `+` menu / sidebar **Agent Commander** entry) to switch the default permission tier (`read-only` / `workspace-write` / `full-access`), toggle commander mode, register custom ACP/CLI agents, or approve/merge tasks visually.
+Call `open_commander_panel` (or guide the user to the side pane `+` menu / sidebar **Agent Commander** entry) to switch the default permission tier (`read-only` / `workspace-write` / `full-access`), toggle commander mode, register custom ACP/CLI agents, or approve/merge tasks visually. Use `open_commander_panel({ tab: "usage" })` to open the **用量与额度** tab for usage KPIs, trend chart, per-agent quota monitors, quota/pricing editing, ledger export (JSON/CSV), and ledger reset.
+
+## 7. Quota Enforcement
+1. If an agent exceeds a blocking quota, `dispatch_task` returns an error listing the quota reasons. Report those reasons to the user and suggest adjusting the quota in the Agent Commander usage tab, switching to another agent, or explicitly passing `ignoreQuota: true` only when the user confirms.

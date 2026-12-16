@@ -3,12 +3,17 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  AgentProtocol,
+  AgentQuotaStatus,
   DashboardState,
   DiffSummary,
   IsolationMode,
   PendingApproval,
   PermissionTier,
+  TaskMetrics,
   TaskRecord,
+  UsageDashboardSummary,
+  UsageTimeRange,
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { atomicWriteJson, type ConfigStore } from '../config/store.js';
@@ -21,6 +26,7 @@ import {
   removeWorktree,
 } from '../git/worktree.js';
 import { evaluatePermission } from '../permissions/policy.js';
+import { UsageLedger } from '../usage/ledger.js';
 
 export interface DispatchTaskInput {
   prompt: string;
@@ -32,6 +38,7 @@ export interface DispatchTaskInput {
   permission?: PermissionTier;
   isolation?: IsolationMode;
   waitMs?: number;
+  ignoreQuota?: boolean;
 }
 
 export interface ApprovalResolutionResult {
@@ -49,10 +56,23 @@ interface LiveApprovalEntry {
   resolved: boolean;
 }
 
-interface TaskRuntime {
+export interface TaskMetricsRuntimeState {
   record: TaskRecord;
+  startedAt: number;
+  firstTokenAt?: number;
+  lastStreamAt?: number;
+  approvalWaitMs: number;
+  approvalPauseStartedAt?: number;
+  approvalWaitBeforeFirstTokenMs: number;
+  approvalWaitDuringStreamMs: number;
+  outputChars: number;
+}
+
+interface TaskRuntime extends TaskMetricsRuntimeState {
   approvals: Map<string, LiveApprovalEntry>;
   waiters: Set<() => void>;
+  protocol?: AgentProtocol;
+  finalized?: boolean;
 }
 
 const MAX_PERSISTED_TASKS = 50;
@@ -63,9 +83,62 @@ export function clampWaitMs(waitMs: number | undefined, fallback: number): numbe
   return Math.max(50, Math.min(150000, Math.round(raw)));
 }
 
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function computeTaskMetrics(
+  runtime: TaskMetricsRuntimeState,
+  now: number,
+  apiDurationMs?: number,
+): TaskMetrics {
+  const startedAt = runtime.startedAt;
+  const durationMs = Math.max(0, now - startedAt);
+  const openApprovalWaitMs =
+    runtime.approvalPauseStartedAt !== undefined
+      ? Math.max(0, now - runtime.approvalPauseStartedAt)
+      : 0;
+  const approvalWaitMs = runtime.approvalWaitMs + openApprovalWaitMs;
+  const activeDurationMs = Math.max(0, durationMs - approvalWaitMs);
+  const firstTokenAt = runtime.firstTokenAt;
+  const lastStreamAt = runtime.lastStreamAt;
+  const ttftMs =
+    firstTokenAt !== undefined
+      ? Math.max(0, firstTokenAt - startedAt - runtime.approvalWaitBeforeFirstTokenMs)
+      : undefined;
+  const streamDurationMs =
+    firstTokenAt !== undefined && lastStreamAt !== undefined
+      ? Math.max(0, lastStreamAt - firstTokenAt - runtime.approvalWaitDuringStreamMs)
+      : undefined;
+  const speedMs =
+    streamDurationMs !== undefined && streamDurationMs >= 100
+      ? streamDurationMs
+      : Math.max(1, activeDurationMs);
+  const outputTokens = runtime.record.usage?.outputTokens ?? 0;
+  const outputTokensPerSec =
+    outputTokens > 0 ? round2(outputTokens / (speedMs / 1000)) : undefined;
+  const charsPerSec =
+    runtime.outputChars > 0 ? round2(runtime.outputChars / (speedMs / 1000)) : undefined;
+
+  return {
+    startedAt,
+    ...(firstTokenAt !== undefined ? { firstTokenAt } : {}),
+    ...(ttftMs !== undefined ? { ttftMs } : {}),
+    durationMs,
+    approvalWaitMs,
+    activeDurationMs,
+    ...(streamDurationMs !== undefined ? { streamDurationMs } : {}),
+    outputChars: runtime.outputChars,
+    ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
+    ...(charsPerSec !== undefined ? { charsPerSec } : {}),
+    ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
+  };
+}
+
 export class TaskManager {
   readonly tasksPath: string;
   readonly worktreeBaseDir: string;
+  readonly usageLedger: UsageLedger;
   private readonly runtimes = new Map<string, TaskRuntime>();
   private readonly resolvedApprovals = new Map<string, { decision: 'allow' | 'deny'; taskId: string }>();
   private writeQueue: Promise<void> = Promise.resolve();
@@ -73,13 +146,16 @@ export class TaskManager {
   constructor(
     private readonly configStore: ConfigStore,
     private readonly registry: AdapterRegistry,
+    usageLedger?: UsageLedger,
   ) {
     this.tasksPath = path.join(configStore.dataDir, 'tasks.json');
     this.worktreeBaseDir = path.join(configStore.dataDir, 'worktrees');
+    this.usageLedger = usageLedger ?? new UsageLedger(configStore.dataDir);
   }
 
   async load(): Promise<void> {
     await mkdir(this.configStore.dataDir, { recursive: true });
+    await this.usageLedger.load();
     if (!existsSync(this.tasksPath)) return;
 
     try {
@@ -101,6 +177,12 @@ export class TaskManager {
           record: rec,
           approvals: new Map(),
           waiters: new Set(),
+          startedAt: rec.createdAt,
+          approvalWaitMs: 0,
+          approvalWaitBeforeFirstTokenMs: 0,
+          approvalWaitDuringStreamMs: 0,
+          outputChars: 0,
+          finalized: true,
         });
       }
     } catch (error) {
@@ -133,19 +215,68 @@ export class TaskManager {
     return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  async getDashboardState(options?: { cwd?: string; forceProbe?: boolean }): Promise<DashboardState> {
+  async getDashboardState(options?: {
+    cwd?: string;
+    forceProbe?: boolean;
+    usageRange?: UsageTimeRange;
+  }): Promise<DashboardState> {
     const agents = await this.registry.listRuntimeInfo({
       cwd: options?.cwd,
       forceProbe: options?.forceProbe,
       probeDisabled: false,
     });
+    const settings = this.configStore.getSettings();
+    const enrichedAgents = agents.map((agent) => ({
+      ...agent,
+      quotaStatus: this.usageLedger.evaluateAgentQuota(agent.id, settings.quotas?.[agent.id]),
+    }));
     return {
-      settings: this.configStore.getSettings(),
-      agents,
+      settings,
+      agents: enrichedAgents,
       tasks: this.listTasks(),
       pendingApprovals: this.listPendingApprovals(),
+      usageSummary: this.getUsageSummary(options?.usageRange ?? 'today'),
       serverTime: Date.now(),
     };
+  }
+
+  getUsageSummary(range: UsageTimeRange, agentId?: string): UsageDashboardSummary {
+    const settings = this.configStore.getSettings();
+    const activeTasksByAgent = new Map<string, number>();
+    for (const runtime of this.runtimes.values()) {
+      const status = runtime.record.status;
+      if (status === 'running' || status === 'waiting_approval' || status === 'queued') {
+        const agentIdKey = runtime.record.agentId;
+        activeTasksByAgent.set(agentIdKey, (activeTasksByAgent.get(agentIdKey) ?? 0) + 1);
+      }
+    }
+    return this.usageLedger.getSummary({
+      range,
+      agents: settings.agents.map((agent) => ({ id: agent.id, name: agent.name })),
+      activeTasksByAgent,
+      quotas: settings.quotas,
+      ...(agentId ? { agentId } : {}),
+    });
+  }
+
+  getAgentQuotaStatus(agentId: string): AgentQuotaStatus {
+    const settings = this.configStore.getSettings();
+    return this.usageLedger.evaluateAgentQuota(agentId, settings.quotas?.[agentId]);
+  }
+
+  resetUsageLedger(options?: {
+    agentId?: string;
+    beforeTimestamp?: number;
+  }): Promise<{ removed: number; remaining: number }> {
+    return this.usageLedger.reset(options);
+  }
+
+  exportUsageLedger(
+    format: 'json' | 'csv',
+    range: UsageTimeRange,
+    agentId?: string,
+  ): string {
+    return this.usageLedger.exportRecords(format, range, agentId);
   }
 
   async dispatchTask(input: DispatchTaskInput): Promise<TaskRecord> {
@@ -164,6 +295,15 @@ export class TaskManager {
     const waitMs = clampWaitMs(input.waitMs, settings.defaultWaitMs);
 
     const taskId = `tsk_${randomUUID().slice(0, 8)}`;
+    const quotaStatus = this.usageLedger.evaluateAgentQuota(agentId, settings.quotas?.[agentId]);
+    if (quotaStatus.blocked && !input.ignoreQuota) {
+      throw new Error(
+        `Quota exceeded for agent "${agentId}" (enforcement=block): ${quotaStatus.reasons.join('; ')}. Adjust quota in the Agent Commander panel, switch to another agent, or pass ignoreQuota=true.`,
+      );
+    }
+    const now = Date.now();
+    this.usageLedger.recordRequestStart(agentId, now, taskId);
+
     let effectiveCwd = absCwd;
     let worktree = undefined;
     let worktreeState: TaskRecord['worktreeState'];
@@ -201,7 +341,6 @@ export class TaskManager {
       ? `[Agent Commander Context] You are executing inside an isolated Git worktree (${effectiveCwd}). Implement and test changes directly in this directory. Do NOT run git commit, git push, or switch branches — the Commander will review diffs and merge.\n\n${input.prompt}`
       : input.prompt;
 
-    const now = Date.now();
     const record: TaskRecord = {
       taskId,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -229,6 +368,12 @@ export class TaskManager {
       record,
       approvals: new Map(),
       waiters: new Set(),
+      startedAt: now,
+      approvalWaitMs: 0,
+      approvalWaitBeforeFirstTokenMs: 0,
+      approvalWaitDuringStreamMs: 0,
+      outputChars: 0,
+      protocol: adapter.config.protocol,
     };
     this.runtimes.set(taskId, runtime);
     this.trimOldHistory();
@@ -245,6 +390,18 @@ export class TaskManager {
     effectivePrompt: string,
   ): Promise<void> {
     const rec = runtime.record;
+    let apiDurationMs: number | undefined;
+
+    const trackStreamChunk = (chunk: string): void => {
+      if (!chunk) return;
+      const chunkAt = Date.now();
+      if (runtime.firstTokenAt === undefined) {
+        runtime.firstTokenAt = chunkAt;
+        runtime.approvalWaitBeforeFirstTokenMs = runtime.approvalWaitMs;
+      }
+      runtime.lastStreamAt = chunkAt;
+      runtime.outputChars += chunk.length;
+    };
 
     try {
       const result = await adapter.runTurn(
@@ -263,12 +420,14 @@ export class TaskManager {
             void this.save();
           },
           onText: (chunk) => {
+            trackStreamChunk(chunk);
             if (rec.outputText.length < 400_000) {
               rec.outputText += chunk;
             }
             rec.updatedAt = Date.now();
           },
           onThought: (chunk) => {
+            trackStreamChunk(chunk);
             const current = rec.thoughtSummary ?? '';
             if (current.length < 100_000) {
               rec.thoughtSummary = current + chunk;
@@ -304,6 +463,7 @@ export class TaskManager {
               tier: rec.permission,
               workspaceRoot: rec.effectiveCwd,
               toolName: permReq.toolName,
+              toolKind: permReq.kind,
               rawInput: permReq.rawInput,
             });
 
@@ -333,6 +493,9 @@ export class TaskManager {
 
             rec.pendingApprovals.push(pending);
             rec.status = 'waiting_approval';
+            if (runtime.approvalPauseStartedAt === undefined) {
+              runtime.approvalPauseStartedAt = Date.now();
+            }
             rec.updatedAt = Date.now();
 
             let resolvePromise!: (decision: 'allow' | 'deny' | 'cancelled') => void;
@@ -354,6 +517,9 @@ export class TaskManager {
                 rec.pendingApprovals = rec.pendingApprovals.filter(
                   (a) => a.approvalId !== approvalId,
                 );
+                if (rec.pendingApprovals.length === 0) {
+                  this.closeApprovalWait(runtime);
+                }
                 entry.resolve('cancelled');
               }
             };
@@ -375,6 +541,7 @@ export class TaskManager {
         },
       );
 
+      apiDurationMs = result.apiDurationMs;
       rec.sessionId = result.sessionId;
       if (result.outputText) {
         rec.outputText = result.outputText;
@@ -421,8 +588,52 @@ export class TaskManager {
         runtime.approvals.delete(id);
       }
       rec.pendingApprovals = [];
+      this.closeApprovalWait(runtime);
+      await this.finalizeRuntime(runtime, apiDurationMs);
       await this.save();
       this.notifyWaiters(runtime);
+    }
+  }
+
+  private closeApprovalWait(runtime: TaskRuntime, now = Date.now()): void {
+    if (runtime.approvalPauseStartedAt === undefined) return;
+    const elapsed = Math.max(0, now - runtime.approvalPauseStartedAt);
+    runtime.approvalWaitMs += elapsed;
+    if (runtime.firstTokenAt !== undefined) {
+      runtime.approvalWaitDuringStreamMs += elapsed;
+    }
+    runtime.approvalPauseStartedAt = undefined;
+  }
+
+  private async finalizeRuntime(
+    runtime: TaskRuntime,
+    apiDurationMs?: number,
+  ): Promise<void> {
+    this.closeApprovalWait(runtime);
+    if (runtime.finalized) return;
+    runtime.finalized = true;
+    const rec = runtime.record;
+    rec.metrics = computeTaskMetrics(runtime, Date.now(), apiDurationMs ?? rec.metrics?.apiDurationMs);
+    try {
+      const settings = this.configStore.getSettings();
+      const entry = await this.usageLedger.recordTask(
+        rec,
+        settings.quotas?.[rec.agentId],
+        runtime.protocol,
+      );
+      if (entry.costAmount !== undefined && rec.usage && !rec.usage.cost) {
+        rec.usage.cost = {
+          amount: entry.costAmount,
+          currency: entry.costCurrency ?? 'USD',
+          ...(entry.costEstimated ? { estimated: true } : {}),
+        };
+      }
+    } catch (error) {
+      process.stderr.write(
+        `[agent-commander] Failed to record usage ledger entry: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
     }
   }
 
@@ -494,6 +705,7 @@ export class TaskManager {
           runtime.record.status === 'waiting_approval'
         ) {
           runtime.record.status = 'running';
+          this.closeApprovalWait(runtime);
         }
         runtime.record.updatedAt = Date.now();
         entry.resolve(decision);
@@ -539,7 +751,9 @@ export class TaskManager {
 
     rec.status = 'cancelled';
     rec.stopReason = 'cancelled';
-    rec.updatedAt = Date.now();
+    const cancelledAt = Date.now();
+    this.closeApprovalWait(runtime, cancelledAt);
+    rec.updatedAt = cancelledAt;
 
     for (const [id, entry] of runtime.approvals.entries()) {
       if (!entry.resolved) {
@@ -549,6 +763,7 @@ export class TaskManager {
       runtime.approvals.delete(id);
     }
     rec.pendingApprovals = [];
+    rec.completedAt = rec.completedAt ?? cancelledAt;
 
     if (rec.sessionId) {
       try {
@@ -559,6 +774,7 @@ export class TaskManager {
       }
     }
 
+    await this.finalizeRuntime(runtime);
     await this.save();
     this.notifyWaiters(runtime);
     return structuredClone(rec);

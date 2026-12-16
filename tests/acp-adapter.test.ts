@@ -10,7 +10,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import { AcpAdapter } from '../src/server/adapters/acp-adapter.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
-import type { AgentConfig } from '../src/shared/types.js';
+import type { AgentConfig, UsageInfo } from '../src/shared/types.js';
 
 function createMockDshLikeAgent() {
   const closedSessions: string[] = [];
@@ -266,6 +266,64 @@ function createMockLegacyQoderAgent(options?: { requireAuth?: boolean }) {
     .onRequest(methods.agent.session.prompt, async () => ({ stopReason: 'end_turn' }));
 
   return { app, setModelCalls, configOptionCalls, closedSessions };
+}
+
+function createMockUsageAgent(options: {
+  usageUpdate?: {
+    used: number;
+    size: number;
+    cost?: { amount: number; currency: string };
+  };
+  promptUsage?: {
+    totalTokens: number;
+    inputTokens: number;
+    outputTokens: number;
+    thoughtTokens?: number | null;
+    cachedReadTokens?: number | null;
+    cachedWriteTokens?: number | null;
+  };
+}) {
+  let clientCtx:
+    | Parameters<Parameters<ReturnType<typeof createAcpAgentApp>['onConnect']>[0]>[0]['client']
+    | undefined;
+
+  const app = createAcpAgentApp({ name: 'mock-usage-acp' })
+    .onConnect((conn) => {
+      clientCtx = conn.client;
+    })
+    .onRequest(methods.agent.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: 'mock-usage', version: '1.0.0' },
+      agentCapabilities: {},
+      authMethods: [],
+    }))
+    .onRequest(methods.agent.session.new, async () => ({ sessionId: 'ses_usage_1' }))
+    .onRequest(methods.agent.session.prompt, async ({ params }) => {
+      if (options.usageUpdate) {
+        await clientCtx?.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: options.usageUpdate.used,
+            size: options.usageUpdate.size,
+            ...(options.usageUpdate.cost ? { cost: options.usageUpdate.cost } : {}),
+          },
+        });
+      }
+      await clientCtx?.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'usage ok' },
+        },
+      });
+      return {
+        stopReason: 'end_turn' as const,
+        ...(options.promptUsage ? { usage: options.promptUsage } : {}),
+      };
+    });
+
+  return app;
 }
 
 const MOCK_CFG: AgentConfig = {
@@ -544,5 +602,78 @@ describe('AcpAdapter', () => {
       ),
     ).rejects.toThrow('does not support session/resume');
     await noResumeAdapter.dispose();
+  });
+
+  it('forwards usage_update cost and merges prompt usage with latest context usage', async () => {
+    const app = createMockUsageAgent({
+      usageUpdate: { used: 1200, size: 64000, cost: { amount: 0.42, currency: ' USD ' } },
+      promptUsage: {
+        totalTokens: 1500,
+        inputTokens: 1000,
+        outputTokens: 200,
+        thoughtTokens: 100,
+        cachedReadTokens: 300,
+        cachedWriteTokens: 50,
+      },
+    });
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: app }));
+    const usageEvents: UsageInfo[] = [];
+    const res = await adapter.runTurn(
+      { cwd: path.resolve('.'), prompt: 'usage check' },
+      {
+        onUsage: (u) => usageEvents.push(u),
+        onPermissionRequest: async () => 'allow',
+      },
+    );
+
+    expect(usageEvents).toEqual([
+      { used: 1200, size: 64000, cost: { amount: 0.42, currency: 'USD' } },
+      {
+        used: 1200,
+        size: 64000,
+        cost: { amount: 0.42, currency: 'USD' },
+        totalTokens: 1500,
+        inputTokens: 1000,
+        outputTokens: 200,
+        thoughtTokens: 100,
+        cachedInputTokens: 300,
+        cachedWriteTokens: 50,
+      },
+    ]);
+    expect(res.usage).toEqual(usageEvents[1]);
+    await adapter.dispose();
+  });
+
+  it('uses prompt usage as base usage when no usage_update arrives', async () => {
+    const app = createMockUsageAgent({
+      promptUsage: {
+        totalTokens: 500,
+        inputTokens: 300,
+        outputTokens: 120,
+        cachedReadTokens: 80,
+      },
+    });
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: app }));
+    const usageEvents: UsageInfo[] = [];
+    const res = await adapter.runTurn(
+      { cwd: path.resolve('.'), prompt: 'usage only' },
+      {
+        onUsage: (u) => usageEvents.push(u),
+        onPermissionRequest: async () => 'allow',
+      },
+    );
+
+    expect(usageEvents).toEqual([
+      {
+        used: 500,
+        size: 0,
+        totalTokens: 500,
+        inputTokens: 300,
+        outputTokens: 120,
+        cachedInputTokens: 80,
+      },
+    ]);
+    expect(res.usage).toEqual(usageEvents[0]);
+    await adapter.dispose();
   });
 });

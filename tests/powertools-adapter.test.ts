@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -12,13 +12,22 @@ import type {
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
-import type { AgentConfig } from '../src/shared/types.js';
+import type { AgentConfig, UsageLedgerEntry } from '../src/shared/types.js';
 import type { NdjsonEvent } from '../src/powertools-mod/adapter-protocol.js';
-import { runExecAction, runProbeAction } from '../src/powertools-mod/adapter-runner.js';
+import {
+  runExecAction,
+  runExportAction,
+  runProbeAction,
+  runResetUsageAction,
+  runStatsAction,
+  toCompanionUsage,
+} from '../src/powertools-mod/adapter-runner.js';
 import {
   loadReadOnlyAgentConfigs,
+  resolveReadOnlyCommanderDataDir,
   sortAgentsByCompanionPriority,
 } from '../src/powertools-mod/session-store.js';
+import { readFileSync } from 'node:fs';
 
 function makeAgent(id: string, name: string, protocol: 'acp' | 'cli' = 'acp'): AgentConfig {
   return {
@@ -30,6 +39,28 @@ function makeAgent(id: string, name: string, protocol: 'acp' | 'cli' = 'acp'): A
     enabled: true,
     builtin: true,
   };
+}
+
+function readLedgerEntries(dataDir: string): UsageLedgerEntry[] {
+  const ledgerPath = path.join(dataDir, 'usage-ledger.jsonl');
+  if (!existsSync(ledgerPath)) return [];
+  return readFileSync(ledgerPath, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as UsageLedgerEntry);
+}
+
+async function writeLedgerLines(
+  dataDir: string,
+  entries: Array<Record<string, unknown>>,
+): Promise<void> {
+  await mkdir(dataDir, { recursive: true });
+  await writeFile(
+    path.join(dataDir, 'usage-ledger.jsonl'),
+    `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`,
+    'utf8',
+  );
 }
 
 class MockAdapter implements ExternalAgentAdapter {
@@ -397,6 +428,203 @@ describe('Powertools Companion Adapter', () => {
     }
   });
 
+  it('fails with permission-denied instead of an empty done when ask->deny ends without output', async () => {
+    for (const stopReason of ['end_turn', 'refusal'] as const) {
+      const events: NdjsonEvent[] = [];
+      const denialDir = path.join(tempDir, `permission-denied-${stopReason}`);
+      const res = await runExecAction(
+        { action: 'run', prompt: 'run tests', cwd: workspaceDir, permission: 'workspace-write' },
+        {
+          dataDir: denialDir,
+          loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+          detectCommandFn: async () => ({ installed: true }),
+          emit: (ev) => events.push(ev),
+          createAdapter: (cfg) =>
+            new MockAdapter(cfg, {
+              runTurn: async (_req, cb) => {
+                cb.onSessionCreated?.('raw-denied-1');
+                cb.onToolCall?.({
+                  callId: 'call_denied_1',
+                  title: 'Run tests',
+                  kind: 'execute',
+                  status: 'in_progress',
+                  rawInput: { command: 'npm test' },
+                  startedAt: Date.now(),
+                });
+                const decision = await cb.onPermissionRequest(
+                  {
+                    sessionId: 'raw-denied-1',
+                    toolCallId: 'call_denied_1',
+                    toolName: 'bash',
+                    kind: 'execute',
+                    rawInput: { command: 'npm test' },
+                    options: [],
+                  },
+                  new AbortController().signal,
+                );
+                expect(decision).toBe('deny');
+                return {
+                  sessionId: 'raw-denied-1',
+                  stopReason,
+                  outputText: '',
+                  usage: {
+                    used: 800,
+                    size: 128000,
+                    totalTokens: 900,
+                    inputTokens: 700,
+                    outputTokens: 200,
+                    cachedInputTokens: 0,
+                  },
+                  apiDurationMs: 450,
+                };
+              },
+            }),
+        },
+      );
+
+      expect(res, stopReason).toEqual({ ok: false, exitCode: 1 });
+      expect(events.some((ev) => ev.type === 'done'), stopReason).toBe(false);
+
+      const errorEv = events.find(
+        (ev): ev is Extract<NdjsonEvent, { type: 'error' }> => ev.type === 'error',
+      );
+      expect(errorEv, stopReason).toBeDefined();
+      expect(errorEv?.code).toBe('permission-denied');
+      expect(errorEv?.message).toContain('当前伴生权限 (workspace-write) 不允许执行非只读终端命令');
+      expect(errorEv?.message).toContain('bash: npm test');
+      expect(errorEv?.message).toContain('workspace-write');
+      expect(errorEv?.message).toContain('workspace-exec');
+      expect(errorEv?.message).toContain('full-access');
+
+      const toolEnd = events.find(
+        (ev): ev is Extract<NdjsonEvent, { type: 'tool_end' }> =>
+          ev.type === 'tool_end' && ev.id === 'call_denied_1',
+      );
+      expect(toolEnd, stopReason).toBeDefined();
+      expect(toolEnd?.ok).toBe(false);
+      expect(toolEnd?.output).toContain('当前伴生权限 (workspace-write) 不允许执行非只读终端命令');
+      expect(toolEnd?.output).toContain('bash: npm test');
+
+      const entries = readLedgerEntries(denialDir);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.status).toBe('failed');
+      expect(entries[0]?.totalTokens).toBe(900);
+      expect(entries[0]?.inputTokens).toBe(700);
+      expect(entries[0]?.outputTokens).toBe(200);
+    }
+  });
+
+  it('allows workspace-write cd + read/search commands and version checks with stderr redirection', async () => {
+    const decisions: Array<'allow' | 'deny' | 'cancelled'> = [];
+    const events: NdjsonEvent[] = [];
+    const res = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'inspect workspace',
+        cwd: workspaceDir,
+        permission: 'workspace-write',
+      },
+      {
+        dataDir: path.join(tempDir, 'workspace-write-safe-cmds'),
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              const commands = [
+                `cd "${workspaceDir}" && rg TODO src 2>&1`,
+                'mvn -v 2>&1',
+              ];
+              for (const [index, command] of commands.entries()) {
+                const decision = await cb.onPermissionRequest(
+                  {
+                    sessionId: 'raw-safe-1',
+                    toolCallId: `call_safe_${index}`,
+                    toolName: 'bash',
+                    kind: 'execute',
+                    rawInput: { command },
+                    options: [],
+                  },
+                  new AbortController().signal,
+                );
+                decisions.push(decision);
+              }
+              return {
+                sessionId: 'raw-safe-1',
+                stopReason: 'end_turn',
+                outputText: 'safe commands allowed',
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res).toEqual({ ok: true, exitCode: 0 });
+    expect(decisions).toEqual(['allow', 'allow']);
+    expect(events.some((ev) => ev.type === 'done')).toBe(true);
+    expect(events.some((ev) => ev.type === 'error')).toBe(false);
+  });
+
+  it('keeps normal done completion when the agent recovers with output after a denied permission', async () => {
+    const events: NdjsonEvent[] = [];
+    const ledgerDir = path.join(tempDir, 'permission-denied-recovery');
+    const res = await runExecAction(
+      { action: 'run', prompt: 'recover', cwd: workspaceDir, permission: 'workspace-write' },
+      {
+        dataDir: ledgerDir,
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              cb.onSessionCreated?.('raw-recover-1');
+              cb.onToolCall?.({
+                callId: 'call_recover_1',
+                title: 'Run tests',
+                kind: 'execute',
+                status: 'in_progress',
+                rawInput: { command: 'npm test' },
+                startedAt: Date.now(),
+              });
+              const decision = await cb.onPermissionRequest(
+                {
+                  sessionId: 'raw-recover-1',
+                  toolCallId: 'call_recover_1',
+                  toolName: 'bash',
+                  kind: 'execute',
+                  rawInput: { command: 'npm test' },
+                  options: [],
+                },
+                new AbortController().signal,
+              );
+              expect(decision).toBe('deny');
+              cb.onToolResult?.('call_recover_1', 'failed', '');
+              cb.onText?.('Recovered without running tests.');
+              return {
+                sessionId: 'raw-recover-1',
+                stopReason: 'end_turn',
+                outputText: 'Recovered without running tests.',
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res).toEqual({ ok: true, exitCode: 0 });
+    expect(events.some((ev) => ev.type === 'done')).toBe(true);
+    expect(events.some((ev) => ev.type === 'error')).toBe(false);
+
+    const toolEnd = events.find(
+      (ev): ev is Extract<NdjsonEvent, { type: 'tool_end' }> =>
+        ev.type === 'tool_end' && ev.id === 'call_recover_1',
+    );
+    expect(toolEnd?.ok).toBe(false);
+    expect(toolEnd?.output).toContain('当前伴生权限 (workspace-write) 不允许执行非只读终端命令');
+    expect(readLedgerEntries(ledgerDir)[0]?.status).toBe('completed');
+  });
+
   it('fails fast on unknown sessionId and resume-unsupported errors without creating new sessions', async () => {
     let runTurnCalled = false;
     const events: NdjsonEvent[] = [];
@@ -480,6 +708,7 @@ describe('Powertools Companion Adapter', () => {
     expect(res.ok).toBe(true);
     expect(existsSync(path.join(dataDir, 'sessions.json'))).toBe(false);
     expect(existsSync(path.join(dataDir, 'probe-cache.json'))).toBe(false);
+    expect(existsSync(path.join(dataDir, 'usage-ledger.jsonl'))).toBe(false);
     const initEv = events.find((e) => e.type === 'init') as Extract<NdjsonEvent, { type: 'init' }>;
     const doneEv = events.find((e) => e.type === 'done') as Extract<NdjsonEvent, { type: 'done' }>;
     expect(initEv.sessionId).toBeUndefined();
@@ -669,6 +898,612 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
     });
   });
 
+  it('loads valid quotas read-only from config.json and ignores invalid or mismatched entries', async () => {
+    await mkdir(commanderDir, { recursive: true });
+    await writeFile(
+      path.join(commanderDir, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'dsh',
+        agents: [],
+        quotas: {
+          dsh: {
+            agentId: 'dsh',
+            dailyTokenLimit: 100000,
+            monthlyCostLimit: 12.5,
+            warnThresholdPct: 80,
+            enforcement: 'warn',
+            pricing: {
+              currency: 'USD',
+              inputPerMillion: 1,
+              outputPerMillion: 2,
+              cachedInputPerMillion: 0.1,
+            },
+          },
+          'claude-acp': {
+            agentId: 'claude-acp',
+            rpmLimit: 5,
+            tpmLimit: 1000,
+            enforcement: 'block',
+          },
+          missingEnforcement: {
+            agentId: 'missingEnforcement',
+            dailyTokenLimit: 1000,
+          },
+          mismatch: {
+            agentId: 'someone-else',
+            dailyTokenLimit: 1000,
+            enforcement: 'warn',
+          },
+          negative: {
+            agentId: 'negative',
+            dailyTokenLimit: -1,
+            enforcement: 'warn',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const catalog = loadReadOnlyAgentConfigs({ agentCommanderDataDir: commanderDir });
+    expect(Object.keys(catalog.quotas ?? {}).sort()).toEqual(['claude-acp', 'dsh']);
+    expect(catalog.quotas?.dsh).toEqual({
+      agentId: 'dsh',
+      dailyTokenLimit: 100000,
+      monthlyCostLimit: 12.5,
+      warnThresholdPct: 80,
+      enforcement: 'warn',
+      pricing: {
+        currency: 'USD',
+        inputPerMillion: 1,
+        outputPerMillion: 2,
+        cachedInputPerMillion: 0.1,
+      },
+    });
+    expect(catalog.quotas?.['claude-acp']).toEqual({
+      agentId: 'claude-acp',
+      rpmLimit: 5,
+      tpmLimit: 1000,
+      enforcement: 'block',
+    });
+    expect(catalog.quotas?.missingEnforcement).toBeUndefined();
+    expect(catalog.quotas?.mismatch).toBeUndefined();
+    expect(catalog.quotas?.negative).toBeUndefined();
+  });
+
+  it('toCompanionUsage prefers reported totalTokens while preserving context window', () => {
+    expect(
+      toCompanionUsage({
+        used: 1200,
+        size: 128000,
+        totalTokens: 5000,
+        inputTokens: 3000,
+        outputTokens: 1500,
+        cachedInputTokens: 500,
+      }),
+    ).toEqual({
+      inputTokens: 3000,
+      outputTokens: 1500,
+      cachedInputTokens: 500,
+      totalTokens: 5000,
+      contextWindow: 128000,
+    });
+    expect(toCompanionUsage({ used: 900, size: 4096 })).toEqual({
+      inputTokens: 900,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      totalTokens: 900,
+      contextWindow: 4096,
+    });
+    expect(
+      toCompanionUsage({ used: 0, size: 0, inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 }),
+    ).toEqual({
+      inputTokens: 10,
+      outputTokens: 5,
+      cachedInputTokens: 2,
+      totalTokens: 17,
+    });
+  });
+
+  it('records tokens, reported cost, TTFT, and output speed in the companion usage ledger', async () => {
+    const ledgerDir = path.join(tempDir, 'exec-ledger');
+    let clock = Date.now();
+    const events: NdjsonEvent[] = [];
+    const res = await runExecAction(
+      { action: 'run', prompt: 'measure speed', cwd: workspaceDir },
+      {
+        dataDir: ledgerDir,
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        now: () => clock,
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              clock += 500;
+              cb.onText?.('Hello');
+              cb.onThought?.(' think');
+              clock += 1000;
+              cb.onText?.(' world');
+              clock += 500;
+              return {
+                sessionId: 'raw-ledger-1',
+                stopReason: 'end_turn',
+                outputText: 'Hello world',
+                usage: {
+                  used: 1200,
+                  size: 128000,
+                  totalTokens: 1500,
+                  inputTokens: 1000,
+                  outputTokens: 40,
+                  cachedInputTokens: 60,
+                  cost: { amount: 0.0123, currency: 'USD' },
+                },
+                apiDurationMs: 900,
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res).toEqual({ ok: true, exitCode: 0 });
+    const entries = readLedgerEntries(ledgerDir);
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.agentId).toBe('dsh');
+    expect(entry.agentName).toBe('DSH');
+    expect(entry.status).toBe('completed');
+    expect(entry.taskId).toMatch(/^tsk_[0-9a-f]{8}$/);
+    expect(entry.sessionId).toMatch(/^ac_[0-9a-f]{16}$/);
+    expect(entry.inputTokens).toBe(1000);
+    expect(entry.outputTokens).toBe(40);
+    expect(entry.cachedInputTokens).toBe(60);
+    expect(entry.totalTokens).toBe(1500);
+    expect(entry.contextUsed).toBe(1200);
+    expect(entry.contextSize).toBe(128000);
+    expect(entry.durationMs).toBe(2000);
+    expect(entry.activeDurationMs).toBe(2000);
+    expect(entry.approvalWaitMs).toBe(0);
+    expect(entry.ttftMs).toBe(500);
+    expect(entry.outputChars).toBe(17);
+    expect(entry.outputTokensPerSec).toBe(40);
+    expect(entry.charsPerSec).toBe(17);
+    expect(entry.costAmount).toBe(0.0123);
+    expect(entry.costCurrency).toBe('USD');
+    expect(entry.costEstimated).toBeUndefined();
+
+    const doneEv = events.find((e) => e.type === 'done') as Extract<
+      NdjsonEvent,
+      { type: 'done' }
+    >;
+    expect(doneEv.usage).toEqual({
+      inputTokens: 1000,
+      outputTokens: 40,
+      cachedInputTokens: 60,
+      totalTokens: 1500,
+    });
+  });
+
+  it('records locally estimated cost from quota pricing when no reported cost is present', async () => {
+    const ledgerDir = path.join(tempDir, 'pricing-ledger');
+    const res = await runExecAction(
+      { action: 'run', prompt: 'estimate cost', cwd: workspaceDir },
+      {
+        dataDir: ledgerDir,
+        now: () => Date.now(),
+        loadCatalog: () => ({
+          agents: [makeAgent('dsh', 'DSH')],
+          defaultAgentId: 'dsh',
+          quotas: {
+            dsh: {
+              agentId: 'dsh',
+              enforcement: 'warn',
+              pricing: {
+                currency: 'CNY',
+                inputPerMillion: 2,
+                outputPerMillion: 4,
+                cachedInputPerMillion: 1,
+              },
+            },
+          },
+        }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: () => {},
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (req, cb) => {
+              cb.onText?.('priced');
+              return {
+                sessionId: req.sessionId ?? 'raw-priced-1',
+                stopReason: 'end_turn',
+                outputText: 'priced',
+                usage: {
+                  used: 0,
+                  size: 0,
+                  totalTokens: 300,
+                  inputTokens: 100,
+                  outputTokens: 50,
+                  cachedInputTokens: 20,
+                },
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res).toEqual({ ok: true, exitCode: 0 });
+    const entries = readLedgerEntries(ledgerDir);
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.inputTokens).toBe(100);
+    expect(entry.outputTokens).toBe(50);
+    expect(entry.cachedInputTokens).toBe(20);
+    expect(entry.totalTokens).toBe(300);
+    expect(entry.costCurrency).toBe('CNY');
+    expect(entry.costEstimated).toBe(true);
+    expect(entry.costAmount).toBeCloseTo(420 / 1_000_000, 12);
+  });
+
+  it('writes zero files for ephemeral runs even with usage, cost, and quota pricing', async () => {
+    const ephemeralDir = path.join(tempDir, 'ephemeral-ledger');
+    const res = await runExecAction(
+      { action: 'run', prompt: 'ephemeral ledger', cwd: workspaceDir, ephemeral: true },
+      {
+        dataDir: ephemeralDir,
+        loadCatalog: () => ({
+          agents: [makeAgent('dsh', 'DSH')],
+          defaultAgentId: 'dsh',
+          quotas: {
+            dsh: {
+              agentId: 'dsh',
+              enforcement: 'warn',
+              pricing: { currency: 'USD', inputPerMillion: 1, outputPerMillion: 2 },
+            },
+          },
+        }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: () => {},
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (req, cb) => {
+              cb.onSessionCreated?.(req.sessionId ?? 'raw-ephemeral-ledger');
+              cb.onText?.('secret');
+              cb.onUsage?.({
+                used: 100,
+                size: 0,
+                totalTokens: 100,
+                inputTokens: 80,
+                outputTokens: 20,
+                cost: { amount: 0.01, currency: 'USD' },
+              });
+              return {
+                sessionId: 'raw-ephemeral-ledger',
+                stopReason: 'end_turn',
+                outputText: 'secret',
+                usage: {
+                  used: 100,
+                  size: 0,
+                  totalTokens: 100,
+                  inputTokens: 80,
+                  outputTokens: 20,
+                  cost: { amount: 0.01, currency: 'USD' },
+                },
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res).toEqual({ ok: true, exitCode: 0 });
+    expect(existsSync(ephemeralDir)).toBe(false);
+    expect(existsSync(path.join(ephemeralDir, 'usage-ledger.jsonl'))).toBe(false);
+    expect(existsSync(path.join(ephemeralDir, 'sessions.json'))).toBe(false);
+    expect(existsSync(path.join(ephemeralDir, 'probe-cache.json'))).toBe(false);
+  });
+
+  it('blocks execution with quota-exceeded when enforcement=block and allows warn enforcement', async () => {
+    const fixedNow = Date.now();
+    const seedEntry = {
+      id: 'led_seed',
+      agentId: 'dsh',
+      agentName: 'DSH',
+      status: 'completed',
+      timestamp: fixedNow,
+      startedAt: fixedNow - 1000,
+      durationMs: 1000,
+      activeDurationMs: 1000,
+      approvalWaitMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 1500,
+      outputChars: 10,
+    };
+    const blockDir = path.join(tempDir, 'quota-block');
+    await writeLedgerLines(blockDir, [seedEntry]);
+    let blockAdapterCreated = false;
+    let blockRunTurnCalled = false;
+    const blockEvents: NdjsonEvent[] = [];
+    const blockRes = await runExecAction(
+      { action: 'run', prompt: 'should block', cwd: workspaceDir },
+      {
+        dataDir: blockDir,
+        now: () => fixedNow,
+        loadCatalog: () => ({
+          agents: [makeAgent('dsh', 'DSH')],
+          defaultAgentId: 'dsh',
+          quotas: {
+            dsh: { agentId: 'dsh', dailyTokenLimit: 1000, enforcement: 'block' },
+          },
+        }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => blockEvents.push(ev),
+        createAdapter: (cfg) => {
+          blockAdapterCreated = true;
+          return new MockAdapter(cfg, {
+            runTurn: async () => {
+              blockRunTurnCalled = true;
+              return { sessionId: 'raw-block', stopReason: 'end_turn', outputText: 'nope' };
+            },
+          });
+        },
+      },
+    );
+
+    expect(blockRes).toEqual({ ok: false, exitCode: 1 });
+    expect(blockAdapterCreated).toBe(false);
+    expect(blockRunTurnCalled).toBe(false);
+    expect(blockEvents[0]).toMatchObject({ type: 'error', code: 'quota-exceeded' });
+    const blockError = blockEvents[0] as Extract<NdjsonEvent, { type: 'error' }>;
+    expect(blockError.message).toContain('Quota exceeded for agent "dsh" (enforcement=block)');
+    expect(blockError.message).not.toMatch(/[\u00b7\u2022\u2027\u30fb\u0000-\u001f\u007f-\u009f]/);
+    expect(readLedgerEntries(blockDir)).toHaveLength(1);
+
+    const warnDir = path.join(tempDir, 'quota-warn');
+    await writeLedgerLines(warnDir, [seedEntry]);
+    let warnRunTurnCalled = false;
+    const warnRes = await runExecAction(
+      { action: 'run', prompt: 'warn only', cwd: workspaceDir },
+      {
+        dataDir: warnDir,
+        now: () => fixedNow,
+        loadCatalog: () => ({
+          agents: [makeAgent('dsh', 'DSH')],
+          defaultAgentId: 'dsh',
+          quotas: {
+            dsh: { agentId: 'dsh', dailyTokenLimit: 1000, enforcement: 'warn' },
+          },
+        }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: () => {},
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async () => {
+              warnRunTurnCalled = true;
+              return { sessionId: 'raw-warn', stopReason: 'end_turn', outputText: 'ran' };
+            },
+          }),
+      },
+    );
+
+    expect(warnRes).toEqual({ ok: true, exitCode: 0 });
+    expect(warnRunTurnCalled).toBe(true);
+    expect(readLedgerEntries(warnDir)).toHaveLength(2);
+  });
+
+  it('includes sanitized quota warning and blocked hints in probe descriptions', async () => {
+    const fixedNow = Date.now();
+    const probeLedgerDir = path.join(tempDir, 'probe-quota');
+    const seedEntry = {
+      agentName: 'Agent',
+      status: 'completed',
+      startedAt: fixedNow - 1000,
+      durationMs: 1000,
+      activeDurationMs: 1000,
+      approvalWaitMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      outputChars: 5,
+      timestamp: fixedNow,
+    };
+    await writeLedgerLines(probeLedgerDir, [
+      { ...seedEntry, id: 'led_probe_1', agentId: 'dsh', totalTokens: 900 },
+      { ...seedEntry, id: 'led_probe_2', agentId: 'claude-acp', totalTokens: 1200 },
+    ]);
+    const dshAgent: AgentConfig = {
+      ...makeAgent('dsh', 'DSH'),
+      description: 'Desc\u00b7with\u0007control',
+    };
+    const claudeAgent: AgentConfig = {
+      ...makeAgent('claude-acp', 'Claude'),
+      description: 'Claude\u2022desc',
+    };
+    const res = await runProbeAction(
+      { action: 'probe' },
+      {
+        dataDir: probeLedgerDir,
+        maxLiveProbes: 0,
+        now: () => fixedNow,
+        loadCatalog: () => ({
+          agents: [dshAgent, claudeAgent],
+          defaultAgentId: 'dsh',
+          quotas: {
+            dsh: {
+              agentId: 'dsh',
+              dailyTokenLimit: 1000,
+              warnThresholdPct: 80,
+              enforcement: 'warn',
+            },
+            'claude-acp': {
+              agentId: 'claude-acp',
+              dailyTokenLimit: 1000,
+              enforcement: 'block',
+            },
+          },
+        }),
+        detectCommandFn: async () => ({ installed: true }),
+      },
+    );
+
+    expect(res.available).toBe(true);
+    const dshEntry = res.models?.find((m) => m.model === 'dsh/default');
+    const claudeEntry = res.models?.find((m) => m.model === 'claude-acp/default');
+    expect(dshEntry?.description).toContain('[Quota Warning:');
+    expect(dshEntry?.description).toContain('Daily token');
+    expect(claudeEntry?.description).toContain('[Quota Blocked:');
+    for (const entry of res.models ?? []) {
+      expect(entry.displayName ?? '').not.toMatch(
+        /[\u00b7\u2022\u2027\u30fb\u0000-\u001f\u007f-\u009f]/,
+      );
+      expect(entry.description ?? '').not.toMatch(
+        /[\u00b7\u2022\u2027\u30fb\u0000-\u001f\u007f-\u009f]/,
+      );
+    }
+  });
+
+  it('provides stats, JSON/CSV export, and reset helper actions over the companion ledger', async () => {
+    const fixedNow = Date.now();
+    const actionDir = path.join(tempDir, 'usage-actions');
+    const baseEntry = {
+      agentName: 'DSH',
+      model: 'dsh/default',
+      status: 'completed',
+      startedAt: fixedNow - 3000,
+      durationMs: 1000,
+      activeDurationMs: 1000,
+      approvalWaitMs: 0,
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedInputTokens: 20,
+      cachedWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 170,
+      outputChars: 12,
+      costAmount: 0.01,
+      costCurrency: 'USD',
+    };
+    await writeLedgerLines(actionDir, [
+      {
+        ...baseEntry,
+        id: 'led_a1',
+        taskId: 'tsk_a1',
+        sessionId: 'ac_a1',
+        agentId: 'dsh',
+        timestamp: fixedNow - 3000,
+      },
+      {
+        ...baseEntry,
+        id: 'led_a2',
+        taskId: 'tsk_a2',
+        sessionId: 'ac_a2',
+        agentId: 'dsh',
+        timestamp: fixedNow - 2000,
+        inputTokens: 130,
+        outputTokens: 50,
+        cachedInputTokens: 20,
+        totalTokens: 200,
+      },
+      {
+        ...baseEntry,
+        id: 'led_a3',
+        taskId: 'tsk_a3',
+        sessionId: 'ac_a3',
+        agentId: 'claude-acp',
+        agentName: 'Claude',
+        timestamp: fixedNow - 1000,
+        totalTokens: 300,
+      },
+    ]);
+    const catalog = {
+      agents: [makeAgent('dsh', 'DSH'), makeAgent('claude-acp', 'Claude')],
+      defaultAgentId: 'dsh',
+      quotas: {
+        dsh: {
+          agentId: 'dsh',
+          dailyTokenLimit: 100000,
+          enforcement: 'warn' as const,
+        },
+      },
+    };
+
+    const stats = await runStatsAction(
+      { range: 'all' },
+      { dataDir: actionDir, loadCatalog: () => catalog, now: () => fixedNow },
+    );
+    expect(stats.range).toBe('all');
+    expect(stats.ledgerCount).toBe(3);
+    expect(stats.totals.totalTasks).toBe(3);
+    expect(stats.totals.totalTokens).toBe(170 + 200 + 300);
+    const dshStats = stats.byAgent.find((agent) => agent.agentId === 'dsh');
+    expect(dshStats?.totalTasks).toBe(2);
+    expect(dshStats?.totalTokens).toBe(370);
+    expect(dshStats?.quotaStatus.level).toBe('ok');
+
+    const filteredStats = await runStatsAction(
+      { range: 'all', agentId: 'dsh' },
+      { dataDir: actionDir, loadCatalog: () => catalog, now: () => fixedNow },
+    );
+    expect(filteredStats.ledgerCount).toBe(2);
+    expect(filteredStats.byAgent).toHaveLength(1);
+
+    const exportJson = await runExportAction(
+      { format: 'json', range: 'all' },
+      { dataDir: actionDir },
+    );
+    const exported = JSON.parse(exportJson) as UsageLedgerEntry[];
+    expect(exported).toHaveLength(3);
+    expect(exported.map((entry) => entry.id)).toEqual(['led_a1', 'led_a2', 'led_a3']);
+    const exportDshJson = JSON.parse(
+      await runExportAction(
+        { format: 'json', range: 'all', agentId: 'dsh' },
+        { dataDir: actionDir },
+      ),
+    ) as UsageLedgerEntry[];
+    expect(exportDshJson).toHaveLength(2);
+    const exportCsv = await runExportAction(
+      { format: 'csv', range: 'all' },
+      { dataDir: actionDir },
+    );
+    const csvLines = exportCsv.split(/\r?\n/);
+    expect(csvLines[0]).toContain('id,taskId,sessionId,agentId');
+    expect(csvLines).toHaveLength(4);
+    expect(csvLines.some((line) => line.includes('led_a1'))).toBe(true);
+    expect(csvLines.some((line) => line.includes('claude-acp'))).toBe(true);
+
+    const statsAbsentDir = path.join(tempDir, 'usage-absent');
+    const emptyStats = await runStatsAction(
+      { range: 'all' },
+      { dataDir: statsAbsentDir, loadCatalog: () => catalog, now: () => fixedNow },
+    );
+    expect(emptyStats.totals.totalTasks).toBe(0);
+    expect(existsSync(path.join(statsAbsentDir, 'usage-ledger.jsonl'))).toBe(false);
+
+    const resetOlder = await runResetUsageAction(
+      { beforeTimestamp: fixedNow - 2500 },
+      { dataDir: actionDir },
+    );
+    expect(resetOlder).toEqual({ removed: 1, remaining: 2 });
+    const resetAgent = await runResetUsageAction(
+      { agentId: 'dsh' },
+      { dataDir: actionDir },
+    );
+    expect(resetAgent).toEqual({ removed: 1, remaining: 1 });
+    const resetAll = await runResetUsageAction({}, { dataDir: actionDir });
+    expect(resetAll).toEqual({ removed: 1, remaining: 0 });
+    expect(readLedgerEntries(actionDir)).toEqual([]);
+
+    const absentDir = path.join(tempDir, 'reset-absent');
+    expect(await runResetUsageAction({}, { dataDir: absentDir })).toEqual({
+      removed: 0,
+      remaining: 0,
+    });
+    expect(existsSync(absentDir)).toBe(false);
+  });
+
   it('loads read-only catalog from config.json (preferring over settings.json) and upgrades legacy gemini-cli', async () => {
     const { mkdir } = await import('node:fs/promises');
     await mkdir(commanderDir, { recursive: true });
@@ -703,5 +1538,101 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
     expect(gemini?.cliOptions?.ndjsonDialect).toBe('gemini');
     expect(gemini?.cliOptions?.outputFormat).toBe('ndjson');
     expect(catalog.agents.find((a) => a.id === 'cursor-acp')?.fallbackCommands).toEqual(['agent']);
+  });
+
+  it('prefers Antigravity plugin_data config.json over the legacy standalone path', async () => {
+    const homeDir = path.join(tempDir, 'home');
+    const antigravityDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agent-commander',
+    );
+    const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+    await mkdir(antigravityDir, { recursive: true });
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(
+      path.join(antigravityDir, 'config.json'),
+      JSON.stringify({ defaultAgentId: 'cursor-acp', agents: [] }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(legacyDir, 'config.json'),
+      JSON.stringify({ defaultAgentId: 'claude-acp', agents: [] }),
+      'utf8',
+    );
+
+    expect(resolveReadOnlyCommanderDataDir({}, homeDir)).toBe(antigravityDir);
+    expect(loadReadOnlyAgentConfigs({ env: {}, homeDir }).defaultAgentId).toBe('cursor-acp');
+  });
+
+  it('falls back to the legacy standalone path when Antigravity plugin_data is missing or has no config file', async () => {
+    const homeDir = path.join(tempDir, 'home');
+    const antigravityDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agent-commander',
+    );
+    const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(
+      path.join(legacyDir, 'config.json'),
+      JSON.stringify({ defaultAgentId: 'claude-acp', agents: [] }),
+      'utf8',
+    );
+
+    expect(resolveReadOnlyCommanderDataDir({}, homeDir)).toBe(legacyDir);
+    expect(loadReadOnlyAgentConfigs({ env: {}, homeDir }).defaultAgentId).toBe('claude-acp');
+
+    await mkdir(antigravityDir, { recursive: true });
+    await writeFile(path.join(antigravityDir, 'unrelated.txt'), 'x', 'utf8');
+    expect(resolveReadOnlyCommanderDataDir({}, homeDir)).toBe(legacyDir);
+    expect(loadReadOnlyAgentConfigs({ env: {}, homeDir }).defaultAgentId).toBe('claude-acp');
+  });
+
+  it('defaults to the Antigravity plugin_data path when neither candidate has a config file', async () => {
+    const homeDir = path.join(tempDir, 'home');
+    const antigravityDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agent-commander',
+    );
+
+    expect(resolveReadOnlyCommanderDataDir({}, homeDir)).toBe(antigravityDir);
+    expect(loadReadOnlyAgentConfigs({ env: {}, homeDir }).defaultAgentId).toBe('dsh');
+  });
+
+  it('respects explicit AGENT_COMMANDER_DATA_DIR over both default paths', async () => {
+    const homeDir = path.join(tempDir, 'home');
+    const antigravityDir = path.join(
+      homeDir,
+      '.gemini',
+      'antigravity',
+      'plugin_data',
+      'agent-commander',
+    );
+    const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+    const explicitDir = path.join(tempDir, 'explicit-commander');
+    for (const [dir, defaultAgentId] of [
+      [antigravityDir, 'cursor-acp'],
+      [legacyDir, 'claude-acp'],
+      [explicitDir, 'gemini-acp'],
+    ] as const) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(
+        path.join(dir, 'config.json'),
+        JSON.stringify({ defaultAgentId, agents: [] }),
+        'utf8',
+      );
+    }
+    const env = { AGENT_COMMANDER_DATA_DIR: explicitDir };
+
+    expect(resolveReadOnlyCommanderDataDir(env, homeDir)).toBe(path.resolve(explicitDir));
+    expect(loadReadOnlyAgentConfigs({ env, homeDir }).defaultAgentId).toBe('gemini-acp');
   });
 });

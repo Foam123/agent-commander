@@ -3,6 +3,7 @@ import { AdapterRegistry } from './adapters/registry.js';
 import { ConfigStore, resolveDefaultDataDir } from './config/store.js';
 import { createCommanderMcpServer } from './mcp/server.js';
 import { TaskManager } from './tasks/manager.js';
+import { UsageLedger } from './usage/ledger.js';
 
 /**
  * Hosts (notably Antigravity and Qoder) hand MCP servers unexpanded
@@ -42,7 +43,8 @@ async function main(): Promise<void> {
   await configStore.load();
 
   const registry = new AdapterRegistry(configStore);
-  const taskManager = new TaskManager(configStore, registry);
+  const usageLedger = new UsageLedger(configStore.dataDir);
+  const taskManager = new TaskManager(configStore, registry, usageLedger);
   await taskManager.load();
 
   const mcpServer = createCommanderMcpServer({

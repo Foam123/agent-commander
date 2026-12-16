@@ -29,10 +29,20 @@
 
 - **不修改客户端与 Powertools 本体**：不触碰 `app.asar`，不写入或修改 `~/.gemini/config/plugins/agy-powertools/`，不读取 Powertools 配置文件或系统凭据管理器/钥匙串。
 - **本地读写路径披露**：
-  - 只读（可选）：`~/.gemini/config/plugin-data/agent-commander/config.json`（兼容旧版 `settings.json`，用于读取用户自定义的 Agent 列表与启用状态）。
+  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`，用于读取用户自定义的 Agent 列表与启用状态）。
   - 读写（仅本伴生插件私有目录）：`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`（保存 `probe-cache.json` 模型缓存与 `sessions.json` 会话映射；`ephemeral: true` 调用时严格零落盘）。
 - **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。
 - **无头权限边界**：忠实遵循 Powertools 钳制后的 4 档权限（`read-only` / `workspace-write` / `workspace-exec` / `full-access`）；在非 `full-access` 下对工作区外写入、敏感路径（`.env`、`.ssh`、`.git/hooks`、`~/.gemini/antigravity` 等）与高危命令一律硬拒绝。
+
+### 用量、配额与本地账本
+
+- **只读同步本地配额与定价**：从 Agent Commander 的 `config.json` 只读同步 `quotas`（日/月 Token 与成本上限、RPM/TPM、预警阈值、`warn`/`block` 执行模式，以及可选的本地估算定价 `pricing`），绝不回写或修改该配置。
+- **私有用量账本**：每次非临时调用会把 Token、成本（上报值或本地定价估算）、首字延迟（TTFT）与输出速度仅追加到伴生插件私有目录的 `usage-ledger.jsonl`（`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`）；`ephemeral: true` 调用仍严格零落盘。
+- **命令行工具**（`node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs <command>`）：
+  - `warmup`：预热模型探测缓存。
+  - `stats [--range today|7d|30d|all] [--agent <id>]`：以 JSON 输出用量与配额统计。
+  - `export [--format json|csv] [--range today|7d|30d|all] [--agent <id>]`：以原始 JSON 或 CSV 导出过滤后的账本。
+  - `reset-usage [--agent <id>] [--before <timestamp>]`（别名 `reset`）：清理账本条目并输出 `{ ok, removed, remaining }`。
 
 ### 彻底卸载
 
@@ -66,7 +76,17 @@ It bridges all locally installed, enabled external coding agents (Strategy B: an
 
 - **Zero tampering**: Never modifies `app.asar`, never edits files inside `agy-powertools/`, and never reads Powertools settings or OS keyring credentials.
 - **Local paths**:
-  - Read-only (optional): `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback; custom agent presets & enabled flags).
+  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory; custom agent presets & enabled flags).
   - Read/write (private mod data only): `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/` (`probe-cache.json` and `sessions.json`; zero disk writes when `ephemeral: true`).
 - **Process & network scope**: Spawns only locally installed, enabled ACP/CLI executables with `shell: false`. Performs zero remote code downloads or hidden outbound connections of its own.
 - **Uninstall**: Disable the adapter toggle in Powertools Settings and delete `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (and optionally `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`).
+
+### Usage, Quotas & Local Ledger
+
+- **Read-only quota sync**: Reads `quotas` (daily/monthly token and cost limits, RPM/TPM, warning thresholds, `warn`/`block` enforcement, and optional local pricing) from Agent Commander's `config.json` without ever writing back.
+- **Private usage ledger**: Non-ephemeral turns append tokens, reported or locally estimated cost, TTFT, and output speed only to `usage-ledger.jsonl` inside the companion mod's private data directory (`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`); `ephemeral: true` calls still perform zero disk writes.
+- **CLI commands** (`node ~/.gemini/config/plugins/agy-powertools-mods-agent-commander/dist/adapter.mjs <command>`):
+  - `warmup`: pre-warm the ACP model list cache.
+  - `stats [--range today|7d|30d|all] [--agent <id>]`: print usage and quota statistics as JSON.
+  - `export [--format json|csv] [--range today|7d|30d|all] [--agent <id>]`: print raw filtered ledger JSON or CSV.
+  - `reset-usage [--agent <id>] [--before <timestamp>]` (alias `reset`): clear matching ledger entries and print `{ ok, removed, remaining }`.

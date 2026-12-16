@@ -3,10 +3,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentConfig, ModelOption, ReasoningOption } from '../shared/types.js';
+import type {
+  AgentConfig,
+  AgentQuotaConfig,
+  ModelOption,
+  ReasoningOption,
+} from '../shared/types.js';
 import { BUILTIN_AGENT_PRESETS } from '../server/config/presets.js';
 import {
   AgentConfigSchema,
+  AgentQuotaConfigSchema,
   cloneAgentConfig,
   isLegacyStockGeminiCliOptions,
 } from '../server/config/store.js';
@@ -61,7 +67,23 @@ export function resolveReadOnlyCommanderDataDir(
   if (explicit) {
     return path.resolve(explicit);
   }
-  return path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+  const antigravityDir = path.join(
+    homeDir,
+    '.gemini',
+    'antigravity',
+    'plugin_data',
+    'agent-commander',
+  );
+  const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'agent-commander');
+  for (const candidate of [antigravityDir, legacyDir]) {
+    if (
+      existsSync(path.join(candidate, 'config.json')) ||
+      existsSync(path.join(candidate, 'settings.json'))
+    ) {
+      return candidate;
+    }
+  }
+  return antigravityDir;
 }
 
 function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
@@ -112,6 +134,22 @@ export function sortAgentsByCompanionPriority(agents: AgentConfig[]): AgentConfi
 export interface LoadedAgentCatalog {
   agents: AgentConfig[];
   defaultAgentId: string;
+  quotas?: Record<string, AgentQuotaConfig>;
+}
+
+function parseReadOnlyQuotas(raw: unknown): Record<string, AgentQuotaConfig> {
+  const quotas: Record<string, AgentQuotaConfig> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return quotas;
+  }
+  for (const [agentId, entry] of Object.entries(raw)) {
+    const parsed = AgentQuotaConfigSchema.safeParse(entry);
+    if (!parsed.success || parsed.data.agentId !== agentId) {
+      continue;
+    }
+    quotas[agentId] = parsed.data;
+  }
+  return quotas;
 }
 
 export function loadReadOnlyAgentConfigs(options?: {
@@ -131,6 +169,7 @@ export function loadReadOnlyAgentConfigs(options?: {
     return {
       agents: fallbackAgents,
       defaultAgentId: 'dsh',
+      quotas: {},
     };
   }
 
@@ -138,6 +177,7 @@ export function loadReadOnlyAgentConfigs(options?: {
     const raw = JSON.parse(readFileSync(targetFile, 'utf8')) as {
       defaultAgentId?: unknown;
       agents?: unknown;
+      quotas?: unknown;
     };
     const parsedAgents: AgentConfig[] = [];
     if (Array.isArray(raw?.agents)) {
@@ -153,11 +193,13 @@ export function loadReadOnlyAgentConfigs(options?: {
       typeof raw?.defaultAgentId === 'string' && merged.some((a) => a.id === raw.defaultAgentId)
         ? raw.defaultAgentId
         : 'dsh';
-    return { agents: merged, defaultAgentId };
+    const quotas = parseReadOnlyQuotas(raw?.quotas);
+    return { agents: merged, defaultAgentId, quotas };
   } catch {
     return {
       agents: fallbackAgents,
       defaultAgentId: 'dsh',
+      quotas: {},
     };
   }
 }

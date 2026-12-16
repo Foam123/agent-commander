@@ -163,6 +163,66 @@ if (args.includes('SLEEP')) {
     expect(cancelled.stopReason).toBe('cancelled');
   });
 
+  it('extracts extended generic usage fields including thought/cache-write tokens and cost', async () => {
+    const dir = await makeTempDir();
+    const scriptPath = path.join(dir, 'mock-generic.mjs');
+    await writeFile(
+      scriptPath,
+      `
+import fs from 'node:fs';
+fs.readFileSync(0, 'utf8');
+console.log(JSON.stringify({
+  type: 'final',
+  text: 'generic ok',
+  usage: {
+    used: 100,
+    size: 1000,
+    totalTokens: 100,
+    inputTokens: 60,
+    outputTokens: 30,
+    cachedInputTokens: 10,
+    cachedWriteTokens: 7,
+    thoughtTokens: 5,
+    cost: { amount: 0.01, currency: 'EUR', estimated: true }
+  }
+}));
+`,
+      'utf8',
+    );
+
+    const adapter = new CliAdapter({
+      id: 'mock-generic',
+      name: 'Mock Generic CLI',
+      protocol: 'cli',
+      command: process.execPath,
+      args: [scriptPath],
+      enabled: true,
+      cliOptions: {
+        promptVia: 'stdin',
+        argsTemplate: [],
+        outputFormat: 'ndjson',
+        ndjsonDialect: 'generic',
+      },
+    });
+
+    const res = await adapter.runTurn(
+      { cwd: dir, prompt: 'hello' },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(res.outputText).toBe('generic ok');
+    expect(res.usage).toEqual({
+      used: 100,
+      size: 1000,
+      totalTokens: 100,
+      inputTokens: 60,
+      outputTokens: 30,
+      cachedInputTokens: 10,
+      cachedWriteTokens: 7,
+      thoughtTokens: 5,
+      cost: { amount: 0.01, currency: 'EUR', estimated: true },
+    });
+  });
+
   it('supports Claude Code stream-json dialect, session resume, permission flags, stream dedupe, and errors', async () => {
     const dir = await makeTempDir();
     const scriptPath = path.join(dir, 'mock-claude.mjs');
@@ -250,7 +310,9 @@ console.log(JSON.stringify({
   is_error: false,
   session_id: sid,
   result: 'ARGS:' + args.join('|') + ' PROMPT:' + stdinText,
-  usage: { input_tokens: 300, cache_creation_input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 50 },
+  total_cost_usd: 0.0123,
+  duration_api_ms: 4321,
+  usage: { input_tokens: 300, cache_creation_input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 50, thought_tokens: 12 },
   modelUsage: { 'claude-sonnet-4-5': { contextWindow: 200000 } }
 }));
 `,
@@ -291,11 +353,16 @@ console.log(JSON.stringify({
     expect(res1.usage).toEqual({
       used: 450,
       size: 200000,
+      totalTokens: 450,
       inputTokens: 320,
       outputTokens: 50,
       cachedInputTokens: 80,
+      cachedWriteTokens: 20,
+      thoughtTokens: 12,
+      cost: { amount: 0.0123, currency: 'USD' },
     });
     expect(usageEvents.at(-1)).toEqual(res1.usage);
+    expect(res1.apiDurationMs).toBe(4321);
 
     // Resume + workspace-exec permission mapping
     const res2 = await adapter.runTurn(
@@ -383,7 +450,13 @@ console.log(JSON.stringify({
 }));
 console.log(JSON.stringify({
   type: 'turn.completed',
-  usage: { input_tokens: 1200, cached_input_tokens: 300, output_tokens: 80 }
+  usage: {
+    input_tokens: 1200,
+    cached_input_tokens: 300,
+    output_tokens: 80,
+    reasoning_tokens: 15,
+    cost: { amount: 0.02, currency: 'USD' }
+  }
 }));
 `,
       'utf8',
@@ -427,9 +500,12 @@ console.log(JSON.stringify({
     expect(res1.usage).toEqual({
       used: 1280,
       size: 0,
+      totalTokens: 1280,
       inputTokens: 1200,
       outputTokens: 80,
       cachedInputTokens: 300,
+      thoughtTokens: 15,
+      cost: { amount: 0.02, currency: 'USD' },
     });
 
     // Resume + read-only + no reasoningEffort (must drop `-c` pair cleanly)
@@ -490,7 +566,15 @@ console.log(JSON.stringify({ type: 'message', role: 'assistant', content: args.j
 console.log(JSON.stringify({
   type: 'result',
   status: 'success',
-  stats: { total_tokens: 620, input_tokens: 500, output_tokens: 120, cached: 50 }
+  stats: {
+    total_tokens: 620,
+    input_tokens: 500,
+    output_tokens: 120,
+    cached: 50,
+    thought_tokens: 40,
+    cached_write_tokens: 10,
+    cost: { amount: 0.005, currency: 'USD' }
+  }
 }));
 `,
       'utf8',
@@ -522,9 +606,13 @@ console.log(JSON.stringify({
     expect(res1.usage).toEqual({
       used: 620,
       size: 0,
+      totalTokens: 620,
       inputTokens: 500,
       outputTokens: 120,
       cachedInputTokens: 50,
+      cachedWriteTokens: 10,
+      thoughtTokens: 40,
+      cost: { amount: 0.005, currency: 'USD' },
     });
 
     const res2 = await adapter.runTurn(

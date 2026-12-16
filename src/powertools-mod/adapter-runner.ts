@@ -1,5 +1,17 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
-import type { AgentConfig, ModelOption, ReasoningOption, UsageInfo } from '../shared/types.js';
+import type {
+  AgentConfig,
+  AgentQuotaStatus,
+  ModelOption,
+  ReasoningOption,
+  TaskMetrics,
+  TaskRecord,
+  UsageDashboardSummary,
+  UsageInfo,
+  UsageTimeRange,
+} from '../shared/types.js';
 import { AcpAdapter } from '../server/adapters/acp-adapter.js';
 import { CliAdapter } from '../server/adapters/cli-adapter.js';
 import type { AdapterProbeResult, ExternalAgentAdapter } from '../server/adapters/types.js';
@@ -8,6 +20,7 @@ import {
   type CompanionPermissionTier,
   evaluateCompanionPermission,
 } from '../server/permissions/policy.js';
+import { UsageLedger } from '../server/usage/ledger.js';
 import {
   COMPANION_MAX_DIAGNOSTIC_CHARS,
   COMPANION_MAX_MODELS,
@@ -87,7 +100,7 @@ function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function toCompanionUsage(u: UsageInfo): {
+export function toCompanionUsage(u: UsageInfo): {
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
@@ -109,7 +122,17 @@ function toCompanionUsage(u: UsageInfo): {
   const cachedInputTokens = hasSplit
     ? Math.max(0, Math.floor(Number(u.cachedInputTokens) || 0))
     : 0;
-  const totalTokens = used > 0 ? used : inputTokens + outputTokens + cachedInputTokens;
+  const rawTotalTokens = Number(u.totalTokens);
+  const reportedTotalTokens =
+    typeof u.totalTokens === 'number' && Number.isFinite(rawTotalTokens) && rawTotalTokens > 0
+      ? Math.floor(rawTotalTokens)
+      : 0;
+  const totalTokens =
+    reportedTotalTokens > 0
+      ? reportedTotalTokens
+      : used > 0
+        ? used
+        : inputTokens + outputTokens + cachedInputTokens;
   return {
     inputTokens,
     outputTokens,
@@ -117,6 +140,25 @@ function toCompanionUsage(u: UsageInfo): {
     totalTokens,
     ...(size >= 1024 ? { contextWindow: size } : {}),
   };
+}
+
+function formatQuotaSuffix(quotaStatus?: AgentQuotaStatus): string {
+  if (!quotaStatus || quotaStatus.level === 'ok') return '';
+  const label = quotaStatus.blocked ? 'Quota Blocked' : 'Quota Warning';
+  const detail = sanitizeCompanionLabel(quotaStatus.reasons.join('; ') || quotaStatus.level, 120);
+  return sanitizeCompanionLabel(`[${label}: ${detail}]`, 160);
+}
+
+async function loadUsageLedgerIfPresent(dataDir: string): Promise<UsageLedger> {
+  const ledger = new UsageLedger(dataDir);
+  if (existsSync(ledger.ledgerPath)) {
+    await ledger.load().catch(() => undefined);
+  }
+  return ledger;
+}
+
+function roundMetric(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 async function probeSingleAgentBounded(
@@ -177,6 +219,7 @@ function buildProbeEntriesForAgent(
     CachedProbeEntry,
     'models' | 'currentModel' | 'reasoningOptions' | 'currentReasoningEffort' | 'error'
   > | null,
+  quotaStatus?: AgentQuotaStatus,
 ): ProbeModelEntry[] {
   const entries: ProbeModelEntry[] = [];
   const shortLabel = formatAgentShortLabel(config);
@@ -184,9 +227,18 @@ function buildProbeEntriesForAgent(
   const rawDefaultEffort = probeData?.currentReasoningEffort?.trim().toLowerCase() ?? '';
   const defaultEffort = supportedEfforts.includes(rawDefaultEffort) ? rawDefaultEffort : '';
 
-  const baseDesc = probeData?.error
+  const rawBaseDesc = probeData?.error
     ? sanitizeCompanionLabel(probeData.error, 200)
     : sanitizeCompanionLabel(config.description || config.name, 200);
+  const quotaSuffix = formatQuotaSuffix(quotaStatus);
+  const baseDesc = quotaSuffix
+    ? sanitizeCompanionLabel(
+        rawBaseDesc
+          ? `${rawBaseDesc.slice(0, Math.max(0, 200 - quotaSuffix.length - 1)).trimEnd()} ${quotaSuffix}`
+          : quotaSuffix,
+        200,
+      )
+    : rawBaseDesc;
 
   entries.push({
     model: encodeAgentDefaultSlug(config.id),
@@ -232,6 +284,7 @@ export async function runProbeAction(
         homeDir,
         agentCommanderDataDir: deps.agentCommanderDataDir,
       });
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
 
   const enabledAgents = catalog.agents.filter((a) => a.enabled);
   const detections = await Promise.all(
@@ -300,7 +353,15 @@ export async function runProbeAction(
   const models: ProbeModelEntry[] = [];
   const seenSlugs = new Set<string>();
   for (const { config } of installedItems) {
-    const entries = buildProbeEntriesForAgent(config, resolvedProbeById.get(config.id) ?? null);
+    const quotaConfig = catalog.quotas?.[config.id];
+    const quotaStatus = quotaConfig
+      ? usageLedger.evaluateAgentQuota(config.id, quotaConfig, now())
+      : undefined;
+    const entries = buildProbeEntriesForAgent(
+      config,
+      resolvedProbeById.get(config.id) ?? null,
+      quotaStatus,
+    );
     for (const entry of entries) {
       if (models.length >= COMPANION_MAX_MODELS) break;
       if (seenSlugs.has(entry.model)) continue;
@@ -316,7 +377,7 @@ export async function runProbeAction(
 
   return {
     available: true,
-    version: sanitizeCompanionLabel(deps.version ?? '0.2.0', 48),
+    version: sanitizeCompanionLabel(deps.version ?? '0.3.0', 48),
     defaultModel: encodeAgentDefaultSlug(preferredAgent.id),
     models,
   };
@@ -420,6 +481,7 @@ export async function runExecAction(
         homeDir,
         agentCommanderDataDir: deps.agentCommanderDataDir,
       });
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
 
   const sessionStore = new CompanionSessionStore(dataDir);
   const probeCache = new ProbeCacheStore(dataDir);
@@ -480,6 +542,20 @@ export async function runExecAction(
       `External agent "${targetConfig.name}" (${targetConfig.command}) is not installed on PATH`,
     );
   }
+  const ledgerAgent: AgentConfig = targetConfig;
+  const quotaConfig = catalog.quotas?.[ledgerAgent.id];
+  const startedAt = now();
+  const quotaStatus = usageLedger.evaluateAgentQuota(ledgerAgent.id, quotaConfig, startedAt);
+  if (quotaStatus.blocked) {
+    return fail(
+      'quota-exceeded',
+      `Quota exceeded for agent "${ledgerAgent.id}" (enforcement=block): ${quotaStatus.reasons.join('; ')}`,
+    );
+  }
+  const runTaskId = `tsk_${randomBytes(4).toString('hex')}`;
+  if (!ephemeral) {
+    usageLedger.recordRequestStart(ledgerAgent.id, startedAt, runTaskId);
+  }
 
   const isFirstTurn = !requestedSessionId;
   const systemPrompt = typeof req.systemPrompt === 'string' ? req.systemPrompt.trim() : '';
@@ -499,6 +575,14 @@ export async function runExecAction(
   let initEmitted = false;
   let thoughtBuffer = '';
   const tools = new Map<string, { name: string; path: string }>();
+  const deniedPermissions: Array<{
+    toolCallId: string;
+    toolName: string;
+    summary: string;
+    reason: string;
+    riskLevel: 'low' | 'medium' | 'high';
+  }> = [];
+  const endedToolCalls = new Set<string>();
   let lastUsage:
     | {
         inputTokens: number;
@@ -507,6 +591,11 @@ export async function runExecAction(
         totalTokens: number;
       }
     | undefined;
+  let firstTokenAt: number | undefined;
+  let lastStreamAt: number | undefined;
+  let outputChars = 0;
+  let latestRawUsage: UsageInfo | undefined;
+  let ledgerRecorded = false;
 
   const ensureInit = () => {
     if (initEmitted) return;
@@ -528,6 +617,27 @@ export async function runExecAction(
     emit({ type: 'thinking', text: clean });
   };
 
+  const formatPermissionDeniedOutput = (denied: {
+    reason: string;
+    summary: string;
+  }): string =>
+    sanitizeCompanionLabel(
+      `[Permission denied (${permission})] ${denied.reason} (${denied.summary})`,
+      COMPANION_MAX_DIAGNOSTIC_CHARS,
+    );
+
+  const buildPermissionDeniedMessage = (): string => {
+    const details = deniedPermissions
+      .map((denied) => `${denied.reason} (${denied.summary})`)
+      .join('; ');
+    const hasHighRisk = deniedPermissions.some((denied) => denied.riskLevel === 'high');
+    const hint =
+      (permission === 'read-only' || permission === 'workspace-write') && !hasHighRisk
+        ? ' 如果确实需要执行终端命令或写入文件，请将权限切换到 workspace-exec 或 full-access。'
+        : '';
+    return `Permission denied under ${permission} tier: ${details}.${hint}`;
+  };
+
   const updateActiveModelFromOptions = (models?: ModelOption[], currentModel?: string) => {
     if (!targetConfig || !currentModel) return;
     const matched = models ? findMatchingModelOption(models, currentModel) : undefined;
@@ -537,6 +647,83 @@ export async function runExecAction(
     if (isValidCompanionModelSlug(slug)) {
       activeModelSlug = slug;
     }
+  };
+
+  const trackStream = (chunk: string) => {
+    if (!chunk) return;
+    const chunkAt = now();
+    if (firstTokenAt === undefined) {
+      firstTokenAt = chunkAt;
+    }
+    lastStreamAt = chunkAt;
+    outputChars += chunk.length;
+  };
+
+  const buildTaskMetrics = (finishedAt: number, apiDurationMs?: number): TaskMetrics => {
+    const durationMs = Math.max(0, finishedAt - startedAt);
+    const ttftMs =
+      firstTokenAt !== undefined ? Math.max(0, firstTokenAt - startedAt) : undefined;
+    const streamDurationMs =
+      firstTokenAt !== undefined && lastStreamAt !== undefined
+        ? Math.max(0, lastStreamAt - firstTokenAt)
+        : undefined;
+    const speedMs =
+      streamDurationMs !== undefined && streamDurationMs >= 100
+        ? streamDurationMs
+        : Math.max(1, durationMs);
+    const outputTokens = latestRawUsage?.outputTokens ?? 0;
+    const outputTokensPerSec =
+      outputTokens > 0 ? roundMetric(outputTokens / (speedMs / 1000)) : undefined;
+    const charsPerSec =
+      outputChars > 0 ? roundMetric(outputChars / (speedMs / 1000)) : undefined;
+    return {
+      startedAt,
+      ...(firstTokenAt !== undefined ? { firstTokenAt } : {}),
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      durationMs,
+      approvalWaitMs: 0,
+      activeDurationMs: durationMs,
+      ...(streamDurationMs !== undefined ? { streamDurationMs } : {}),
+      outputChars,
+      ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
+      ...(charsPerSec !== undefined ? { charsPerSec } : {}),
+      ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
+    };
+  };
+
+  const recordLedgerOutcome = async (
+    status: TaskRecord['status'],
+    finishedAt: number,
+    outputText: string,
+    apiDurationMs?: number,
+  ): Promise<void> => {
+    if (ephemeral || ledgerRecorded) return;
+    ledgerRecorded = true;
+    const sessionId = publicSessionId || activeRawSessionId;
+    const taskRecord: TaskRecord = {
+      taskId: runTaskId,
+      ...(sessionId ? { sessionId } : {}),
+      agentId: ledgerAgent.id,
+      agentName: ledgerAgent.name,
+      model: activeModelSlug,
+      permission: permission as TaskRecord['permission'],
+      prompt: promptText,
+      requestedCwd: cwd,
+      effectiveCwd: cwd,
+      isolation: 'none',
+      status,
+      outputText,
+      toolActivities: [],
+      pendingApprovals: [],
+      ...(latestRawUsage ? { usage: latestRawUsage } : {}),
+      metrics: buildTaskMetrics(finishedAt, apiDurationMs),
+      createdAt: startedAt,
+      updatedAt: finishedAt,
+      completedAt: finishedAt,
+    };
+    await usageLedger
+      .recordTask(taskRecord, quotaConfig, ledgerAgent.protocol)
+      .catch(() => undefined);
   };
 
   const onAbort = () => {
@@ -571,6 +758,7 @@ export async function runExecAction(
         },
         onThought: (chunk) => {
           if (typeof chunk !== 'string' || !chunk) return;
+          trackStream(chunk);
           if (thoughtBuffer.length < COMPANION_MAX_THINKING_CHARS) {
             thoughtBuffer += chunk.slice(0, COMPANION_MAX_THINKING_CHARS - thoughtBuffer.length);
           }
@@ -590,24 +778,32 @@ export async function runExecAction(
           });
         },
         onToolResult: (callId, status, outputPreview) => {
+          endedToolCalls.add(callId);
           const prev = tools.get(callId);
+          const denied = deniedPermissions.find((entry) => entry.toolCallId === callId);
+          const rawPreview = typeof outputPreview === 'string' ? outputPreview : '';
+          const output = rawPreview.trim()
+            ? rawPreview.slice(0, COMPANION_MAX_DIAGNOSTIC_CHARS)
+            : denied
+              ? formatPermissionDeniedOutput(denied)
+              : '';
           emit({
             type: 'tool_end',
             id: callId,
             ok: status === 'completed',
             ...(prev?.path ? { path: prev.path } : {}),
-            ...(outputPreview
-              ? { output: outputPreview.slice(0, COMPANION_MAX_DIAGNOSTIC_CHARS) }
-              : {}),
+            ...(output ? { output } : {}),
           });
         },
         onText: (chunk) => {
           if (typeof chunk !== 'string' || !chunk) return;
+          trackStream(chunk);
           ensureInit();
           flushThoughts();
           emit({ type: 'delta', text: chunk });
         },
         onUsage: (u) => {
+          latestRawUsage = u;
           const formatted = toCompanionUsage(u);
           const { contextWindow, ...counts } = formatted;
           lastUsage = counts;
@@ -622,15 +818,60 @@ export async function runExecAction(
             tier: permission,
             workspaceRoot: cwd,
             toolName: permReq.toolName,
+            toolKind: permReq.kind,
             rawInput: permReq.rawInput,
           });
-          return evaluation.action === 'allow' ? 'allow' : 'deny';
+          if (evaluation.action === 'allow') {
+            return 'allow';
+          }
+          deniedPermissions.push({
+            toolCallId: permReq.toolCallId,
+            toolName: permReq.toolName,
+            summary: evaluation.summary,
+            reason: evaluation.reason,
+            riskLevel: evaluation.riskLevel,
+          });
+          return 'deny';
         },
       },
     );
 
     if (deps.signal?.aborted) {
+      if (result.usage) {
+        latestRawUsage = result.usage;
+      }
+      await recordLedgerOutcome('cancelled', now(), result.outputText, result.apiDurationMs);
       return fail('ABORT_ERR', 'Operation aborted');
+    }
+
+    if (result.usage) {
+      latestRawUsage = result.usage;
+    }
+
+    if (
+      deniedPermissions.length > 0 &&
+      (!result.outputText.trim() ||
+        result.stopReason === 'refusal' ||
+        result.stopReason === 'cancelled')
+    ) {
+      for (const denied of deniedPermissions) {
+        if (!tools.has(denied.toolCallId) || endedToolCalls.has(denied.toolCallId)) {
+          continue;
+        }
+        endedToolCalls.add(denied.toolCallId);
+        const prev = tools.get(denied.toolCallId);
+        emit({
+          type: 'tool_end',
+          id: denied.toolCallId,
+          ok: false,
+          ...(prev?.path ? { path: prev.path } : {}),
+          output: formatPermissionDeniedOutput(denied),
+        });
+      }
+      flushThoughts();
+      const finishedAt = now();
+      await recordLedgerOutcome('failed', finishedAt, '', result.apiDurationMs);
+      return fail('permission-denied', buildPermissionDeniedMessage());
     }
 
     ensureInit();
@@ -641,6 +882,7 @@ export async function runExecAction(
       const { contextWindow: _cw, ...counts } = toCompanionUsage(result.usage);
       lastUsage = counts;
     }
+    const finishedAt = now();
 
     const finalRawSessionId = result.sessionId || activeRawSessionId;
     if (!ephemeral && publicSessionId && finalRawSessionId) {
@@ -673,6 +915,8 @@ export async function runExecAction(
       }
     }
 
+    await recordLedgerOutcome('completed', finishedAt, result.outputText, result.apiDurationMs);
+
     emit({
       type: 'done',
       text: result.outputText,
@@ -683,10 +927,13 @@ export async function runExecAction(
 
     return { ok: true, exitCode: 0 };
   } catch (error) {
+    const finishedAt = now();
     if (isAbortError(error, deps.signal)) {
+      await recordLedgerOutcome('cancelled', finishedAt, '');
       return fail('ABORT_ERR', 'Companion adapter execution aborted');
     }
     const msg = formatErrorMessage(error);
+    await recordLedgerOutcome('failed', finishedAt, '');
     if (/does not support session\/resume/i.test(msg)) {
       return fail('resume-unsupported', msg);
     }
@@ -695,4 +942,66 @@ export async function runExecAction(
     deps.signal?.removeEventListener('abort', onAbort);
     await adapter.dispose().catch(() => undefined);
   }
+}
+
+export async function runStatsAction(
+  options?: { range?: UsageTimeRange; agentId?: string },
+  deps: CompanionRunnerDeps = {},
+): Promise<UsageDashboardSummary> {
+  const env = deps.env ?? process.env;
+  const homeDir = deps.homeDir;
+  const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+  const now = deps.now ?? (() => Date.now());
+  const catalog = deps.loadCatalog
+    ? deps.loadCatalog()
+    : loadReadOnlyAgentConfigs({
+        env,
+        homeDir,
+        agentCommanderDataDir: deps.agentCommanderDataDir,
+      });
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
+  const range = options?.range ?? 'today';
+  const agentId = options?.agentId?.trim() || undefined;
+  return usageLedger.getSummary({
+    range,
+    agents: catalog.agents.map((agent) => ({ id: agent.id, name: agent.name })),
+    ...(catalog.quotas ? { quotas: catalog.quotas } : {}),
+    ...(agentId ? { agentId } : {}),
+    now: now(),
+  });
+}
+
+export async function runExportAction(
+  options?: { format?: 'json' | 'csv'; range?: UsageTimeRange; agentId?: string },
+  deps: CompanionRunnerDeps = {},
+): Promise<string> {
+  const env = deps.env ?? process.env;
+  const homeDir = deps.homeDir;
+  const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+  const usageLedger = await loadUsageLedgerIfPresent(dataDir);
+  const format = options?.format === 'csv' ? 'csv' : 'json';
+  const range = options?.range ?? 'today';
+  const agentId = options?.agentId?.trim() || undefined;
+  return usageLedger.exportRecords(format, range, agentId);
+}
+
+export async function runResetUsageAction(
+  options?: { agentId?: string; beforeTimestamp?: number },
+  deps: CompanionRunnerDeps = {},
+): Promise<{ removed: number; remaining: number }> {
+  const env = deps.env ?? process.env;
+  const homeDir = deps.homeDir;
+  const dataDir = deps.dataDir ?? resolveCompanionModDataDir(env, homeDir);
+  const usageLedger = new UsageLedger(dataDir);
+  if (!existsSync(usageLedger.ledgerPath)) {
+    return { removed: 0, remaining: 0 };
+  }
+  await usageLedger.load().catch(() => undefined);
+  const agentId = options?.agentId?.trim() || undefined;
+  return usageLedger.reset({
+    ...(agentId ? { agentId } : {}),
+    ...(options?.beforeTimestamp !== undefined && Number.isFinite(options.beforeTimestamp)
+      ? { beforeTimestamp: options.beforeTimestamp }
+      : {}),
+  });
 }
