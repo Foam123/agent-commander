@@ -10,10 +10,13 @@ import type {
   IsolationMode,
   PendingApproval,
   PermissionTier,
+  SchedulingSnapshot,
   TaskMetrics,
   TaskRecord,
   UsageDashboardSummary,
   UsageTimeRange,
+  WorkflowRecord,
+  WorktreeInfo,
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { atomicWriteJson, type ConfigStore } from '../config/store.js';
@@ -27,6 +30,7 @@ import {
 } from '../git/worktree.js';
 import { evaluatePermission } from '../permissions/policy.js';
 import { UsageLedger } from '../usage/ledger.js';
+import { SchedulerCancelledError, SchedulerQueue } from './scheduler.js';
 
 export interface DispatchTaskInput {
   prompt: string;
@@ -39,6 +43,14 @@ export interface DispatchTaskInput {
   isolation?: IsolationMode;
   waitMs?: number;
   ignoreQuota?: boolean;
+  workflowId?: string;
+  nodeId?: string;
+  priority?: number;
+  timeoutMs?: number;
+  attempt?: number;
+  maxAttempts?: number;
+  fallbackHistory?: TaskRecord['fallbackHistory'];
+  precreatedWorktree?: WorktreeInfo;
 }
 
 export interface ApprovalResolutionResult {
@@ -85,6 +97,26 @@ export function clampWaitMs(waitMs: number | undefined, fallback: number): numbe
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
+}
+
+function isRpmOnlyBlock(status: AgentQuotaStatus): boolean {
+  if (!status.blocked) return false;
+  if (status.rpmPct === undefined || status.rpmPct < 100) return false;
+  const otherLimitPcts = [
+    status.dailyTokenPct,
+    status.monthlyTokenPct,
+    status.dailyCostPct,
+    status.monthlyCostPct,
+    status.tpmPct,
+  ];
+  return !otherLimitPcts.some((pct) => pct !== undefined && pct >= 100);
+}
+
+function unrefTimerIfPossible(timer: ReturnType<typeof setTimeout>): void {
+  const maybeUnref = (timer as unknown as { unref?: () => void }).unref;
+  if (typeof maybeUnref === 'function') {
+    maybeUnref.call(timer);
+  }
 }
 
 export function computeTaskMetrics(
@@ -141,6 +173,9 @@ export class TaskManager {
   readonly usageLedger: UsageLedger;
   private readonly runtimes = new Map<string, TaskRuntime>();
   private readonly resolvedApprovals = new Map<string, { decision: 'allow' | 'deny'; taskId: string }>();
+  private readonly scheduler: SchedulerQueue;
+  private readonly taskListeners = new Set<(task: TaskRecord) => void>();
+  private workflowProvider?: () => WorkflowRecord[];
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -151,6 +186,15 @@ export class TaskManager {
     this.tasksPath = path.join(configStore.dataDir, 'tasks.json');
     this.worktreeBaseDir = path.join(configStore.dataDir, 'worktrees');
     this.usageLedger = usageLedger ?? new UsageLedger(configStore.dataDir);
+    this.scheduler = new SchedulerQueue({
+      getSettings: () => this.configStore.getSchedulingSettings(),
+      getRpmDelayMs: (agentId, now) => {
+        const q = this.configStore.getSettings().quotas?.[agentId];
+        if (!q || q.enforcement !== 'block' || !q.rpmLimit) return 0;
+        return this.usageLedger.getRpmBackoffDelayMs(agentId, q.rpmLimit, now);
+      },
+      onQueueChange: (snapshot) => this.syncQueuePositions(snapshot),
+    });
   }
 
   async load(): Promise<void> {
@@ -237,6 +281,8 @@ export class TaskManager {
       pendingApprovals: this.listPendingApprovals(),
       usageSummary: this.getUsageSummary(options?.usageRange ?? 'today'),
       serverTime: Date.now(),
+      scheduling: this.getSchedulingSnapshot(),
+      ...(this.workflowProvider ? { workflows: this.workflowProvider() } : {}),
     };
   }
 
@@ -262,6 +308,37 @@ export class TaskManager {
   getAgentQuotaStatus(agentId: string): AgentQuotaStatus {
     const settings = this.configStore.getSettings();
     return this.usageLedger.evaluateAgentQuota(agentId, settings.quotas?.[agentId]);
+  }
+
+  dispose(): void {
+    this.scheduler.dispose();
+  }
+
+  attachWorkflowProvider(provider: () => WorkflowRecord[]): void {
+    this.workflowProvider = provider;
+  }
+
+  getSchedulingSnapshot(): SchedulingSnapshot {
+    return this.scheduler.getSnapshot();
+  }
+
+  onTaskEvent(listener: (task: TaskRecord) => void): () => void {
+    this.taskListeners.add(listener);
+    return () => {
+      this.taskListeners.delete(listener);
+    };
+  }
+
+  listActiveWorktreePaths(): Set<string> {
+    const active = new Set<string>();
+    for (const runtime of this.runtimes.values()) {
+      const rec = runtime.record;
+      if (!rec.worktree) continue;
+      if (rec.worktreeState !== 'active' && rec.worktreeState !== 'conflict') continue;
+      const resolved = path.resolve(rec.worktree.worktreePath);
+      active.add(process.platform === 'win32' ? resolved.toLowerCase() : resolved);
+    }
+    return active;
   }
 
   resetUsageLedger(options?: {
@@ -297,19 +374,25 @@ export class TaskManager {
     const taskId = `tsk_${randomUUID().slice(0, 8)}`;
     const quotaStatus = this.usageLedger.evaluateAgentQuota(agentId, settings.quotas?.[agentId]);
     if (quotaStatus.blocked && !input.ignoreQuota) {
-      throw new Error(
-        `Quota exceeded for agent "${agentId}" (enforcement=block): ${quotaStatus.reasons.join('; ')}. Adjust quota in the Agent Commander panel, switch to another agent, or pass ignoreQuota=true.`,
-      );
+      const scheduling = this.configStore.getSchedulingSettings();
+      if (!(scheduling.rpmBackoffEnabled && isRpmOnlyBlock(quotaStatus))) {
+        throw new Error(
+          `Quota exceeded for agent "${agentId}" (enforcement=block): ${quotaStatus.reasons.join('; ')}. Adjust quota in the Agent Commander panel, switch to another agent, or pass ignoreQuota=true.`,
+        );
+      }
     }
     const now = Date.now();
-    this.usageLedger.recordRequestStart(agentId, now, taskId);
 
     let effectiveCwd = absCwd;
     let worktree = undefined;
     let worktreeState: TaskRecord['worktreeState'];
     let isolationFallbackReason: string | undefined;
 
-    if (input.sessionId) {
+    if (input.precreatedWorktree) {
+      worktree = structuredClone(input.precreatedWorktree);
+      worktreeState = 'active';
+      effectiveCwd = worktree.worktreePath;
+    } else if (input.sessionId) {
       // Reuse original worktree on follow-up rework if still active
       const prev = [...this.runtimes.values()]
         .map((r) => r.record)
@@ -341,6 +424,7 @@ export class TaskManager {
       ? `[Agent Commander Context] You are executing inside an isolated Git worktree (${effectiveCwd}). Implement and test changes directly in this directory. Do NOT run git commit, git push, or switch branches — the Commander will review diffs and merge.\n\n${input.prompt}`
       : input.prompt;
 
+    const timeoutMs = input.timeoutMs ?? settings.scheduling?.defaultTaskTimeoutMs;
     const record: TaskRecord = {
       taskId,
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -356,12 +440,21 @@ export class TaskManager {
       ...(isolationFallbackReason ? { isolationFallbackReason } : {}),
       ...(worktree ? { worktree } : {}),
       ...(worktreeState ? { worktreeState } : {}),
-      status: 'running',
+      status: 'queued',
       outputText: '',
       toolActivities: [],
       pendingApprovals: [],
       createdAt: now,
       updatedAt: now,
+      ...(input.workflowId !== undefined ? { workflowId: input.workflowId } : {}),
+      ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+      ...(input.priority !== undefined ? { priority: input.priority } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(input.attempt !== undefined ? { attempt: input.attempt } : {}),
+      ...(input.maxAttempts !== undefined ? { maxAttempts: input.maxAttempts } : {}),
+      ...(input.fallbackHistory !== undefined
+        ? { fallbackHistory: structuredClone(input.fallbackHistory) }
+        : {}),
     };
 
     const runtime: TaskRuntime = {
@@ -379,7 +472,40 @@ export class TaskManager {
     this.trimOldHistory();
     await this.save();
 
-    void this.executeInBackground(runtime, adapter, effectivePrompt);
+    const enqueuePromise = this.scheduler.enqueue({
+      taskId,
+      agentId,
+      priority: input.priority ?? 0,
+      onStart: () => {
+        record.status = 'running';
+        delete record.queuePosition;
+        delete record.queueReason;
+        runtime.startedAt = Date.now();
+        record.updatedAt = runtime.startedAt;
+        this.usageLedger.recordRequestStart(agentId, runtime.startedAt, taskId);
+        this.notifyWaiters(runtime);
+      },
+      run: async () => {
+        await this.executeInBackground(runtime, adapter, effectivePrompt);
+      },
+    });
+    void enqueuePromise.catch(async (error: unknown) => {
+      if (error instanceof SchedulerCancelledError) {
+        return;
+      }
+      record.status = 'failed';
+      record.error = error instanceof Error ? error.message : String(error);
+      record.completedAt = Date.now();
+      record.updatedAt = record.completedAt;
+      delete record.queuePosition;
+      delete record.queueReason;
+      await this.finalizeRuntime(runtime);
+      await this.save();
+      this.notifyWaiters(runtime);
+    });
+    if (record.status === 'queued' && this.scheduler.isQueued(taskId)) {
+      this.notifyWaiters(runtime);
+    }
 
     return await this.waitTask(taskId, waitMs);
   }
@@ -391,6 +517,39 @@ export class TaskManager {
   ): Promise<void> {
     const rec = runtime.record;
     let apiDurationMs: number | undefined;
+    let timedOut = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    if (rec.timeoutMs && rec.timeoutMs > 0) {
+      timeoutHandle = setTimeout(() => {
+        if (rec.status !== 'running' && rec.status !== 'waiting_approval') return;
+        timedOut = true;
+        if (rec.sessionId) {
+          try {
+            void adapter.cancel(rec.sessionId).catch(() => undefined);
+          } catch {
+            // Ignore synchronous cancel errors; the timeout state is already recorded.
+          }
+        }
+        for (const [id, entry] of runtime.approvals.entries()) {
+          if (!entry.resolved) {
+            entry.resolved = true;
+            entry.resolve('cancelled');
+          }
+          runtime.approvals.delete(id);
+        }
+        rec.pendingApprovals = [];
+        this.closeApprovalWait(runtime);
+        rec.status = 'failed';
+        rec.error = `Task timed out after ${rec.timeoutMs}ms`;
+        const timedOutAt = Date.now();
+        rec.completedAt = rec.completedAt ?? timedOutAt;
+        rec.updatedAt = timedOutAt;
+        this.notifyWaiters(runtime);
+        void this.save();
+      }, rec.timeoutMs);
+      unrefTimerIfPossible(timeoutHandle);
+    }
 
     const trackStreamChunk = (chunk: string): void => {
       if (!chunk) return;
@@ -567,19 +726,23 @@ export class TaskManager {
       }
 
       rec.stopReason = result.stopReason;
-      if (rec.status !== 'cancelled') {
+      if (!timedOut && rec.status !== 'cancelled') {
         rec.status = result.stopReason === 'cancelled' ? 'cancelled' : 'completed';
       }
       rec.completedAt = Date.now();
       rec.updatedAt = Date.now();
     } catch (error) {
-      if (rec.status !== 'cancelled') {
+      if (!timedOut && rec.status !== 'cancelled') {
         rec.status = 'failed';
         rec.error = error instanceof Error ? error.message : String(error);
       }
       rec.completedAt = Date.now();
       rec.updatedAt = Date.now();
     } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
+      }
       for (const [id, entry] of runtime.approvals.entries()) {
         if (!entry.resolved) {
           entry.resolved = true;
@@ -675,6 +838,69 @@ export class TaskManager {
     return structuredClone(runtime.record);
   }
 
+  async waitTasks(
+    taskIds: string[],
+    options?: { waitMode?: 'any' | 'all'; waitMs?: number },
+  ): Promise<TaskRecord[]> {
+    const runtimesInOrder: TaskRuntime[] = [];
+    const uniqueRuntimes = new Set<TaskRuntime>();
+    for (const taskId of taskIds) {
+      const runtime = this.runtimes.get(taskId);
+      if (!runtime) {
+        throw new Error(`Unknown taskId: ${taskId}`);
+      }
+      runtimesInOrder.push(runtime);
+      uniqueRuntimes.add(runtime);
+    }
+    if (runtimesInOrder.length === 0) return [];
+
+    const waitMode = options?.waitMode ?? 'all';
+    const clamped = clampWaitMs(options?.waitMs, this.configStore.getSettings().defaultWaitMs);
+    const isTerminal = (status: TaskRecord['status']): boolean =>
+      status === 'completed' || status === 'failed' || status === 'cancelled';
+    const isPaused = (status: TaskRecord['status']): boolean => status === 'waiting_approval';
+    const shouldFinish = (): boolean => {
+      const list = [...uniqueRuntimes];
+      if (waitMode === 'any') {
+        return list.some((rt) => isTerminal(rt.record.status) || isPaused(rt.record.status));
+      }
+      if (list.some((rt) => isPaused(rt.record.status))) {
+        return true;
+      }
+      return list.every((rt) => isTerminal(rt.record.status));
+    };
+    const snapshot = (): TaskRecord[] =>
+      runtimesInOrder.map((runtime) => structuredClone(runtime.record));
+
+    if (clamped === 0 || shouldFinish()) {
+      return snapshot();
+    }
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        for (const runtime of uniqueRuntimes) {
+          runtime.waiters.delete(onSignal);
+        }
+        resolve();
+      };
+      const onSignal = (): void => {
+        if (shouldFinish()) {
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, clamped);
+      for (const runtime of uniqueRuntimes) {
+        runtime.waiters.add(onSignal);
+      }
+    });
+
+    return snapshot();
+  }
+
   async resolveApproval(
     approvalId: string,
     decision: 'allow' | 'deny',
@@ -696,6 +922,9 @@ export class TaskManager {
         entry.resolved = true;
         runtime.approvals.delete(approvalId);
         this.rememberResolvedApproval(approvalId, decision, runtime.record.taskId);
+        if (decision === 'deny') {
+          runtime.record.deniedByApproval = true;
+        }
 
         runtime.record.pendingApprovals = runtime.record.pendingApprovals.filter(
           (p) => p.approvalId !== approvalId,
@@ -738,6 +967,31 @@ export class TaskManager {
     throw new Error(`Approval request not found or already expired: ${approvalId}`);
   }
 
+  async resolveApprovalsBatch(options: {
+    approvalIds?: string[];
+    workflowId?: string;
+    decision: 'allow' | 'deny';
+  }): Promise<ApprovalResolutionResult[]> {
+    const targetIds = new Set<string>();
+    for (const approvalId of options.approvalIds ?? []) {
+      targetIds.add(approvalId);
+    }
+    if (options.workflowId !== undefined) {
+      for (const runtime of this.runtimes.values()) {
+        if (runtime.record.workflowId !== options.workflowId) continue;
+        for (const pending of runtime.record.pendingApprovals) {
+          targetIds.add(pending.approvalId);
+        }
+      }
+    }
+
+    const results: ApprovalResolutionResult[] = [];
+    for (const approvalId of targetIds) {
+      results.push(await this.resolveApproval(approvalId, options.decision));
+    }
+    return results;
+  }
+
   async cancelTask(taskId: string): Promise<TaskRecord> {
     const runtime = this.runtimes.get(taskId);
     if (!runtime) {
@@ -747,6 +1001,12 @@ export class TaskManager {
 
     if (rec.status === 'completed' || rec.status === 'failed' || rec.status === 'cancelled') {
       return structuredClone(rec);
+    }
+
+    if (rec.status === 'queued') {
+      this.scheduler.cancel(taskId);
+      delete rec.queuePosition;
+      delete rec.queueReason;
     }
 
     rec.status = 'cancelled';
@@ -907,6 +1167,29 @@ export class TaskManager {
     for (const waiter of runtime.waiters) {
       waiter();
     }
+    if (this.taskListeners.size === 0) return;
+    for (const listener of this.taskListeners) {
+      try {
+        listener(structuredClone(runtime.record));
+      } catch {
+        // Ignore listener errors so task lifecycle transitions still complete.
+      }
+    }
+  }
+
+  private syncQueuePositions(snapshot: SchedulingSnapshot): void {
+    const queued = new Map(snapshot.queuedTasks.map((item) => [item.taskId, item]));
+    for (const runtime of this.runtimes.values()) {
+      const rec = runtime.record;
+      const queuedTask = queued.get(rec.taskId);
+      if (queuedTask) {
+        rec.queuePosition = queuedTask.position;
+        rec.queueReason = queuedTask.reason;
+      } else {
+        if (rec.queuePosition !== undefined) delete rec.queuePosition;
+        if (rec.queueReason !== undefined) delete rec.queueReason;
+      }
+    }
   }
 
   private rememberResolvedApproval(
@@ -928,7 +1211,11 @@ export class TaskManager {
     );
     for (const item of sorted) {
       if (this.runtimes.size <= MAX_PERSISTED_TASKS) break;
-      if (item.record.status === 'running' || item.record.status === 'waiting_approval') {
+      if (
+        item.record.status === 'queued' ||
+        item.record.status === 'running' ||
+        item.record.status === 'waiting_approval'
+      ) {
         continue;
       }
       if (item.record.worktreeState === 'active' || item.record.worktreeState === 'conflict') {
