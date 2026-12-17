@@ -2041,4 +2041,96 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
     expect(resolveReadOnlyCommanderDataDir(env, homeDir)).toBe(path.resolve(explicitDir));
     expect(loadReadOnlyAgentConfigs({ env, homeDir }).defaultAgentId).toBe('gemini-acp');
   });
+
+  it('emits throttled phase:thinking heartbeats during long reasoning streams', async () => {
+    const events: NdjsonEvent[] = [];
+    let clock = 1_000_000;
+    const res = await runExecAction(
+      { action: 'run', prompt: 'deep reasoning', cwd: workspaceDir },
+      {
+        dataDir,
+        now: () => clock,
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              cb.onSessionCreated?.('raw-think-1');
+              clock += 4_000;
+              cb.onThought?.('chunk 1 ');
+              clock += 7_000; // 11s since onSessionCreated -> should emit heartbeat
+              cb.onThought?.('chunk 2 ');
+              clock += 5_000; // 5s since last heartbeat -> throttled
+              cb.onThought?.('chunk 3 ');
+              clock += 6_000; // 11s since last heartbeat -> should emit second heartbeat
+              cb.onThought?.('chunk 4');
+              cb.onText?.('final answer');
+              return {
+                sessionId: 'raw-think-1',
+                stopReason: 'end_turn',
+                outputText: 'final answer',
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res.ok).toBe(true);
+    const phaseThinkingEvents = events.filter(
+      (e) => e.type === 'phase' && e.phase === 'thinking',
+    );
+    // 1 initial from onSessionCreated + 2 throttled heartbeats during onThought
+    expect(phaseThinkingEvents.length).toBe(3);
+    const thinkingFlushEvents = events.filter((e) => e.type === 'thinking');
+    expect(thinkingFlushEvents.length).toBe(1);
+  });
+
+  it('persists session mapping on onSessionCreated so aborted/timed-out sessions can resume', async () => {
+    const events: NdjsonEvent[] = [];
+    let observedPublicId = '';
+    const res1 = await runExecAction(
+      { action: 'run', prompt: 'will abort mid-turn', cwd: workspaceDir },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => {
+          events.push(ev);
+          if (ev.type === 'init' && ev.sessionId) observedPublicId = ev.sessionId;
+        },
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (_req, cb) => {
+              cb.onSessionCreated?.('raw-early-save-1');
+              throw new Error('simulated mid-turn failure');
+            },
+          }),
+      },
+    );
+
+    expect(res1.ok).toBe(false);
+    expect(observedPublicId).toMatch(/^ac_/);
+    expect(existsSync(path.join(dataDir, 'sessions.json'))).toBe(true);
+
+    let resumedRawId = '';
+    const res2 = await runExecAction(
+      { action: 'run', prompt: 'continue', cwd: workspaceDir, sessionId: observedPublicId },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DSH')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        emit: () => undefined,
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            runTurn: async (req) => {
+              resumedRawId = req.sessionId ?? '';
+              return { sessionId: resumedRawId, stopReason: 'end_turn', outputText: 'resumed ok' };
+            },
+          }),
+      },
+    );
+    expect(res2.ok).toBe(true);
+    expect(resumedRawId).toBe('raw-early-save-1');
+  });
 });

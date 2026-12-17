@@ -49,8 +49,9 @@ import {
   resolveCompanionModDataDir,
 } from './session-store.js';
 
-export const DEFAULT_PROBE_BUDGET_MS = 2400;
+export const DEFAULT_PROBE_BUDGET_MS = 3500;
 export const DEFAULT_MAX_LIVE_PROBES = 2;
+export const THOUGHT_HEARTBEAT_INTERVAL_MS = 10_000;
 
 export interface CompanionRunnerDeps {
   dataDir?: string;
@@ -588,6 +589,8 @@ export async function runExecAction(
       : encodeAgentDefaultSlug(targetConfig.id);
   let initEmitted = false;
   let thoughtBuffer = '';
+  let lastThoughtHeartbeatAt = 0;
+  let pendingSessionSave: Promise<void> = Promise.resolve();
   const tools = new Map<string, { name: string; path: string }>();
   const deniedPermissions: Array<{
     toolCallId: string;
@@ -610,6 +613,21 @@ export async function runExecAction(
   let outputChars = 0;
   let latestRawUsage: UsageInfo | undefined;
   let ledgerRecorded = false;
+
+  const queueSessionSave = (rawSid: string) => {
+    if (ephemeral || !publicSessionId || !rawSid || !targetConfig) return;
+    const recordSnapshot = {
+      sessionId: publicSessionId,
+      agentId: targetConfig.id,
+      rawSessionId: rawSid,
+      model: activeModelSlug,
+      cwd,
+      updatedAt: now(),
+    };
+    pendingSessionSave = pendingSessionSave
+      .then(() => sessionStore.save(recordSnapshot, { ephemeral: false }))
+      .catch(() => undefined);
+  };
 
   const ensureInit = () => {
     if (initEmitted) return;
@@ -772,10 +790,16 @@ export async function runExecAction(
         onSessionCreated: (sid) => {
           activeRawSessionId = sid;
           ensureInit();
+          queueSessionSave(sid);
+          lastThoughtHeartbeatAt = now();
           emit({ type: 'phase', phase: 'thinking' });
         },
         onConfigOptions: (models, currentModel) => {
+          const prevModel = activeModelSlug;
           updateActiveModelFromOptions(models, currentModel);
+          if (activeRawSessionId && activeModelSlug !== prevModel) {
+            queueSessionSave(activeRawSessionId);
+          }
         },
         onThought: (chunk) => {
           if (typeof chunk !== 'string' || !chunk) return;
@@ -783,10 +807,17 @@ export async function runExecAction(
           if (thoughtBuffer.length < COMPANION_MAX_THINKING_CHARS) {
             thoughtBuffer += chunk.slice(0, COMPANION_MAX_THINKING_CHARS - thoughtBuffer.length);
           }
+          const ts = now();
+          if (ts - lastThoughtHeartbeatAt >= THOUGHT_HEARTBEAT_INTERVAL_MS) {
+            lastThoughtHeartbeatAt = ts;
+            ensureInit();
+            emit({ type: 'phase', phase: 'thinking' });
+          }
         },
         onToolCall: (activity) => {
           ensureInit();
           flushThoughts();
+          lastThoughtHeartbeatAt = now();
           const toolName =
             sanitizeCompanionLabel(activity.title || activity.kind || 'tool', 64) || 'tool';
           const relPath = extractWorkspaceRelativePath(cwd, activity.rawInput);
@@ -821,6 +852,7 @@ export async function runExecAction(
           trackStream(chunk);
           ensureInit();
           flushThoughts();
+          lastThoughtHeartbeatAt = now();
           emit({ type: 'delta', text: chunk });
         },
         onUsage: (u) => {
@@ -907,17 +939,8 @@ export async function runExecAction(
 
     const finalRawSessionId = result.sessionId || activeRawSessionId;
     if (!ephemeral && publicSessionId && finalRawSessionId) {
-      await sessionStore.save(
-        {
-          sessionId: publicSessionId,
-          agentId: targetConfig.id,
-          rawSessionId: finalRawSessionId,
-          model: activeModelSlug,
-          cwd,
-          updatedAt: now(),
-        },
-        { ephemeral: false },
-      );
+      queueSessionSave(finalRawSessionId);
+      await pendingSessionSave;
 
       if (result.models && result.models.length > 0) {
         await probeCache
@@ -961,6 +984,7 @@ export async function runExecAction(
     return fail('agent-execution-failed', msg);
   } finally {
     deps.signal?.removeEventListener('abort', onAbort);
+    await pendingSessionSave.catch(() => undefined);
     await adapter.dispose().catch(() => undefined);
   }
 }

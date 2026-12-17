@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { type ClientContext, methods, type SessionConfigOption } from '@agentclientprotocol/sdk';
 import type { AgentConfig, ModelOption, ReasoningOption, UsageInfo } from '../../shared/types.js';
 import { detectCommand } from '../config/presets.js';
@@ -20,6 +22,210 @@ import type {
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
+
+interface DshSessionCacheEntry {
+  filePath: string;
+  lastReadAt: number;
+  lastUsage: UsageInfo;
+}
+
+const dshLocalSessionCache = new Map<string, DshSessionCacheEntry>();
+
+function encodeDshCwd(rawCwd: string): string {
+  let norm = path.resolve(rawCwd || '.');
+  if (/^[a-zA-Z]:/.test(norm)) {
+    norm = norm[0]!.toUpperCase() + norm.slice(2);
+  }
+  norm = norm.replace(/[\\/]+/g, '-');
+  let out = '';
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i]!;
+    if (/^[A-Za-z0-9._-]$/.test(ch)) {
+      out += ch;
+    } else {
+      out += `~${norm.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0')}`;
+    }
+  }
+  return `--${out}--`;
+}
+
+function readLatestDshUsageFromZstd(
+  filePath: string,
+): { usage: Record<string, unknown>; userText: string } | null {
+  const zstdDecompressSync = (zlib as unknown as { zstdDecompressSync?: (buf: Buffer) => Buffer })
+    .zstdDecompressSync;
+  if (typeof zstdDecompressSync !== 'function') return null;
+  const buf = fs.readFileSync(filePath);
+  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+  const offsets: number[] = [];
+  let pos = 0;
+  while ((pos = buf.indexOf(magic, pos)) !== -1) {
+    offsets.push(pos);
+    pos += 4;
+  }
+  if (offsets.length === 0) return null;
+  const minFrame = Math.max(0, offsets.length - 8);
+  let foundUsage: Record<string, unknown> | null = null;
+  let firstTextSample = '';
+  for (let k = offsets.length - 1; k >= minFrame; k--) {
+    const start = offsets[k]!;
+    const end = k + 1 < offsets.length ? offsets[k + 1]! : buf.length;
+    const chunk = buf.subarray(start, end);
+    let txt = '';
+    try {
+      txt = zstdDecompressSync(chunk).toString('utf8');
+    } catch {
+      continue;
+    }
+    const lines = txt.trim().split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(lines[i]!) as {
+          type?: unknown;
+          data?: {
+            usage?: Record<string, unknown>;
+            message?: { usage?: Record<string, unknown>; content?: unknown };
+          };
+        };
+        if (!foundUsage) {
+          const u = obj?.data?.message?.usage ?? obj?.data?.usage;
+          if (u && typeof u === 'object') {
+            foundUsage = u;
+          }
+        }
+        if (!firstTextSample && obj?.type === 'user/message') {
+          const content = obj?.data?.message?.content;
+          if (typeof content === 'string') {
+            firstTextSample = content;
+          } else if (Array.isArray(content)) {
+            firstTextSample = content
+              .map((c: unknown) =>
+                c && typeof c === 'object' && typeof (c as { text?: unknown }).text === 'string'
+                  ? (c as { text: string }).text
+                  : '',
+              )
+              .join('');
+          }
+        }
+      } catch {
+        // ignore malformed jsonl lines
+      }
+    }
+    if (foundUsage && firstTextSample) break;
+  }
+  if (!foundUsage) return null;
+  return { usage: foundUsage, userText: firstTextSample };
+}
+
+function buildEnrichedDshUsage(
+  u: Record<string, unknown>,
+  baseUsage: UsageInfo | undefined,
+): UsageInfo {
+  const totalTokens = typeof u.totalTokens === 'number' && u.totalTokens > 0 ? u.totalTokens : 0;
+  const inputTokens = typeof u.inputTokens === 'number' ? u.inputTokens : 0;
+  const outputTokens = typeof u.outputTokens === 'number' ? u.outputTokens : 0;
+  const cachedInputTokens =
+    typeof u.cacheReadTokens === 'number'
+      ? u.cacheReadTokens
+      : typeof u.cachedReadTokens === 'number'
+        ? u.cachedReadTokens
+        : 0;
+  return {
+    ...(baseUsage ?? {}),
+    used: totalTokens > 0 ? totalTokens : (baseUsage?.used ?? 0),
+    size: baseUsage?.size ?? 0,
+    ...(totalTokens > 0 ? { totalTokens } : {}),
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+  };
+}
+
+function enrichDshUsageFromDisk(
+  configId: string | undefined,
+  sessionId: string,
+  cwd: string,
+  prompt: string,
+  turnStartMs: number,
+  baseUsage: UsageInfo | undefined,
+  forceRead = false,
+): UsageInfo | undefined {
+  if (configId !== 'dsh') return baseUsage;
+  if (
+    baseUsage &&
+    baseUsage.inputTokens !== undefined &&
+    baseUsage.outputTokens !== undefined &&
+    baseUsage.cachedInputTokens !== undefined
+  ) {
+    return baseUsage;
+  }
+  try {
+    const cachedEntry = dshLocalSessionCache.get(sessionId);
+    const nowMs = Date.now();
+    if (!forceRead && cachedEntry && nowMs - cachedEntry.lastReadAt < 800) {
+      return {
+        ...baseUsage,
+        ...cachedEntry.lastUsage,
+        size: baseUsage?.size ?? cachedEntry.lastUsage.size ?? 0,
+      };
+    }
+    let targetFile = cachedEntry?.filePath;
+    if (targetFile && !fs.existsSync(targetFile)) {
+      targetFile = undefined;
+    }
+    if (!targetFile) {
+      const sessionsRoot = path.join(os.homedir(), '.dsh', 'sessions', encodeDshCwd(cwd));
+      if (!fs.existsSync(sessionsRoot)) return baseUsage;
+      const dirs = fs.readdirSync(sessionsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+      const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
+      for (const d of dirs) {
+        const zf = path.join(sessionsRoot, d.name, 'session.v4.jsonl.zstd');
+        try {
+          const st = fs.statSync(zf);
+          if (st.mtimeMs >= turnStartMs - 15_000) {
+            candidates.push({ filePath: zf, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore unreadable session dirs
+        }
+      }
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      const promptNeedle = typeof prompt === 'string' ? prompt.trim().slice(0, 60) : '';
+      const usedHint = typeof baseUsage?.used === 'number' ? baseUsage.used : 0;
+      let fallbackMatch: {
+        filePath: string;
+        parsed: { usage: Record<string, unknown>; userText: string };
+      } | null = null;
+      for (const cand of candidates.slice(0, 6)) {
+        const parsed = readLatestDshUsageFromZstd(cand.filePath);
+        if (!parsed) continue;
+        if (!fallbackMatch) fallbackMatch = { filePath: cand.filePath, parsed };
+        const totalMatch = usedHint > 0 && parsed.usage.totalTokens === usedHint;
+        const promptMatch = Boolean(promptNeedle && parsed.userText && parsed.userText.includes(promptNeedle));
+        if (promptMatch || totalMatch) {
+          targetFile = cand.filePath;
+          const enriched = buildEnrichedDshUsage(parsed.usage, baseUsage);
+          dshLocalSessionCache.set(sessionId, { filePath: targetFile, lastReadAt: nowMs, lastUsage: enriched });
+          return enriched;
+        }
+      }
+      if (fallbackMatch && candidates.length === 1) {
+        targetFile = fallbackMatch.filePath;
+        const enriched = buildEnrichedDshUsage(fallbackMatch.parsed.usage, baseUsage);
+        dshLocalSessionCache.set(sessionId, { filePath: targetFile, lastReadAt: nowMs, lastUsage: enriched });
+        return enriched;
+      }
+      return baseUsage;
+    }
+    const parsed = readLatestDshUsageFromZstd(targetFile);
+    if (!parsed) return baseUsage;
+    const enriched = buildEnrichedDshUsage(parsed.usage, baseUsage);
+    dshLocalSessionCache.set(sessionId, { filePath: targetFile, lastReadAt: nowMs, lastUsage: enriched });
+    return enriched;
+  } catch {
+    return baseUsage;
+  }
+}
 
 function matchModelChoice(models: ModelOption[], requested: string): string | undefined {
   const needle = requested.trim();
@@ -429,6 +635,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
       parsedConfig.currentReasoningEffort,
     );
 
+    const turnStartMs = Date.now();
     let outputText = '';
     let thoughtSummary = '';
     let latestUsage: UsageInfo | undefined;
@@ -449,8 +656,18 @@ export class AcpAdapter implements ExternalAgentAdapter {
         callbacks.onToolResult?.(callId, status, preview);
       },
       onUsage: (usage) => {
-        latestUsage = usage;
-        callbacks.onUsage?.(usage);
+        const enriched =
+          enrichDshUsageFromDisk(
+            this.config?.id,
+            sessionId,
+            request.cwd,
+            request.prompt,
+            turnStartMs,
+            usage,
+            false,
+          ) ?? usage;
+        latestUsage = enriched;
+        callbacks.onUsage?.(enriched);
       },
       onConfigOptions: (models, currentModel, reasoningOptions, currentReasoningEffort) => {
         parsedConfig = {
@@ -493,6 +710,20 @@ export class AcpAdapter implements ExternalAgentAdapter {
         if (!isSameUsageInfo(latestUsage, nextUsage)) {
           latestUsage = nextUsage;
           callbacks.onUsage?.(nextUsage);
+        }
+      } else {
+        const finalEnriched = enrichDshUsageFromDisk(
+          this.config?.id,
+          sessionId,
+          request.cwd,
+          request.prompt,
+          turnStartMs,
+          latestUsage,
+          true,
+        );
+        if (finalEnriched && !isSameUsageInfo(latestUsage, finalEnriched)) {
+          latestUsage = finalEnriched;
+          callbacks.onUsage?.(finalEnriched);
         }
       }
 
