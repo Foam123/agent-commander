@@ -138,17 +138,17 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 #### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
 
-1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.4.0`）。
+1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.4.1`）。
 2. 校验 SHA-256 指纹：
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.4.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.4.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.4.1.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.4.1.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.4.0.zip.sha256
-   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.4.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.4.1.zip.sha256
+   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.4.1.zip.sha256
    ```
 3. 该 ZIP 压缩包根目录直接包含 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`（扁平结构），请将压缩包内容直接解压**到** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` 目录内（注意不要直接解压到 `~/.gemini/config/plugins/` 散落存放）。
 4. 可选：预热 ACP 模型列表缓存（将冷启动探测结果写入伴生插件私有缓存）：
