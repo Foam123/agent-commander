@@ -692,6 +692,22 @@ export class AcpClientManager {
         break;
       }
       case 'usage_update': {
+        const rawUpdate = update as unknown as Record<string, unknown>;
+        const meta =
+          rawUpdate._meta && typeof rawUpdate._meta === 'object'
+            ? (rawUpdate._meta as Record<string, unknown>)
+            : undefined;
+        const pickNum = (val: unknown): number | undefined =>
+          typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+        const inputTokens = pickNum(rawUpdate.inputTokens) ?? pickNum(meta?.inputTokens);
+        const outputTokens = pickNum(rawUpdate.outputTokens) ?? pickNum(meta?.outputTokens);
+        const cachedInputTokens =
+          pickNum(rawUpdate.cachedInputTokens) ??
+          pickNum(rawUpdate.cachedReadTokens) ??
+          pickNum(rawUpdate.cacheReadTokens) ??
+          pickNum(meta?.cachedInputTokens) ??
+          pickNum(meta?.cachedReadTokens) ??
+          pickNum(meta?.cacheReadTokens);
         const rawCost = update.cost;
         const cost =
           rawCost &&
@@ -704,6 +720,9 @@ export class AcpClientManager {
         listener?.onUsage?.({
           used: update.used,
           size: update.size,
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
           ...(cost ? { cost } : {}),
         });
         break;
