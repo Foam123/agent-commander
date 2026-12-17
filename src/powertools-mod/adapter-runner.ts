@@ -377,7 +377,7 @@ export async function runProbeAction(
 
   return {
     available: true,
-    version: sanitizeCompanionLabel(deps.version ?? '0.4.1', 48),
+    version: sanitizeCompanionLabel(deps.version ?? '0.5.0', 48),
     defaultModel: encodeAgentDefaultSlug(preferredAgent.id),
     models,
   };

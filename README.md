@@ -165,17 +165,17 @@ If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.2
 
 #### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
 
-1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.4.1`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.5.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
 2. Verify the SHA-256 checksum:
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.4.1.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.4.1.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.5.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.5.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.4.1.zip.sha256
-   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.4.1.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.5.0.zip.sha256
+   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.5.0.zip.sha256
    ```
 3. The archive has a **flat root** (it directly contains `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs`), so extract its contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (not loosely into `~/.gemini/config/plugins/`).
 4. Optional: pre-warm the ACP model probe cache:

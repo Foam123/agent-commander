@@ -1,7 +1,7 @@
 {
   "name": "agent-commander",
   "displayName": "Agent Commander",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Orchestrate external coding agents (DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) over ACP/CLI with tiered permissions, Git worktree isolation, and an interactive MCP App control panel.",
   "descriptionZh": "以总指挥官模式调度外部编码 Agent（支持 DSH、Qoder 桌面端/CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode），提供分级权限审批、Git Worktree 隔离审查与一体化 MCP App 控制面板。",
   "author": {
