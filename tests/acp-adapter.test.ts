@@ -516,6 +516,45 @@ describe('AcpAdapter', () => {
     expect(byId.get('gemini-cli')).toMatchObject({ protocol: 'cli', command: 'gemini', enabled: true });
   });
 
+  it('registers all 10 new ACP presets and claude-acp fallback alias with expected commands and args', () => {
+    const byId = new Map(BUILTIN_AGENT_PRESETS.map((p) => [p.id, p]));
+    expect(BUILTIN_AGENT_PRESETS).toHaveLength(40);
+    expect(byId.size).toBe(40);
+
+    const expectedAcpPresets: Record<string, { command: string; args: string[] }> = {
+      'kiro-acp': { command: 'kiro-cli', args: ['acp'] },
+      'junie-acp': { command: 'junie', args: ['--acp', 'true'] },
+      'goose-acp': { command: 'goose', args: ['acp'] },
+      'auggie-acp': { command: 'auggie', args: ['--acp'] },
+      'vibe-acp': { command: 'vibe-acp', args: [] },
+      'cline-acp': { command: 'cline', args: ['--acp'] },
+      'droid-acp': { command: 'droid', args: ['exec', '--output-format', 'acp'] },
+      'amp-acp': { command: 'amp-acp', args: [] },
+      'devin-acp': { command: 'devin', args: ['acp'] },
+      'openhands-acp': { command: 'openhands', args: ['acp'] },
+    };
+
+    for (const [id, spec] of Object.entries(expectedAcpPresets)) {
+      const preset = byId.get(id);
+      expect(preset, id).toBeDefined();
+      expect(preset, id).toMatchObject({
+        protocol: 'acp',
+        command: spec.command,
+        args: spec.args,
+        enabled: true,
+        builtin: true,
+      });
+      expect(preset?.description, id).toBeTruthy();
+    }
+
+    expect(byId.get('claude-acp')).toMatchObject({
+      command: 'claude-code-acp',
+      fallbackCommands: ['claude-agent-acp'],
+      args: [],
+      enabled: true,
+    });
+  });
+
   it('falls back to session/load when ACP agent advertises loadSession without sessionCapabilities.resume', async () => {
     let loadedSessions: string[] = [];
     let clientCtx:

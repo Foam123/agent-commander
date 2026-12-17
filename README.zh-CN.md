@@ -2,30 +2,57 @@
 
 [English](./README.md) | 简体中文
 
-这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
+这是一个同时以 **Antigravity 插件**和 **Qoder / Qoder CN 插件**形式分发的 MCP 服务/应用：以宿主 Agent 作为**总指挥官（Commander）**，统筹并调度外部编码 Agent（DSH、Qoder 桌面端、Qoder CLI、Claude Code、Codex、Gemini CLI、CodeBuddy、Qwen Code、Kimi CLI、Cursor Agent、GitHub Copilot CLI、OpenCode、Kiro、Junie、Goose、Auggie、Mistral Vibe、Cline、Factory Droid、Amp、Devin、OpenHands、Aider、Continue、Crush、Trae Agent 等，内置 40 个 ACP / CLI 预设），提供分级权限管控、Git Worktree 隔离、多节点工作流编排以及统一的可视化控制面板。
 
 ## 核心特性
 
-- **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话（支持 `session/resume` 与 `session/load` 回退），并支持多方言 NDJSON（`dsh`、`claude`、`codex`、`gemini`、`generic`）无头 CLI、权限档位参数映射与 `fallbackCommands` 命令别名回退。
-- **内置外部 Agent 预设**：
+- **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话（支持 `session/resume` 与 `session/load` 回退），并支持多方言 NDJSON（`dsh`、`claude`、`codex`、`gemini`、`opencode`、`generic`）无头 CLI、权限档位参数映射与 `fallbackCommands` 命令别名回退。
+- **内置外部 Agent 预设（共 40 个）**：
   - **本机原生实机验证**：
     - `dsh` — 通过持久化 ACP 运行 DeepSeek Harness（`dsh --profile acp`，默认）
     - `dsh-headless` — DeepSeek Harness 单次无头 CLI 模式（`--profile headless --json`，默认禁用）
     - `qoder-desktop` — Qoder 桌面端 / Qoder CN 桌面端内置 ACP 运行时（`--acp`）
     - `qoder-cli` — Qoder CLI / Qoder CN CLI（`qodercli --acp`，别名回退 `qoderclicn --acp`）
   - **按官方规范预置（已通过 Mock 子进程与协议单元测试，欢迎社区实机反馈）**：
-    - `claude-acp` — Claude Code ACP 适配器（`claude-code-acp`）
-    - `claude-cli` — Claude Code 原生无头 CLI（`claude -p --output-format stream-json --verbose`、`--resume`、`--permission-mode`）
-    - `codex-acp` — OpenAI Codex ACP 适配器（`codex-acp`）
-    - `codex-cli` — OpenAI Codex 原生无头 CLI（`codex --ask-for-approval never --sandbox ... exec --json`、`exec resume`）
-    - `gemini-acp` — Google Gemini CLI 原生 ACP（`gemini --acp`；旧版可用 `--experimental-acp`）
-    - `gemini-cli` — Google Gemini CLI 无头 `stream-json` 模式（`gemini -p --output-format stream-json`、`--resume`、`--approval-mode`）
-    - `codebuddy-acp` — 腾讯 CodeBuddy Code 原生 ACP（`codebuddy --acp`）
-    - `qwen-acp` — 阿里 Qwen Code 原生 ACP（`qwen --acp`；旧版可用 `--experimental-acp`）
-    - `kimi-acp` — 月之暗面 Kimi Code CLI 原生 ACP（`kimi acp`）
-    - `cursor-acp` — Cursor Agent CLI 原生 ACP（`cursor-agent acp`，别名回退 `agent acp`）
-    - `copilot-acp` — GitHub Copilot CLI 原生 ACP（`copilot --acp --stdio`）
-    - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
+    - **ACP 预设**：
+      - `claude-acp` — Claude Code ACP 适配器（`claude-code-acp`，别名回退 `claude-agent-acp`）
+      - `codex-acp` — OpenAI Codex ACP 适配器（`codex-acp`）
+      - `gemini-acp` — Google Gemini CLI 原生 ACP（`gemini --acp`；旧版可用 `--experimental-acp`）
+      - `codebuddy-acp` — 腾讯 CodeBuddy Code 原生 ACP（`codebuddy --acp`）
+      - `qwen-acp` — 阿里 Qwen Code 原生 ACP（`qwen --acp`；旧版可用 `--experimental-acp`）
+      - `kimi-acp` — 月之暗面 Kimi Code CLI 原生 ACP（`kimi acp`）
+      - `cursor-acp` — Cursor Agent CLI 原生 ACP（`cursor-agent acp`，别名回退 `agent acp`）
+      - `copilot-acp` — GitHub Copilot CLI 原生 ACP（`copilot --acp --stdio`）
+      - `opencode-acp` — OpenCode ACP 模式（`opencode acp`）
+      - `kiro-acp` — AWS Kiro CLI 原生 ACP（`kiro-cli acp`）
+      - `junie-acp` — JetBrains Junie CLI 原生 ACP（`junie --acp true`）
+      - `goose-acp` — Block Goose 原生 ACP（`goose acp`）
+      - `auggie-acp` — Augment Auggie CLI 原生 ACP（`auggie --acp`）
+      - `vibe-acp` — Mistral Vibe ACP 适配器（`vibe-acp`）
+      - `cline-acp` — Cline CLI 原生 ACP（`cline --acp`）
+      - `droid-acp` — Factory Droid 原生 ACP（`droid exec --output-format acp`）
+      - `amp-acp` — Sourcegraph Amp ACP 适配器（`amp-acp`）
+      - `devin-acp` — Cognition Devin CLI 原生 ACP（`devin acp`）
+      - `openhands-acp` — OpenHands CLI 原生 ACP（`openhands acp`）
+    - **独立无头 CLI 预设**：
+      - `claude-cli` — Claude Code 原生无头 CLI（`claude -p --output-format stream-json --verbose`、`--resume`、`--permission-mode`）
+      - `codex-cli` — OpenAI Codex 原生无头 CLI（`codex --ask-for-approval never --sandbox ... exec --json`、`exec resume`）
+      - `gemini-cli` — Google Gemini CLI 无头 `stream-json` 模式（`gemini -p --output-format stream-json`、`--resume`、`--approval-mode`）
+      - `amp-cli` — Sourcegraph Amp 无头 CLI（`amp --execute --stream-json`，支持 `threads continue` 续聊）
+      - `aider-cli` — Aider 单次无头 CLI（`aider --message --yes-always --no-auto-commits`）
+      - `continue-cli` — Continue CLI `cn` 无头模式（`cn -p --silent`）
+      - `crush-cli` — Charm Crush 无头 CLI（`crush run --session`）
+      - `trae-cli` — Trae Agent 无头 CLI（`trae-cli run`）
+    - **无头 CLI 回退预设（共 9 个，默认禁用，与上方已启用的对应 ACP 预设并存）**：
+      - `opencode-cli` — OpenCode 无头 CLI 回退（`opencode run --format json`，OpenCode NDJSON 方言）
+      - `qwen-cli` — Qwen Code 无头 `stream-json` 回退（`qwen -p --output-format stream-json`）
+      - `kimi-cli` — Kimi Code CLI 无头 `stream-json` 回退（`kimi -p --output-format stream-json`）
+      - `cursor-cli` — Cursor Agent 无头 `stream-json` 回退（`cursor-agent -p --output-format stream-json`）
+      - `copilot-cli` — GitHub Copilot CLI 无头回退（`copilot -p`）
+      - `codebuddy-cli` — CodeBuddy Code 无头 `stream-json` 回退（`codebuddy -p --output-format stream-json`）
+      - `qoder-cli-headless` — Qoder CLI 无头 `stream-json` 回退（`qodercli -p --output-format stream-json`）
+      - `droid-cli` — Factory Droid 无头 `stream-json` 回退（`droid exec --output-format stream-json`）
+      - `openhands-cli` — OpenHands 无头 JSON 回退（`openhands --headless --json`）
   - 支持在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
 - **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”；待审批项支持按单个 `approvalId`、`approvalIds` 批量或按 `workflowId` 整条工作流统一处理。
 - **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持可配置的脏工作区策略（`dirtyPolicy`：`ask` / `snapshot-dirty` / `head` / `fail`）、资源复制与链接（`copyFiles`、`symlinkDirs`、`setupCommands`）、自定义基准引用/分支与跨任务 Worktree 复用（`reuseFromTaskId`）；支持异步并行派发（`waitMs: 0`）并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量等待、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、多策略整合（`merge_task`：`apply` / `merge_commit` / `squash` / `keep_branch`，支持选择性 `files`、`commitMessage`、`keepBranch`、`keepWorktree`）、Worktree 生命周期治理（`manage_worktree`：`list` / `preflight` / `sync` / `prune`）以及一键丢弃清理（`discard_task`）。`dispatch_task` 还支持可选 `priority`、`timeoutMs` 与 `worktreeOptions`。
@@ -55,7 +82,7 @@
 - **Node.js 22+** 与 **npm**
 - **Git**（用于自动 Worktree 隔离、Diff 检查与合并工作流）
 - **Antigravity** 和/或 **Qoder / Qoder CN**（插件宿主环境）
-- 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent` / `agent`、`copilot` 或 `opencode`）
+- 系统 `PATH` 中至少安装了一个外部编码 Agent（例如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent` / `agent`、`copilot`、`opencode`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush` 或 `trae-cli`）
 
 ### 方式一：让 Agent 一键安装（推荐）
 
@@ -134,7 +161,7 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 ### 作为 Agy Powertools 伴生插件安装
 
-如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机全部已安装且启用的外部编码 Agent（`DSH`、`Qoder Desktop/CLI`、`Claude Code`、`Codex`、`Gemini CLI`、`CodeBuddy`、`Qwen Code`、`Kimi CLI`、`Cursor Agent`、`GitHub Copilot CLI`、`OpenCode` 等，`mod:agent-commander::*`）。
+如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机全部已安装且启用的外部编码 Agent（涵盖全部 40 个内置 ACP / CLI 预设：`DSH`、`Qoder Desktop/CLI`、`Claude Code`、`Codex`、`Gemini CLI`、`CodeBuddy`、`Qwen Code`、`Kimi CLI`、`Cursor Agent`、`GitHub Copilot CLI`、`OpenCode`、`Kiro`、`Junie`、`Goose`、`Auggie`、`Mistral Vibe`、`Cline`、`Factory Droid`、`Amp`、`Devin`、`OpenHands`、`Aider`、`Continue`、`Crush`、`Trae Agent` 等，`mod:agent-commander::*`）。
 
 #### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
 

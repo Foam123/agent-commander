@@ -8,10 +8,14 @@
 
 这是 [Agent Commander](https://github.com/buguoshixc/agent-commander) 为 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) 提供的**官方伴生子智能体适配器（Companion Subagent Adapter Protocol v1）**。
 
-通过它，你可以在 **Agy Powertools** 的原生子智能体模型选择器与官方 MCP（`external_list_workers` / `external_ask` / `external_worker_run`）中直接调度本机已安装且启用的全部外部编码 Agent（策略 B：凡 `PATH` 探测命中且启用的预设均开放给 Powertools），包括：
+通过它，你可以在 **Agy Powertools** 的原生子智能体模型选择器与官方 MCP（`external_list_workers` / `external_ask` / `external_worker_run`）中直接调度本机已安装且启用的全部外部编码 Agent（策略 B：凡 `PATH` 探测命中且启用的预设均开放给 Powertools；内置 40 个 ACP / CLI 预设），包括：
 
-- **原生实机验证**：**DeepSeek Harness (`dsh`)**、**Qoder Desktop / Qoder CN**、**Qoder CLI**
-- **按官方规范预置（Mock 测试覆盖，欢迎社区反馈）**：**Claude Code (`claude` / `claude-code-acp`)**、**OpenAI Codex (`codex` / `codex-acp`)**、**Google Gemini CLI (`gemini --acp` / `gemini -p stream-json`)**、**腾讯 CodeBuddy (`codebuddy --acp`)**、**阿里 Qwen Code (`qwen --acp`)**、**月之暗面 Kimi CLI (`kimi acp`)**、**Cursor Agent (`cursor-agent acp` / `agent acp`)**、**GitHub Copilot CLI (`copilot --acp --stdio`)**、**OpenCode (`opencode acp`)**
+- **本机原生实机验证（4 个）**：**DeepSeek Harness (`dsh`；无头回退 `dsh-headless` 默认禁用)**、**Qoder Desktop / Qoder CN (`qoder-desktop`)**、**Qoder CLI (`qoder-cli`，别名回退 `qoderclicn`)**
+- **按官方规范预置（Mock 测试覆盖，欢迎社区反馈）**：
+  - **原版 ACP 预设（9 个）**：**Claude Code (`claude-acp`，别名回退 `claude-agent-acp`)**、**OpenAI Codex (`codex-acp`)**、**Google Gemini CLI (`gemini-acp`)**、**腾讯 CodeBuddy (`codebuddy-acp`)**、**阿里 Qwen Code (`qwen-acp`)**、**月之暗面 Kimi CLI (`kimi-acp`)**、**Cursor Agent (`cursor-acp`，别名回退 `agent`)**、**GitHub Copilot CLI (`copilot-acp`)**、**OpenCode (`opencode-acp`)**
+  - **新增 ACP 预设（10 个）**：**AWS Kiro CLI (`kiro-acp`)**、**JetBrains Junie (`junie-acp`)**、**Block Goose (`goose-acp`)**、**Augment Auggie (`auggie-acp`)**、**Mistral Vibe (`vibe-acp`)**、**Cline (`cline-acp`)**、**Factory Droid (`droid-acp`)**、**Sourcegraph Amp (`amp-acp`)**、**Cognition Devin (`devin-acp`)**、**OpenHands (`openhands-acp`)**
+  - **独立无头 CLI 预设（原版 3 个 + 新增 5 个）**：**Claude Code (`claude-cli`)**、**OpenAI Codex (`codex-cli`)**、**Google Gemini CLI (`gemini-cli`)**；**Sourcegraph Amp (`amp-cli`)**、**Aider (`aider-cli`)**、**Continue (`continue-cli`)**、**Charm Crush (`crush-cli`)**、**Trae Agent (`trae-cli`)**
+  - **无头 CLI 回退预设（9 个，默认禁用，与已启用的对应 ACP 预设并存）**：`opencode-cli`、`qwen-cli`、`kimi-cli`、`cursor-cli`、`copilot-cli`、`codebuddy-cli`、`qoder-cli-headless`、`droid-cli`、`openhands-cli`
 
 自动复用 Powertools 的原生流式抽屉、用量统计与 `beta.21` 零轮询唤醒能力（冷启动 `probe` 采用有界并发 + 缓存，确保在 4000ms 上限内返回）。
 
@@ -31,7 +35,7 @@
 - **本地读写路径披露**：
   - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`，用于读取用户自定义的 Agent 列表与启用状态）。
   - 读写（仅本伴生插件私有目录）：`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`（保存 `probe-cache.json` 模型缓存与 `sessions.json` 会话映射；`ephemeral: true` 调用时严格零落盘）。
-- **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。
+- **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush`、`trae-cli`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。
 - **无头权限边界**：忠实遵循 Powertools 钳制后的 4 档权限（`read-only` / `workspace-write` / `workspace-exec` / `full-access`）；在非 `full-access` 下对工作区外写入、敏感路径（`.env`、`.ssh`、`.git/hooks`、`~/.gemini/antigravity` 等）与高危命令一律硬拒绝。
 
 ### 用量、配额与本地账本
@@ -57,10 +61,14 @@
 
 This is the official **Companion Subagent Adapter Protocol v1** package for [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools), maintained by [Agent Commander](https://github.com/buguoshixc/agent-commander).
 
-It bridges all locally installed, enabled external coding agents (Strategy B: any preset detected on `PATH` and enabled is exposed to Powertools) into Agy Powertools Subagents (`mod:agent-commander::*`) and official MCP tools (`external_list_workers`, `external_ask`, `external_worker_run`):
+It bridges all locally installed, enabled external coding agents (Strategy B: any preset detected on `PATH` and enabled is exposed to Powertools; 40 built-in ACP/CLI presets) into Agy Powertools Subagents (`mod:agent-commander::*`) and official MCP tools (`external_list_workers`, `external_ask`, `external_worker_run`):
 
-- **Locally verified on real runtimes**: **DeepSeek Harness (`dsh`)**, **Qoder Desktop / Qoder CN**, **Qoder CLI**
-- **Preset per official specifications (mock-tested; community feedback welcome)**: **Claude Code (`claude` / `claude-code-acp`)**, **OpenAI Codex (`codex` / `codex-acp`)**, **Google Gemini CLI (`gemini --acp` / `gemini -p stream-json`)**, **CodeBuddy (`codebuddy --acp`)**, **Qwen Code (`qwen --acp`)**, **Kimi CLI (`kimi acp`)**, **Cursor Agent (`cursor-agent acp` / `agent acp`)**, **GitHub Copilot CLI (`copilot --acp --stdio`)**, **OpenCode (`opencode acp`)**
+- **Locally verified on real runtimes (4)**: **DeepSeek Harness (`dsh`; headless fallback `dsh-headless` disabled by default)**, **Qoder Desktop / Qoder CN (`qoder-desktop`)**, **Qoder CLI (`qoder-cli`, fallback `qoderclicn`)**
+- **Preset per official specifications (mock-tested; community feedback welcome)**:
+  - **Original ACP presets (9)**: **Claude Code (`claude-acp`, fallback alias `claude-agent-acp`)**, **OpenAI Codex (`codex-acp`)**, **Google Gemini CLI (`gemini-acp`)**, **CodeBuddy (`codebuddy-acp`)**, **Qwen Code (`qwen-acp`)**, **Kimi CLI (`kimi-acp`)**, **Cursor Agent (`cursor-acp`, fallback `agent`)**, **GitHub Copilot CLI (`copilot-acp`)**, **OpenCode (`opencode-acp`)**
+  - **New ACP presets (10)**: **AWS Kiro CLI (`kiro-acp`)**, **JetBrains Junie (`junie-acp`)**, **Block Goose (`goose-acp`)**, **Augment Auggie (`auggie-acp`)**, **Mistral Vibe (`vibe-acp`)**, **Cline (`cline-acp`)**, **Factory Droid (`droid-acp`)**, **Sourcegraph Amp (`amp-acp`)**, **Cognition Devin (`devin-acp`)**, **OpenHands (`openhands-acp`)**
+  - **Standalone headless CLI presets (3 original + 5 new)**: **Claude Code (`claude-cli`)**, **OpenAI Codex (`codex-cli`)**, **Google Gemini CLI (`gemini-cli`)**; **Sourcegraph Amp (`amp-cli`)**, **Aider (`aider-cli`)**, **Continue (`continue-cli`)**, **Charm Crush (`crush-cli`)**, **Trae Agent (`trae-cli`)**
+  - **Headless CLI fallback presets (9, disabled by default alongside their enabled ACP counterparts)**: `opencode-cli`, `qwen-cli`, `kimi-cli`, `cursor-cli`, `copilot-cli`, `codebuddy-cli`, `qoder-cli-headless`, `droid-cli`, `openhands-cli`
 
 > For full interactive **Git Worktree isolation + 3-way diff/merge** and **interactive high-risk approval prompts**, run the standalone [Agent Commander](https://github.com/buguoshixc/agent-commander) plugin side-by-side.
 

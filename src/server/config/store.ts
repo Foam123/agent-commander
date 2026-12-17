@@ -29,7 +29,7 @@ const CliAdapterOptionsSchema = z.object({
   argsTemplate: z.array(z.string()),
   resumeArgsTemplate: z.array(z.string()).optional(),
   outputFormat: z.enum(['text', 'ndjson']),
-  ndjsonDialect: z.enum(['dsh', 'claude', 'codex', 'gemini', 'generic']).optional(),
+  ndjsonDialect: z.enum(['dsh', 'claude', 'codex', 'gemini', 'opencode', 'generic']).optional(),
   sessionIdField: z.string().optional(),
   permissionArgs: CliPermissionArgsSchema.optional(),
 });

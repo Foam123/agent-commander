@@ -1597,6 +1597,7 @@ function renderAgentForm(options: {
               <option value="claude" ${ndjsonDialect === 'claude' ? 'selected' : ''}>Claude stream-json</option>
               <option value="codex" ${ndjsonDialect === 'codex' ? 'selected' : ''}>Codex exec --json</option>
               <option value="gemini" ${ndjsonDialect === 'gemini' ? 'selected' : ''}>Gemini stream-json</option>
+              <option value="opencode" ${ndjsonDialect === 'opencode' ? 'selected' : ''}>OpenCode (--format json)</option>
               <option value="generic" ${ndjsonDialect === 'generic' ? 'selected' : ''}>通用兼容 (generic)</option>
             </select>
           </div>

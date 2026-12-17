@@ -203,6 +203,54 @@ export function formatAgentShortLabel(agent: Pick<AgentConfig, 'id' | 'name'>): 
       return 'Copilot CLI (ACP)';
     case 'opencode-acp':
       return 'OpenCode (ACP)';
+    case 'kiro-acp':
+      return 'Kiro CLI (ACP)';
+    case 'junie-acp':
+      return 'Junie (ACP)';
+    case 'goose-acp':
+      return 'Goose (ACP)';
+    case 'auggie-acp':
+      return 'Auggie (ACP)';
+    case 'vibe-acp':
+      return 'Vibe (ACP)';
+    case 'cline-acp':
+      return 'Cline (ACP)';
+    case 'droid-acp':
+      return 'Droid (ACP)';
+    case 'amp-acp':
+      return 'Amp (ACP)';
+    case 'devin-acp':
+      return 'Devin (ACP)';
+    case 'openhands-acp':
+      return 'OpenHands (ACP)';
+    case 'amp-cli':
+      return 'Amp CLI';
+    case 'aider-cli':
+      return 'Aider CLI';
+    case 'continue-cli':
+      return 'Continue CLI';
+    case 'crush-cli':
+      return 'Crush CLI';
+    case 'trae-cli':
+      return 'Trae CLI';
+    case 'opencode-cli':
+      return 'OpenCode CLI';
+    case 'qwen-cli':
+      return 'Qwen Code CLI';
+    case 'kimi-cli':
+      return 'Kimi Code CLI';
+    case 'cursor-cli':
+      return 'Cursor Agent CLI';
+    case 'copilot-cli':
+      return 'Copilot CLI';
+    case 'codebuddy-cli':
+      return 'CodeBuddy CLI';
+    case 'qoder-cli-headless':
+      return 'Qoder CLI (Headless)';
+    case 'droid-cli':
+      return 'Droid CLI';
+    case 'openhands-cli':
+      return 'OpenHands CLI';
     default:
       return sanitizeCompanionLabel(agent.name, 32) || agent.id;
   }

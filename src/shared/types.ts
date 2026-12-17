@@ -2,7 +2,7 @@ export type PermissionTier = 'read-only' | 'workspace-write' | 'full-access';
 
 export type CliPermissionTier = 'read-only' | 'workspace-write' | 'workspace-exec' | 'full-access';
 
-export type CliNdjsonDialect = 'dsh' | 'claude' | 'codex' | 'gemini' | 'generic';
+export type CliNdjsonDialect = 'dsh' | 'claude' | 'codex' | 'gemini' | 'opencode' | 'generic';
 
 export type IsolationMode = 'auto' | 'worktree' | 'none';
 

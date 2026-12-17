@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  AgentConfigSchema,
   AgentQuotaConfigSchema,
   ConfigStore,
   DEFAULT_SCHEDULING_SETTINGS,
@@ -10,6 +11,7 @@ import {
   PricingConfigSchema,
   SchedulingSettingsSchema,
 } from '../src/server/config/store.js';
+import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type { AgentConfig, AgentQuotaConfig } from '../src/shared/types.js';
 
 const tempDirs: string[] = [];
@@ -247,5 +249,90 @@ describe('ConfigStore scheduling', () => {
     ).rejects.toThrow();
     expect(store.getSettings().scheduling).toBeUndefined();
     expect(store.getSchedulingSettings()).toEqual(DEFAULT_SCHEDULING_SETTINGS);
+  });
+});
+
+describe('ConfigStore builtin preset merge', () => {
+  it('merges all 40 builtin presets onto an older saved config, backfills claude-acp fallback alias, and validates opencode dialect', async () => {
+    const dir = await makeTempDir();
+    await writeFile(
+      path.join(dir, 'config.json'),
+      JSON.stringify({
+        commanderEnabled: true,
+        defaultPermission: 'workspace-write',
+        defaultAgentId: 'claude-acp',
+        autoWorktree: true,
+        defaultWaitMs: 120000,
+        agents: [
+          {
+            id: 'claude-acp',
+            name: 'Claude Code (ACP)',
+            description: 'Claude Code ACP adapter if installed on PATH.',
+            protocol: 'acp',
+            command: 'claude-code-acp',
+            args: [],
+            enabled: false,
+            builtin: true,
+          },
+          {
+            id: 'custom-opencode',
+            name: 'Custom OpenCode',
+            protocol: 'cli',
+            command: 'opencode',
+            args: [],
+            enabled: true,
+            cliOptions: {
+              promptVia: 'arg',
+              argsTemplate: ['run', '--format', 'json', '{{prompt}}'],
+              outputFormat: 'ndjson',
+              ndjsonDialect: 'opencode',
+              sessionIdField: 'sessionID',
+            },
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const store = new ConfigStore(dir);
+    const loaded = await store.load();
+    expect(BUILTIN_AGENT_PRESETS).toHaveLength(40);
+    expect(new Set(BUILTIN_AGENT_PRESETS.map((p) => p.id)).size).toBe(40);
+    expect(loaded.agents).toHaveLength(BUILTIN_AGENT_PRESETS.length + 1);
+
+    for (const preset of BUILTIN_AGENT_PRESETS) {
+      expect(loaded.agents.some((a) => a.id === preset.id), preset.id).toBe(true);
+    }
+
+    const claude = loaded.agents.find((a) => a.id === 'claude-acp');
+    expect(claude?.builtin).toBe(true);
+    expect(claude?.enabled).toBe(false);
+    expect(claude?.fallbackCommands).toEqual(['claude-agent-acp']);
+
+    const custom = loaded.agents.find((a) => a.id === 'custom-opencode');
+    expect(custom?.builtin).toBe(false);
+    expect(custom?.cliOptions?.ndjsonDialect).toBe('opencode');
+
+    const opencodeCliPreset = BUILTIN_AGENT_PRESETS.find((p) => p.id === 'opencode-cli');
+    expect(opencodeCliPreset?.cliOptions?.ndjsonDialect).toBe('opencode');
+    expect(opencodeCliPreset?.enabled).toBe(false);
+    const parsedPreset = AgentConfigSchema.parse(structuredClone(opencodeCliPreset));
+    expect(parsedPreset.cliOptions?.ndjsonDialect).toBe('opencode');
+
+    expect(() =>
+      AgentConfigSchema.parse({
+        id: 'bad-dialect',
+        name: 'Bad Dialect',
+        protocol: 'cli',
+        command: 'node',
+        args: [],
+        cliOptions: {
+          promptVia: 'arg',
+          argsTemplate: ['{{prompt}}'],
+          outputFormat: 'ndjson',
+          ndjsonDialect: 'bogus',
+        },
+      }),
+    ).toThrow();
   });
 });

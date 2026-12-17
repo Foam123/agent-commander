@@ -145,6 +145,18 @@ function truncatePreview(text: string, maxLen = 600): string {
   return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 3)}...` : trimmed;
 }
 
+function previewValueToString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === undefined || value === null) return '';
+  const rec = asRecord(value);
+  if (rec && typeof rec.message === 'string') return rec.message;
+  try {
+    return JSON.stringify(value) ?? '';
+  } catch {
+    return String(value);
+  }
+}
+
 function extractTextFromBlocks(content: unknown): string {
   if (typeof content === 'string') {
     return content;
@@ -804,10 +816,147 @@ function handleGeminiNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispat
   }
 }
 
+function handleOpenCodeNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispatchContext): void {
+  const { cliOptions, state, callbacks } = ctx;
+  const type = typeof evt.type === 'string' ? evt.type : '';
+  const part = asRecord(evt.part);
+
+  const sidField = cliOptions.sessionIdField ?? 'sessionID';
+  const sid = evt[sidField] ?? evt.sessionID ?? part?.sessionID;
+  if (typeof sid === 'string' && sid) {
+    ctx.updateSessionId(sid);
+  }
+
+  if (type === 'step_start') {
+    return;
+  }
+
+  if (type === 'text') {
+    const text =
+      typeof part?.text === 'string'
+        ? part.text
+        : typeof evt.text === 'string'
+          ? evt.text
+          : typeof evt.delta === 'string'
+            ? evt.delta
+            : '';
+    if (text) {
+      const prefix =
+        state.outputText && !/\s$/.test(state.outputText) && !/^\s/.test(text) ? '\n' : '';
+      ctx.appendText(`${prefix}${text}`);
+    }
+    return;
+  }
+
+  if (type === 'reasoning' || type === 'thinking') {
+    const thought =
+      typeof part?.text === 'string'
+        ? part.text
+        : typeof evt.text === 'string'
+          ? evt.text
+          : typeof evt.delta === 'string'
+            ? evt.delta
+            : '';
+    if (thought) {
+      const prefix =
+        state.thoughtSummary && !/\s$/.test(state.thoughtSummary) && !/^\s/.test(thought) ? '\n' : '';
+      ctx.appendThought(`${prefix}${thought}`);
+    }
+    return;
+  }
+
+  if (type === 'tool_use') {
+    if (!part) return;
+    const callId = String(part.callID ?? part.id ?? randomUUID());
+    const stateObj = asRecord(part.state);
+    const title = String(part.tool ?? stateObj?.title ?? 'tool');
+    const rawInput = stateObj?.input;
+    if (!state.startedToolCalls.has(callId)) {
+      state.startedToolCalls.add(callId);
+      callbacks.onToolCall?.({
+        callId,
+        title,
+        status: 'in_progress',
+        rawInput,
+        startedAt: Date.now(),
+      });
+    }
+    const status =
+      typeof stateObj?.status === 'string' ? stateObj.status.toLowerCase() : '';
+    if (status === 'completed' || status === 'error' || status === 'failed') {
+      const isErr = status === 'error' || status === 'failed';
+      const rawPreview = isErr
+        ? previewValueToString(stateObj?.error) || previewValueToString(stateObj?.output)
+        : previewValueToString(stateObj?.output) || previewValueToString(stateObj?.error);
+      callbacks.onToolResult?.(
+        callId,
+        isErr ? 'failed' : 'completed',
+        truncatePreview(rawPreview) || undefined,
+      );
+    }
+    return;
+  }
+
+  if (type === 'step_finish') {
+    const tokens = asRecord(part?.tokens);
+    const input = asFiniteNumber(tokens?.input) ?? 0;
+    const output = asFiniteNumber(tokens?.output) ?? 0;
+    const reasoning = asFiniteNumber(tokens?.reasoning);
+    const cache = asRecord(tokens?.cache);
+    const cacheRead = asFiniteNumber(cache?.read);
+    const cacheWrite = asFiniteNumber(cache?.write);
+    const costAmount = asFiniteNumber(part?.cost);
+    const totalTokens =
+      input + output + (reasoning ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    const hasTokenUsage =
+      input > 0 ||
+      output > 0 ||
+      (reasoning ?? 0) > 0 ||
+      (cacheRead ?? 0) > 0 ||
+      (cacheWrite ?? 0) > 0;
+    if (hasTokenUsage || costAmount !== undefined) {
+      ctx.emitUsage({
+        used: totalTokens,
+        size: 0,
+        totalTokens,
+        inputTokens: input,
+        outputTokens: output,
+        ...(cacheRead !== undefined ? { cachedInputTokens: cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cachedWriteTokens: cacheWrite } : {}),
+        ...(reasoning !== undefined ? { thoughtTokens: reasoning } : {}),
+        ...(costAmount !== undefined
+          ? { cost: { amount: costAmount, currency: 'USD' } }
+          : {}),
+      });
+    }
+    return;
+  }
+
+  if (type === 'error') {
+    const errObj = asRecord(evt.error);
+    const partError = part?.error;
+    const partErrRec = asRecord(partError);
+    state.ndjsonError =
+      typeof evt.message === 'string'
+        ? evt.message
+        : typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof partError === 'string'
+            ? partError
+            : typeof partErrRec?.message === 'string'
+              ? partErrRec.message
+              : JSON.stringify(evt);
+  }
+}
+
 function handleGenericNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispatchContext): void {
   const sidField = ctx.cliOptions.sessionIdField;
   const sid =
-    (sidField ? evt[sidField] : undefined) ?? evt.sessionId ?? evt.session_id ?? evt.thread_id;
+    (sidField ? evt[sidField] : undefined) ??
+    evt.sessionId ??
+    evt.session_id ??
+    evt.sessionID ??
+    evt.thread_id;
   if (typeof sid === 'string' && sid) {
     ctx.updateSessionId(sid);
   }
@@ -827,6 +976,14 @@ function handleGenericNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispa
     handleCodexNdjsonEvent(evt, ctx);
     return;
   }
+  if (
+    type === 'step_start' ||
+    type === 'step_finish' ||
+    ((type === 'text' || type === 'tool_use' || type === 'reasoning') && asRecord(evt.part))
+  ) {
+    handleOpenCodeNdjsonEvent(evt, ctx);
+    return;
+  }
   if (type === 'init' || type === 'message' || type === 'tool_use' || type === 'result') {
     handleGeminiNdjsonEvent(evt, ctx);
     return;
@@ -844,6 +1001,9 @@ function dispatchNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispatchCo
       break;
     case 'gemini':
       handleGeminiNdjsonEvent(evt, ctx);
+      break;
+    case 'opencode':
+      handleOpenCodeNdjsonEvent(evt, ctx);
       break;
     case 'generic':
       handleGenericNdjsonEvent(evt, ctx);

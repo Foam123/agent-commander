@@ -13,7 +13,10 @@ import type {
 } from '../src/server/adapters/types.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type { AgentConfig, UsageLedgerEntry } from '../src/shared/types.js';
-import type { NdjsonEvent } from '../src/powertools-mod/adapter-protocol.js';
+import {
+  formatAgentShortLabel,
+  type NdjsonEvent,
+} from '../src/powertools-mod/adapter-protocol.js';
 import {
   runExecAction,
   runExportAction,
@@ -771,7 +774,32 @@ describe('Powertools Companion Adapter', () => {
       'codex-cli',
       'gemini-cli',
       'dsh-headless',
+      'kiro-acp',
+      'junie-acp',
+      'goose-acp',
+      'auggie-acp',
+      'vibe-acp',
+      'cline-acp',
+      'droid-acp',
+      'amp-acp',
+      'devin-acp',
+      'openhands-acp',
+      'amp-cli',
+      'aider-cli',
+      'continue-cli',
+      'crush-cli',
+      'trae-cli',
+      'opencode-cli',
+      'qwen-cli',
+      'kimi-cli',
+      'cursor-cli',
+      'copilot-cli',
+      'codebuddy-cli',
+      'qoder-cli-headless',
+      'droid-cli',
+      'openhands-cli',
     ];
+    expect(expectedIds).toHaveLength(40);
     expect(sorted.map((a) => a.id)).toEqual(expectedIds);
 
     const seenDetections: Array<{ command: string; fallbackCommands?: string[] }> = [];
@@ -800,7 +828,7 @@ describe('Powertools Companion Adapter', () => {
 
     expect(probeRes.available).toBe(true);
     const slugs = (probeRes.models ?? []).map((m) => m.model);
-    for (const id of [
+    const enabledIds = [
       'dsh',
       'qoder-desktop',
       'qoder-cli',
@@ -815,11 +843,40 @@ describe('Powertools Companion Adapter', () => {
       'codex-acp',
       'codex-cli',
       'gemini-cli',
-    ]) {
+      'kiro-acp',
+      'junie-acp',
+      'goose-acp',
+      'auggie-acp',
+      'vibe-acp',
+      'cline-acp',
+      'droid-acp',
+      'amp-acp',
+      'devin-acp',
+      'openhands-acp',
+      'amp-cli',
+      'aider-cli',
+      'continue-cli',
+      'crush-cli',
+      'trae-cli',
+    ];
+    for (const id of enabledIds) {
       expect(slugs).toContain(`${id}/default`);
     }
-    // dsh-headless is disabled by default so should not be included
-    expect(slugs).not.toContain('dsh-headless/default');
+    // Disabled fallback presets must not be exposed until the user enables them
+    for (const id of [
+      'dsh-headless',
+      'opencode-cli',
+      'qwen-cli',
+      'kimi-cli',
+      'cursor-cli',
+      'copilot-cli',
+      'codebuddy-cli',
+      'qoder-cli-headless',
+      'droid-cli',
+      'openhands-cli',
+    ]) {
+      expect(slugs).not.toContain(`${id}/default`);
+    }
 
     for (const entry of probeRes.models ?? []) {
       expect(entry.displayName ?? '').not.toMatch(/[\u00b7\u2022\u2027\u30fb]/);
@@ -828,6 +885,10 @@ describe('Powertools Companion Adapter', () => {
 
     const cursorCall = seenDetections.find((d) => d.command === 'cursor-agent');
     expect(cursorCall?.fallbackCommands).toEqual(['agent']);
+    const claudeCall = seenDetections.find((d) => d.command === 'claude-code-acp');
+    expect(claudeCall?.fallbackCommands).toEqual(['claude-agent-acp']);
+    const qoderCall = seenDetections.find((d) => d.command === 'qodercli');
+    expect(qoderCall?.fallbackCommands).toEqual(['qoderclicn']);
 
     const emptyRes = await runProbeAction(
       { action: 'probe' },
@@ -839,6 +900,44 @@ describe('Powertools Companion Adapter', () => {
     );
     expect(emptyRes.available).toBe(false);
     expect(emptyRes.error ?? '').not.toMatch(/[\u00b7\u2022\u2027\u30fb]/);
+  });
+
+  it('formats short labels for all 24 newly added ACP and CLI presets', () => {
+    const expectedLabels: Record<string, string> = {
+      'kiro-acp': 'Kiro CLI (ACP)',
+      'junie-acp': 'Junie (ACP)',
+      'goose-acp': 'Goose (ACP)',
+      'auggie-acp': 'Auggie (ACP)',
+      'vibe-acp': 'Vibe (ACP)',
+      'cline-acp': 'Cline (ACP)',
+      'droid-acp': 'Droid (ACP)',
+      'amp-acp': 'Amp (ACP)',
+      'devin-acp': 'Devin (ACP)',
+      'openhands-acp': 'OpenHands (ACP)',
+      'amp-cli': 'Amp CLI',
+      'aider-cli': 'Aider CLI',
+      'continue-cli': 'Continue CLI',
+      'crush-cli': 'Crush CLI',
+      'trae-cli': 'Trae CLI',
+      'opencode-cli': 'OpenCode CLI',
+      'qwen-cli': 'Qwen Code CLI',
+      'kimi-cli': 'Kimi Code CLI',
+      'cursor-cli': 'Cursor Agent CLI',
+      'copilot-cli': 'Copilot CLI',
+      'codebuddy-cli': 'CodeBuddy CLI',
+      'qoder-cli-headless': 'Qoder CLI (Headless)',
+      'droid-cli': 'Droid CLI',
+      'openhands-cli': 'OpenHands CLI',
+    };
+    expect(Object.keys(expectedLabels)).toHaveLength(24);
+    const byId = new Map(BUILTIN_AGENT_PRESETS.map((p) => [p.id, p]));
+    for (const [id, label] of Object.entries(expectedLabels)) {
+      const preset = byId.get(id);
+      expect(preset, id).toBeDefined();
+      const actual = formatAgentShortLabel(preset!);
+      expect(actual, id).toBe(label);
+      expect(actual).not.toMatch(/[\u00b7\u2022\u2027\u30fb\u0000-\u001f\u007f-\u009f]/);
+    }
   });
 
   it('forwards Powertools 4-tier permissions into CliAdapter subprocesses, reports split usage, and keeps ephemeral zero-disk', async () => {

@@ -2,30 +2,57 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
+An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 40 built-in ACP/CLI presets) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
 
 ## Key Features
 
-- **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.
-- **Built-in Agent Presets**:
+- **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `opencode`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.
+- **Built-in Agent Presets (40 total)**:
   - **Locally verified on real runtimes**:
     - `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
     - `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`, disabled by default)
     - `qoder-desktop` — Qoder Desktop / Qoder CN Desktop bundled ACP runtime (`--acp`)
     - `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, fallback `qoderclicn --acp`)
   - **Preset per official specifications (verified with mock subprocess & protocol unit tests; community hardware feedback welcome)**:
-    - `claude-acp` — Claude Code ACP (`claude-code-acp`)
-    - `claude-cli` — Claude Code native headless CLI (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
-    - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
-    - `codex-cli` — OpenAI Codex native headless CLI (`codex --ask-for-approval never --sandbox ... exec --json`, `exec resume`)
-    - `gemini-acp` — Google Gemini CLI native ACP (`gemini --acp`; legacy `--experimental-acp`)
-    - `gemini-cli` — Google Gemini CLI headless `stream-json` (`gemini -p --output-format stream-json`, `--resume`, `--approval-mode`)
-    - `codebuddy-acp` — Tencent CodeBuddy Code native ACP (`codebuddy --acp`)
-    - `qwen-acp` — Alibaba Qwen Code native ACP (`qwen --acp`; legacy `--experimental-acp`)
-    - `kimi-acp` — Moonshot AI Kimi Code CLI native ACP (`kimi acp`)
-    - `cursor-acp` — Cursor Agent CLI native ACP (`cursor-agent acp`, fallback `agent acp`)
-    - `copilot-acp` — GitHub Copilot CLI native ACP (`copilot --acp --stdio`)
-    - `opencode-acp` — OpenCode ACP (`opencode acp`)
+    - **ACP presets**:
+      - `claude-acp` — Claude Code ACP (`claude-code-acp`, fallback alias `claude-agent-acp`)
+      - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
+      - `gemini-acp` — Google Gemini CLI native ACP (`gemini --acp`; legacy `--experimental-acp`)
+      - `codebuddy-acp` — Tencent CodeBuddy Code native ACP (`codebuddy --acp`)
+      - `qwen-acp` — Alibaba Qwen Code native ACP (`qwen --acp`; legacy `--experimental-acp`)
+      - `kimi-acp` — Moonshot AI Kimi Code CLI native ACP (`kimi acp`)
+      - `cursor-acp` — Cursor Agent CLI native ACP (`cursor-agent acp`, fallback `agent acp`)
+      - `copilot-acp` — GitHub Copilot CLI native ACP (`copilot --acp --stdio`)
+      - `opencode-acp` — OpenCode ACP (`opencode acp`)
+      - `kiro-acp` — AWS Kiro CLI native ACP (`kiro-cli acp`)
+      - `junie-acp` — JetBrains Junie CLI native ACP (`junie --acp true`)
+      - `goose-acp` — Block Goose native ACP (`goose acp`)
+      - `auggie-acp` — Augment Auggie CLI native ACP (`auggie --acp`)
+      - `vibe-acp` — Mistral Vibe ACP adapter (`vibe-acp`)
+      - `cline-acp` — Cline CLI native ACP (`cline --acp`)
+      - `droid-acp` — Factory Droid native ACP (`droid exec --output-format acp`)
+      - `amp-acp` — Sourcegraph Amp ACP adapter (`amp-acp`)
+      - `devin-acp` — Cognition Devin CLI native ACP (`devin acp`)
+      - `openhands-acp` — OpenHands CLI native ACP (`openhands acp`)
+    - **Standalone headless CLI presets**:
+      - `claude-cli` — Claude Code native headless CLI (`claude -p --output-format stream-json --verbose`, `--resume`, `--permission-mode`)
+      - `codex-cli` — OpenAI Codex native headless CLI (`codex --ask-for-approval never --sandbox ... exec --json`, `exec resume`)
+      - `gemini-cli` — Google Gemini CLI headless `stream-json` (`gemini -p --output-format stream-json`, `--resume`, `--approval-mode`)
+      - `amp-cli` — Sourcegraph Amp headless CLI (`amp --execute --stream-json`, `threads continue` resume)
+      - `aider-cli` — Aider one-shot headless CLI (`aider --message --yes-always --no-auto-commits`)
+      - `continue-cli` — Continue CLI `cn` headless mode (`cn -p --silent`)
+      - `crush-cli` — Charm Crush headless CLI (`crush run --session`)
+      - `trae-cli` — Trae Agent headless CLI (`trae-cli run`)
+    - **Headless CLI fallback presets (9 total, disabled by default alongside their enabled ACP counterparts)**:
+      - `opencode-cli` — OpenCode headless CLI fallback (`opencode run --format json`, OpenCode NDJSON dialect)
+      - `qwen-cli` — Qwen Code headless `stream-json` fallback (`qwen -p --output-format stream-json`)
+      - `kimi-cli` — Kimi Code CLI headless `stream-json` fallback (`kimi -p --output-format stream-json`)
+      - `cursor-cli` — Cursor Agent headless `stream-json` fallback (`cursor-agent -p --output-format stream-json`)
+      - `copilot-cli` — GitHub Copilot CLI headless fallback (`copilot -p`)
+      - `codebuddy-cli` — CodeBuddy Code headless `stream-json` fallback (`codebuddy -p --output-format stream-json`)
+      - `qoder-cli-headless` — Qoder CLI headless `stream-json` fallback (`qodercli -p --output-format stream-json`)
+      - `droid-cli` — Factory Droid headless `stream-json` fallback (`droid exec --output-format stream-json`)
+      - `openhands-cli` — OpenHands headless JSON fallback (`openhands --headless --json`)
   - Plus custom ACP/CLI agent registration via the control panel UI.
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation; pending approvals can be resolved individually or in batches by `approvalIds` or `workflowId`.
 - **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks with configurable dirty policies (`dirtyPolicy`: `ask` / `snapshot-dirty` / `head` / `fail`), asset hydration (`copyFiles`, `symlinkDirs`, `setupCommands`), custom base refs/branches, and cross-task worktree reuse (`reuseFromTaskId`); supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), multi-strategy integration (`merge_task`: `apply` / `merge_commit` / `squash` / `keep_branch`, selective `files`, `commitMessage`, `keepBranch`, `keepWorktree`), lifecycle governance (`manage_worktree`: `list` / `preflight` / `sync` / `prune`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority`, `timeoutMs`, and `worktreeOptions`.
@@ -55,7 +82,7 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
 - **Node.js 22+** and **npm**
 - **Git** (required for automatic worktree isolation, diff inspection, and merge workflows)
 - **Antigravity** and/or **Qoder / Qoder CN** (as the host IDE/runtime)
-- At least one external coding agent available on `PATH` (for example `dsh`, `qodercli`, `claude`, `codex`, `gemini`, `codebuddy`, `qwen`, `kimi`, `cursor-agent` / `agent`, `copilot`, or `opencode`)
+- At least one external coding agent available on `PATH` (for example `dsh`, `qodercli`, `claude`, `codex`, `gemini`, `codebuddy`, `qwen`, `kimi`, `cursor-agent` / `agent`, `copilot`, `opencode`, `kiro-cli`, `junie`, `goose`, `auggie`, `vibe-acp`, `cline`, `droid`, `amp`, `devin`, `openhands`, `aider`, `cn`, `crush`, or `trae-cli`)
 
 ### Option 1: Install via Antigravity Agent (Recommended)
 
@@ -134,7 +161,7 @@ Subsequently run `/plugins reload` in the Qoder CLI (or start a new session / re
 
 ### Install as an Agy Powertools Companion Mod
 
-If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls across all locally detected and enabled ACP/CLI presets (DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) directly through Powertools' native Subagents UI and official MCP.
+If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.20.0-beta+`), you can install the standalone companion adapter (`agy-powertools-mods-agent-commander`) side-by-side in `~/.gemini/config/plugins/` to route `mod:agent-commander::*` calls across all locally detected and enabled ACP/CLI presets (all 40 built-in presets: DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more) directly through Powertools' native Subagents UI and official MCP.
 
 #### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
 

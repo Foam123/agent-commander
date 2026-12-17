@@ -9,7 +9,12 @@ import {
   resolveSpawnSpec,
 } from '../src/server/config/presets.js';
 import { ConfigStore } from '../src/server/config/store.js';
-import type { AgentConfig, ToolActivity, UsageInfo } from '../src/shared/types.js';
+import type {
+  AgentConfig,
+  CliPermissionTier,
+  ToolActivity,
+  UsageInfo,
+} from '../src/shared/types.js';
 
 const tempDirs: string[] = [];
 const savedEnv = new Map<string, string | undefined>();
@@ -33,6 +38,609 @@ function getPreset(id: string): AgentConfig {
     throw new Error(`Missing built-in preset: ${id}`);
   }
   return structuredClone(found);
+}
+
+const NEW_CLI_PROMPT = 'hello world';
+const NEW_CLI_MODEL = 'test-model';
+const NEW_CLI_RESUME_SID = 'mock_sid_1';
+
+type MockCliOutputMode = 'text' | 'claude' | 'gemini' | 'opencode' | 'generic';
+
+interface NewCliPresetCase {
+  id: string;
+  outputMode: MockCliOutputMode;
+  promptVia: 'arg' | 'stdin';
+  mockSessionId?: string;
+  expectedArgs: (cwd: string) => Record<CliPermissionTier, string[]>;
+  resumeTier?: CliPermissionTier;
+  resumeArgs?: (cwd: string) => string[];
+}
+
+const NEW_CLI_PRESET_CASES: NewCliPresetCase[] = [
+  {
+    id: 'amp-cli',
+    outputMode: 'claude',
+    promptVia: 'stdin',
+    mockSessionId: 'mock_claude_ses',
+    expectedArgs: () => ({
+      'read-only': ['--execute', '--stream-json'],
+      'workspace-write': ['--execute', '--stream-json'],
+      'workspace-exec': ['--execute', '--stream-json'],
+      'full-access': ['--execute', '--stream-json', '--dangerously-allow-all'],
+    }),
+    resumeTier: 'workspace-exec',
+    resumeArgs: () => [
+      'threads',
+      'continue',
+      NEW_CLI_RESUME_SID,
+      '--execute',
+      '--stream-json',
+    ],
+  },
+  {
+    id: 'aider-cli',
+    outputMode: 'text',
+    promptVia: 'arg',
+    expectedArgs: () => ({
+      'read-only': [
+        '--message',
+        NEW_CLI_PROMPT,
+        '--yes-always',
+        '--no-auto-commits',
+        '--model',
+        NEW_CLI_MODEL,
+        '--chat-mode',
+        'ask',
+      ],
+      'workspace-write': [
+        '--message',
+        NEW_CLI_PROMPT,
+        '--yes-always',
+        '--no-auto-commits',
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+      'workspace-exec': [
+        '--message',
+        NEW_CLI_PROMPT,
+        '--yes-always',
+        '--no-auto-commits',
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+      'full-access': [
+        '--message',
+        NEW_CLI_PROMPT,
+        '--yes-always',
+        '--no-auto-commits',
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+    }),
+  },
+  {
+    id: 'continue-cli',
+    outputMode: 'text',
+    promptVia: 'arg',
+    expectedArgs: () => ({
+      'read-only': ['-p', NEW_CLI_PROMPT, '--silent', '--model', NEW_CLI_MODEL, '--readonly'],
+      'workspace-write': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--silent',
+        '--model',
+        NEW_CLI_MODEL,
+        '--allow',
+        'Write',
+        '--allow',
+        'Edit',
+      ],
+      'workspace-exec': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--silent',
+        '--model',
+        NEW_CLI_MODEL,
+        '--allow',
+        'Write',
+        '--allow',
+        'Edit',
+        '--allow',
+        'Bash',
+      ],
+      'full-access': ['-p', NEW_CLI_PROMPT, '--silent', '--model', NEW_CLI_MODEL, '--auto'],
+    }),
+  },
+  {
+    id: 'crush-cli',
+    outputMode: 'text',
+    promptVia: 'arg',
+    expectedArgs: () => ({
+      'read-only': ['run', NEW_CLI_PROMPT],
+      'workspace-write': ['run', '--yolo', NEW_CLI_PROMPT],
+      'workspace-exec': ['run', '--yolo', NEW_CLI_PROMPT],
+      'full-access': ['run', '--sysadmin', NEW_CLI_PROMPT],
+    }),
+    resumeArgs: () => ['run', '--session', NEW_CLI_RESUME_SID, '--yolo', NEW_CLI_PROMPT],
+  },
+  {
+    id: 'trae-cli',
+    outputMode: 'text',
+    promptVia: 'arg',
+    expectedArgs: (cwd) => ({
+      'read-only': [
+        'run',
+        NEW_CLI_PROMPT,
+        '--working-dir',
+        cwd,
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+      'workspace-write': [
+        'run',
+        NEW_CLI_PROMPT,
+        '--working-dir',
+        cwd,
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+      'workspace-exec': [
+        'run',
+        NEW_CLI_PROMPT,
+        '--working-dir',
+        cwd,
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+      'full-access': [
+        'run',
+        NEW_CLI_PROMPT,
+        '--working-dir',
+        cwd,
+        '--model',
+        NEW_CLI_MODEL,
+      ],
+    }),
+  },
+  {
+    id: 'opencode-cli',
+    outputMode: 'opencode',
+    promptVia: 'arg',
+    mockSessionId: 'mock_opencode_ses',
+    expectedArgs: () => ({
+      'read-only': ['run', '--format', 'json', '--model', NEW_CLI_MODEL, NEW_CLI_PROMPT],
+      'workspace-write': ['run', '--format', 'json', '--model', NEW_CLI_MODEL, NEW_CLI_PROMPT],
+      'workspace-exec': ['run', '--format', 'json', '--model', NEW_CLI_MODEL, NEW_CLI_PROMPT],
+      'full-access': ['run', '--format', 'json', '--model', NEW_CLI_MODEL, NEW_CLI_PROMPT],
+    }),
+    resumeArgs: () => [
+      'run',
+      '--format',
+      'json',
+      '--session',
+      NEW_CLI_RESUME_SID,
+      '--model',
+      NEW_CLI_MODEL,
+      NEW_CLI_PROMPT,
+    ],
+  },
+  {
+    id: 'qwen-cli',
+    outputMode: 'gemini',
+    promptVia: 'arg',
+    mockSessionId: 'mock_gemini_ses',
+    expectedArgs: () => ({
+      'read-only': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--approval-mode',
+        'plan',
+      ],
+      'workspace-write': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--approval-mode',
+        'auto-edit',
+      ],
+      'workspace-exec': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--approval-mode',
+        'auto-edit',
+      ],
+      'full-access': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--approval-mode',
+        'yolo',
+      ],
+    }),
+    resumeArgs: () => [
+      '--resume',
+      NEW_CLI_RESUME_SID,
+      '-p',
+      NEW_CLI_PROMPT,
+      '--output-format',
+      'stream-json',
+      '--model',
+      NEW_CLI_MODEL,
+      '--approval-mode',
+      'auto-edit',
+    ],
+  },
+  {
+    id: 'kimi-cli',
+    outputMode: 'generic',
+    promptVia: 'arg',
+    mockSessionId: 'mock_generic_ses',
+    expectedArgs: () => ({
+      'read-only': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--plan',
+      ],
+      'workspace-write': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--yolo',
+      ],
+      'workspace-exec': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--yolo',
+      ],
+      'full-access': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--auto',
+      ],
+    }),
+    resumeArgs: () => [
+      '--session',
+      NEW_CLI_RESUME_SID,
+      '-p',
+      NEW_CLI_PROMPT,
+      '--output-format',
+      'stream-json',
+      '--model',
+      NEW_CLI_MODEL,
+      '--yolo',
+    ],
+  },
+  {
+    id: 'cursor-cli',
+    outputMode: 'claude',
+    promptVia: 'arg',
+    mockSessionId: 'mock_claude_ses',
+    expectedArgs: () => ({
+      'read-only': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--mode',
+        'ask',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-write': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--force',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-exec': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--force',
+        NEW_CLI_PROMPT,
+      ],
+      'full-access': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--force',
+        NEW_CLI_PROMPT,
+      ],
+    }),
+    resumeArgs: () => [
+      '-p',
+      '--resume',
+      NEW_CLI_RESUME_SID,
+      '--output-format',
+      'stream-json',
+      '--model',
+      NEW_CLI_MODEL,
+      '--force',
+      NEW_CLI_PROMPT,
+    ],
+  },
+  {
+    id: 'copilot-cli',
+    outputMode: 'text',
+    promptVia: 'arg',
+    expectedArgs: () => ({
+      'read-only': ['-p', NEW_CLI_PROMPT, '--model', NEW_CLI_MODEL],
+      'workspace-write': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--model',
+        NEW_CLI_MODEL,
+        '--allow-all-tools',
+      ],
+      'workspace-exec': [
+        '-p',
+        NEW_CLI_PROMPT,
+        '--model',
+        NEW_CLI_MODEL,
+        '--allow-all-tools',
+      ],
+      'full-access': ['-p', NEW_CLI_PROMPT, '--model', NEW_CLI_MODEL, '--allow-all'],
+    }),
+  },
+  {
+    id: 'codebuddy-cli',
+    outputMode: 'claude',
+    promptVia: 'arg',
+    mockSessionId: 'mock_claude_ses',
+    expectedArgs: () => ({
+      'read-only': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--permission-mode',
+        'plan',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-write': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--permission-mode',
+        'acceptEdits',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-exec': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--permission-mode',
+        'acceptEdits',
+        NEW_CLI_PROMPT,
+      ],
+      'full-access': [
+        '-p',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--permission-mode',
+        'bypassPermissions',
+        NEW_CLI_PROMPT,
+      ],
+    }),
+    resumeArgs: () => [
+      '-p',
+      '--resume',
+      NEW_CLI_RESUME_SID,
+      '--output-format',
+      'stream-json',
+      '--model',
+      NEW_CLI_MODEL,
+      '--permission-mode',
+      'acceptEdits',
+      NEW_CLI_PROMPT,
+    ],
+  },
+  {
+    id: 'qoder-cli-headless',
+    outputMode: 'generic',
+    promptVia: 'arg',
+    mockSessionId: 'mock_generic_ses',
+    expectedArgs: () => ({
+      'read-only': ['-p', NEW_CLI_PROMPT, '--output-format', 'stream-json'],
+      'workspace-write': ['-p', NEW_CLI_PROMPT, '--output-format', 'stream-json', '--yolo'],
+      'workspace-exec': ['-p', NEW_CLI_PROMPT, '--output-format', 'stream-json', '--yolo'],
+      'full-access': ['-p', NEW_CLI_PROMPT, '--output-format', 'stream-json', '--yolo'],
+    }),
+  },
+  {
+    id: 'droid-cli',
+    outputMode: 'generic',
+    promptVia: 'arg',
+    mockSessionId: 'mock_generic_ses',
+    expectedArgs: () => ({
+      'read-only': [
+        'exec',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-write': [
+        'exec',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--auto',
+        'low',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-exec': [
+        'exec',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--auto',
+        'medium',
+        NEW_CLI_PROMPT,
+      ],
+      'full-access': [
+        'exec',
+        '--output-format',
+        'stream-json',
+        '--model',
+        NEW_CLI_MODEL,
+        '--auto',
+        'high',
+        NEW_CLI_PROMPT,
+      ],
+    }),
+    resumeArgs: () => [
+      'exec',
+      '--output-format',
+      'stream-json',
+      '--session-id',
+      NEW_CLI_RESUME_SID,
+      '--model',
+      NEW_CLI_MODEL,
+      '--auto',
+      'low',
+      NEW_CLI_PROMPT,
+    ],
+  },
+  {
+    id: 'openhands-cli',
+    outputMode: 'generic',
+    promptVia: 'arg',
+    mockSessionId: 'mock_generic_ses',
+    expectedArgs: () => ({
+      'read-only': [
+        '--headless',
+        '--json',
+        '--exit-without-confirmation',
+        '-t',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-write': [
+        '--headless',
+        '--json',
+        '--exit-without-confirmation',
+        '-t',
+        NEW_CLI_PROMPT,
+      ],
+      'workspace-exec': [
+        '--headless',
+        '--json',
+        '--exit-without-confirmation',
+        '-t',
+        NEW_CLI_PROMPT,
+      ],
+      'full-access': [
+        '--headless',
+        '--json',
+        '--exit-without-confirmation',
+        '-t',
+        NEW_CLI_PROMPT,
+      ],
+    }),
+  },
+];
+
+const NEW_CLI_MOCK_SCRIPT = `
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const mode = process.env.MOCK_OUTPUT || 'text';
+const stdin = fs.readFileSync(0, 'utf8');
+const summary = 'ARGS:' + args.join('|') + (stdin ? ' STDIN:' + stdin : '');
+if (mode === 'text') {
+  console.log(summary);
+} else if (mode === 'claude') {
+  console.log(JSON.stringify({ type: 'assistant', session_id: 'mock_claude_ses', message: { content: [{ type: 'text', text: summary }] } }));
+} else if (mode === 'gemini') {
+  console.log(JSON.stringify({ type: 'init', session_id: 'mock_gemini_ses', model: 'test-model' }));
+  console.log(JSON.stringify({ type: 'message', role: 'assistant', content: summary, delta: true }));
+} else if (mode === 'opencode') {
+  console.log(JSON.stringify({ type: 'step_start', sessionID: 'mock_opencode_ses', part: { type: 'step-start' } }));
+  console.log(JSON.stringify({ type: 'text', part: { text: summary } }));
+  console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 80, output: 20 }, cost: 0.001 } }));
+} else if (mode === 'generic') {
+  console.log(JSON.stringify({ type: 'final', session_id: 'mock_generic_ses', text: summary, usage: { used: 60, totalTokens: 60, inputTokens: 45, outputTokens: 15 } }));
+}
+`;
+
+async function writeOpenCodeDialectMock(dir: string): Promise<string> {
+  const scriptPath = path.join(dir, 'mock-opencode-dialect.mjs');
+  await writeFile(
+    scriptPath,
+    `
+const args = process.argv.slice(2);
+const prompt = args[args.length - 1];
+if (prompt === 'FAIL') {
+  console.log(JSON.stringify({ type: 'step_start', sessionID: 'oc_err_1', part: { type: 'step-start' } }));
+  console.log(JSON.stringify({ type: 'error', error: { message: 'OpenCode provider rate limited' } }));
+  process.exit(0);
+}
+const sessionIdx = args.indexOf('--session');
+const sid = sessionIdx >= 0 ? args[sessionIdx + 1] : 'oc_ses_1';
+console.log(JSON.stringify({ type: 'step_start', sessionID: sid, part: { type: 'step-start' } }));
+console.log(JSON.stringify({ type: 'reasoning', part: { text: 'Inspecting files' } }));
+console.log(JSON.stringify({ type: 'tool_use', part: { callID: 'call_ok', tool: 'read', state: { status: 'in_progress', input: { path: 'a.ts' } } } }));
+console.log(JSON.stringify({ type: 'tool_use', part: { callID: 'call_ok', tool: 'read', state: { status: 'completed', input: { path: 'a.ts' }, output: 'file contents' } } }));
+console.log(JSON.stringify({ type: 'tool_use', part: { callID: 'call_err', tool: 'bash', state: { status: 'in_progress', input: { command: 'false' } } } }));
+console.log(JSON.stringify({ type: 'tool_use', part: { callID: 'call_err', tool: 'bash', state: { status: 'error', error: { message: 'exit 1' } } } }));
+console.log(JSON.stringify({ type: 'text', part: { text: 'OPENCODE:' + args.join('|') } }));
+console.log(JSON.stringify({ type: 'text', part: { text: ' PROMPT:' + prompt } }));
+console.log(JSON.stringify({
+  type: 'step_finish',
+  part: {
+    tokens: { input: 400, output: 60, reasoning: 15, cache: { read: 100, write: 20 } },
+    cost: 0.0042
+  }
+}));
+`,
+    'utf8',
+  );
+  return scriptPath;
 }
 
 afterEach(async () => {
@@ -757,4 +1365,221 @@ console.log(JSON.stringify({
     expect(customGemini?.cliOptions?.outputFormat).toBe('text');
     expect(customGemini?.cliOptions?.argsTemplate).toEqual(['-p', '{{prompt}}', '--yolo']);
   });
+
+  it('supports OpenCode --format json NDJSON dialect with tools, reasoning, usage, cost, resume, and errors', async () => {
+    const dir = await makeTempDir();
+    const scriptPath = await writeOpenCodeDialectMock(dir);
+    const preset = getPreset('opencode-cli');
+    const adapter = new CliAdapter({
+      ...preset,
+      command: process.execPath,
+      args: [scriptPath],
+    });
+
+    const toolCalls: ToolActivity[] = [];
+    const toolResults: Array<{ id: string; status: string; preview?: string }> = [];
+    const usageEvents: UsageInfo[] = [];
+    const res1 = await adapter.runTurn(
+      { cwd: dir, prompt: 'check repo', model: 'opencode/gpt-5', permission: 'read-only' },
+      {
+        onToolCall: (t) => toolCalls.push(t),
+        onToolResult: (id, status, preview) => toolResults.push({ id, status, preview }),
+        onUsage: (u) => usageEvents.push(u),
+        onPermissionRequest: async () => 'allow',
+      },
+    );
+
+    expect(res1.sessionId).toBe('oc_ses_1');
+    expect(res1.thoughtSummary).toBe('Inspecting files');
+    expect(res1.outputText).toBe(
+      'OPENCODE:run|--format|json|--model|opencode/gpt-5|check repo PROMPT:check repo',
+    );
+    expect(toolCalls.map((t) => t.title)).toEqual(['read', 'bash']);
+    expect(toolCalls.map((t) => t.rawInput)).toEqual([
+      { path: 'a.ts' },
+      { command: 'false' },
+    ]);
+    expect(toolResults).toEqual([
+      { id: 'call_ok', status: 'completed', preview: 'file contents' },
+      { id: 'call_err', status: 'failed', preview: 'exit 1' },
+    ]);
+    const expectedUsage: UsageInfo = {
+      used: 595,
+      size: 0,
+      totalTokens: 595,
+      inputTokens: 400,
+      outputTokens: 60,
+      cachedInputTokens: 100,
+      cachedWriteTokens: 20,
+      thoughtTokens: 15,
+      cost: { amount: 0.0042, currency: 'USD' },
+    };
+    expect(res1.usage).toEqual(expectedUsage);
+    expect(usageEvents.at(-1)).toEqual(expectedUsage);
+
+    const res2 = await adapter.runTurn(
+      {
+        cwd: dir,
+        prompt: 'check repo',
+        model: 'opencode/gpt-5',
+        sessionId: 'oc_ses_1',
+        permission: 'read-only',
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(res2.sessionId).toBe('oc_ses_1');
+    expect(res2.outputText).toContain(
+      'OPENCODE:run|--format|json|--session|oc_ses_1|--model|opencode/gpt-5|check repo',
+    );
+
+    await expect(
+      adapter.runTurn(
+        { cwd: dir, prompt: 'FAIL', model: 'opencode/gpt-5', permission: 'read-only' },
+        { onPermissionRequest: async () => 'allow' },
+      ),
+    ).rejects.toThrow('OpenCode provider rate limited');
+  });
+
+  it('auto-routes OpenCode NDJSON events when ndjsonDialect is generic', async () => {
+    const dir = await makeTempDir();
+    const scriptPath = await writeOpenCodeDialectMock(dir);
+    const preset = getPreset('opencode-cli');
+    const adapter = new CliAdapter({
+      ...preset,
+      command: process.execPath,
+      args: [scriptPath],
+      cliOptions: {
+        ...preset.cliOptions!,
+        ndjsonDialect: 'generic',
+      },
+    });
+
+    const toolCalls: ToolActivity[] = [];
+    const toolResults: Array<{ id: string; status: string; preview?: string }> = [];
+    const res = await adapter.runTurn(
+      { cwd: dir, prompt: 'check repo', model: 'opencode/gpt-5', permission: 'read-only' },
+      {
+        onToolCall: (t) => toolCalls.push(t),
+        onToolResult: (id, status, preview) => toolResults.push({ id, status, preview }),
+        onPermissionRequest: async () => 'allow',
+      },
+    );
+
+    expect(res.sessionId).toBe('oc_ses_1');
+    expect(res.thoughtSummary).toBe('Inspecting files');
+    expect(res.outputText).toBe(
+      'OPENCODE:run|--format|json|--model|opencode/gpt-5|check repo PROMPT:check repo',
+    );
+    expect(toolCalls.map((t) => t.title)).toEqual(['read', 'bash']);
+    expect(toolResults).toEqual([
+      { id: 'call_ok', status: 'completed', preview: 'file contents' },
+      { id: 'call_err', status: 'failed', preview: 'exit 1' },
+    ]);
+    expect(res.usage).toEqual({
+      used: 595,
+      size: 0,
+      totalTokens: 595,
+      inputTokens: 400,
+      outputTokens: 60,
+      cachedInputTokens: 100,
+      cachedWriteTokens: 20,
+      thoughtTokens: 15,
+      cost: { amount: 0.0042, currency: 'USD' },
+    });
+  });
+
+  it('registers all 14 new CLI presets with descriptions and default enabled states', () => {
+    const standalone = ['amp-cli', 'aider-cli', 'continue-cli', 'crush-cli', 'trae-cli'];
+    const headlessFallbacks = [
+      'opencode-cli',
+      'qwen-cli',
+      'kimi-cli',
+      'cursor-cli',
+      'copilot-cli',
+      'codebuddy-cli',
+      'qoder-cli-headless',
+      'droid-cli',
+      'openhands-cli',
+    ];
+    expect([...standalone, ...headlessFallbacks]).toHaveLength(14);
+    expect(NEW_CLI_PRESET_CASES.map((c) => c.id).sort()).toEqual(
+      [...standalone, ...headlessFallbacks].sort(),
+    );
+
+    for (const id of [...standalone, ...headlessFallbacks]) {
+      const preset = getPreset(id);
+      expect(preset.protocol, id).toBe('cli');
+      expect(preset.builtin, id).toBe(true);
+      expect(preset.description, id).toBeTruthy();
+      expect(preset.cliOptions, id).toBeDefined();
+      expect(preset.enabled, id).toBe(standalone.includes(id));
+    }
+  });
+
+  it.each(NEW_CLI_PRESET_CASES)(
+    'renders args, maps permissions, resumes sessions, and executes mock subprocess for $id',
+    async (testCase) => {
+      const dir = await makeTempDir();
+      const scriptPath = path.join(dir, 'mock-new-cli.mjs');
+      await writeFile(scriptPath, NEW_CLI_MOCK_SCRIPT, 'utf8');
+
+      const preset = getPreset(testCase.id);
+      expect(preset.cliOptions?.promptVia).toBe(testCase.promptVia);
+      const adapter = new CliAdapter({
+        ...preset,
+        command: process.execPath,
+        args: [scriptPath],
+        env: { ...(preset.env ?? {}), MOCK_OUTPUT: testCase.outputMode },
+      });
+
+      const absCwd = path.resolve(dir);
+      const expectedByTier = testCase.expectedArgs(absCwd);
+      const resumeTier = testCase.resumeTier ?? 'workspace-write';
+
+      for (const tier of [
+        'read-only',
+        'workspace-write',
+        'workspace-exec',
+        'full-access',
+      ] as const) {
+        const res = await adapter.runTurn(
+          { cwd: dir, prompt: NEW_CLI_PROMPT, model: NEW_CLI_MODEL, permission: tier },
+          { onPermissionRequest: async () => 'allow' },
+        );
+        const expected = expectedByTier[tier];
+        const expectedText =
+          testCase.promptVia === 'stdin'
+            ? `ARGS:${expected.join('|')} STDIN:${NEW_CLI_PROMPT}`
+            : `ARGS:${expected.join('|')}`;
+        expect(res.outputText, `${testCase.id} ${tier}`).toBe(expectedText);
+        if (testCase.mockSessionId) {
+          expect(res.sessionId, `${testCase.id} ${tier}`).toBe(testCase.mockSessionId);
+        } else {
+          expect(res.sessionId, `${testCase.id} ${tier}`).toMatch(/^cli-/);
+        }
+      }
+
+      const resumeExpected = testCase.resumeArgs
+        ? testCase.resumeArgs(absCwd)
+        : expectedByTier[resumeTier];
+      const resumeRes = await adapter.runTurn(
+        {
+          cwd: dir,
+          prompt: NEW_CLI_PROMPT,
+          model: NEW_CLI_MODEL,
+          permission: resumeTier,
+          sessionId: NEW_CLI_RESUME_SID,
+        },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      const resumeText =
+        testCase.promptVia === 'stdin'
+          ? `ARGS:${resumeExpected.join('|')} STDIN:${NEW_CLI_PROMPT}`
+          : `ARGS:${resumeExpected.join('|')}`;
+      expect(resumeRes.outputText, `${testCase.id} resume`).toBe(resumeText);
+      if (!testCase.resumeArgs && !testCase.mockSessionId) {
+        expect(resumeRes.sessionId, `${testCase.id} resume`).toBe(NEW_CLI_RESUME_SID);
+      }
+    },
+  );
 });
