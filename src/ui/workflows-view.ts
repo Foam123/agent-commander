@@ -1,10 +1,14 @@
 import type {
+  AgentConfig,
+  AgentRuntimeInfo,
   CostInfo,
   DashboardState,
   FallbackTarget,
   PendingApproval,
+  PermissionTier,
   SchedulingSnapshot,
   TaskRecord,
+  TaskStatus,
   WorkflowNode,
   WorkflowNodeStatus,
   WorkflowPattern,
@@ -57,6 +61,9 @@ const QUEUE_REASON_LABELS: Record<NonNullable<TaskRecord['queueReason']>, string
 export interface WorkflowsViewOptions {
   busyAction: boolean;
   selectedNode?: { workflowId: string; nodeId: string } | undefined;
+  expandedWorkflowIds?: ReadonlySet<string>;
+  collapsedWorkflowIds?: ReadonlySet<string>;
+  confirmDeleteWorkflowId?: string | undefined;
 }
 
 function escapeHtml(text: string): string {
@@ -236,6 +243,65 @@ function isActiveWorkflowStatus(status: WorkflowStatus): boolean {
   );
 }
 
+const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+]);
+const TERMINAL_WORKFLOW_STATUSES: ReadonlySet<WorkflowStatus> = new Set([
+  'completed',
+  'partial_failed',
+  'failed',
+  'cancelled',
+]);
+
+export function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return TERMINAL_TASK_STATUSES.has(status);
+}
+
+export function isTerminalWorkflowStatus(status: WorkflowStatus): boolean {
+  return TERMINAL_WORKFLOW_STATUSES.has(status);
+}
+
+export function taskHasActiveWorktree(task: TaskRecord): boolean {
+  return (
+    Boolean(task.worktree) && (task.worktreeState === 'active' || task.worktreeState === 'conflict')
+  );
+}
+
+function nodeHasActiveWorktree(node: WorkflowNode): boolean {
+  return (
+    Boolean(node.worktree) && (node.worktreeState === 'active' || node.worktreeState === 'conflict')
+  );
+}
+
+export function workflowHasUnmergedWorktrees(workflow: WorkflowRecord): boolean {
+  if (workflow.stagingWorktree) return true;
+  return workflow.nodes.some(
+    (node) =>
+      Boolean(node.worktree) &&
+      node.worktreeState !== 'merged' &&
+      node.worktreeState !== 'discarded',
+  );
+}
+
+export function isAttentionTask(task: TaskRecord): boolean {
+  return (
+    task.status === 'running' ||
+    task.status === 'queued' ||
+    task.status === 'waiting_approval' ||
+    taskHasActiveWorktree(task)
+  );
+}
+
+export function isAttentionWorkflow(workflow: WorkflowRecord): boolean {
+  return (
+    isActiveWorkflowStatus(workflow.status) ||
+    workflow.nodes.some(nodeHasActiveWorktree) ||
+    Boolean(workflow.stagingWorktree)
+  );
+}
+
 function readMetaString(meta: Record<string, unknown> | undefined, key: string): string | undefined {
   const value = meta?.[key];
   return typeof value === 'string' ? value : undefined;
@@ -303,12 +369,33 @@ export function renderBatchApprovalBar(
   `;
 }
 
-export function renderSchedulingBar(
+export type BoardFilter = 'all' | 'active' | 'history';
+
+export interface BoardToolbarOptions {
+  filter: BoardFilter;
+  activeCount: number;
+  historyCount: number;
+  totalCount: number;
+  workflowTaskCount: number;
+  showAllWorkflowTasks: boolean;
+  scheduling?: SchedulingSnapshot;
+  agents?: ReadonlyArray<{ id: string; name: string }>;
+  busyAction: boolean;
+  cleanupBarOpen: boolean;
+}
+
+export function renderBoardSchedulingChip(
   scheduling: SchedulingSnapshot | undefined,
-  busyAction: boolean,
   agents?: ReadonlyArray<{ id: string; name: string }>,
 ): string {
   if (!scheduling) return '';
+  const limit = scheduling.maxConcurrentTasks;
+  const idle = scheduling.runningGlobal === 0 && scheduling.queuedCount === 0;
+  const rpmHint = `RPM 退避: ${scheduling.rpmBackoffEnabled ? '开' : '关'}`;
+  if (idle) {
+    return `<div class="ac-board-sched ac-board-sched--idle" title="${escapeHtml(rpmHint)}"><span class="ac-sched-idle-text">调度池 空闲 ${scheduling.runningGlobal}/${limit}</span></div>`;
+  }
+
   const agentIds = new Set<string>([
     ...Object.keys(scheduling.runningByAgent),
     ...Object.keys(scheduling.queuedByAgent),
@@ -320,32 +407,60 @@ export function renderSchedulingBar(
       const queued = scheduling.queuedByAgent[agentId] ?? 0;
       if (running <= 0 && queued <= 0) return '';
       const name = agents?.find((agent) => agent.id === agentId)?.name ?? agentId;
-      const limit = scheduling.perAgentMaxConcurrency[agentId];
-      const runningText = limit !== undefined ? `运行 ${running}/${limit}` : `运行 ${running}`;
+      const agentLimit = scheduling.perAgentMaxConcurrency[agentId];
+      const runningText = agentLimit !== undefined ? `运行 ${running}/${agentLimit}` : `运行 ${running}`;
       const queuedText = queued > 0 ? ` · 排队 ${queued}` : '';
       return `<span class="ac-sched-agent-pill" title="${escapeHtml(`Agent ${name} (${agentId})`)}"><span class="ac-mono">${escapeHtml(name)}</span> ${escapeHtml(`${runningText}${queuedText}`)}</span>`;
     })
     .filter(Boolean)
     .join('');
 
-  const queuedBadge =
-    scheduling.queuedCount > 0
-      ? ` <span class="ac-badge ac-badge--warn">${scheduling.queuedCount}</span>`
-      : '';
-
   return `
-    <section class="ac-sched-bar" aria-label="调度队列状态">
-      <div class="ac-sched-stats">
-        <span class="ac-badge ac-badge--info">调度池</span>
-        <span class="ac-sched-chip">运行中 ${scheduling.runningGlobal} / ${scheduling.maxConcurrentTasks}</span>
-        <span class="ac-sched-chip ${scheduling.queuedCount > 0 ? 'ac-sched-chip--warn' : ''}">排队中 ${scheduling.queuedCount}${queuedBadge}</span>
-        <span class="ac-sched-chip ${scheduling.rpmBackoffEnabled ? 'ac-sched-chip--ok' : 'ac-sched-chip--muted'}">RPM 退避: ${scheduling.rpmBackoffEnabled ? '开' : '关'}</span>
-        ${agentPills ? `<span class="ac-sched-agents">${agentPills}</span>` : ''}
-      </div>
+    <div class="ac-board-sched ac-board-sched--busy" title="${escapeHtml(rpmHint)}">
+      <span class="ac-sched-run">运行 ${scheduling.runningGlobal}/${limit}</span>
+      ${scheduling.queuedCount > 0 ? `<span class="ac-sched-queue">排队 ${scheduling.queuedCount}</span>` : ''}
+      ${agentPills ? `<span class="ac-sched-agents">${agentPills}</span>` : ''}
+    </div>
+  `;
+}
+
+export function renderCleanupBar(busyAction: boolean): string {
+  const disabled = busyAction ? 'disabled' : '';
+  return `
+    <div class="ac-cleanup-bar" aria-label="历史清理与维护">
+      <span class="ac-cleanup-hint">清理已结束的工作流与任务记录；含未合并 Worktree 的条目会自动跳过。</span>
       <div class="ac-control-group">
-        <button class="ac-btn ac-btn--sm" data-action="prune-orphan-worktrees" ${busyAction ? 'disabled' : ''}>清理孤儿 Worktree</button>
+        <button class="ac-btn ac-btn--sm" data-action="clear-history" data-scope="all" ${disabled}>清理已结束历史</button>
+        <button class="ac-btn ac-btn--sm" data-action="clear-history" data-scope="failed" ${disabled}>仅清理失败/取消</button>
+        <button class="ac-btn ac-btn--sm" data-action="prune-orphan-worktrees" ${disabled}>清理孤儿 Worktree</button>
+        <button class="ac-btn ac-btn--sm" data-action="toggle-cleanup-bar" ${disabled}>收起</button>
       </div>
-    </section>
+    </div>
+  `;
+}
+
+export function renderBoardToolbar(options: BoardToolbarOptions): string {
+  const disabled = options.busyAction ? 'disabled' : '';
+  const filterButton = (value: BoardFilter, label: string, count: number): string =>
+    `<button class="ac-seg-btn ${options.filter === value ? 'is-active' : ''}" data-action="set-board-filter" data-filter="${value}" ${disabled}>${label}<span class="ac-seg-count">${count}</span></button>`;
+  const childToggle =
+    options.workflowTaskCount > 0
+      ? `<button class="ac-chip-toggle ${options.showAllWorkflowTasks ? 'is-active' : ''}" data-action="toggle-workflow-tasks" aria-pressed="${options.showAllWorkflowTasks ? 'true' : 'false'}" title="显示或隐藏工作流节点派生的子任务" ${disabled}>含子任务 (${options.workflowTaskCount})</button>`
+      : '';
+  return `
+    <div class="ac-board-toolbar">
+      <div class="ac-segmented ac-board-filter" role="group" aria-label="看板筛选">
+        ${filterButton('all', '全部', options.totalCount)}
+        ${filterButton('active', '活跃', options.activeCount)}
+        ${filterButton('history', '历史', options.historyCount)}
+      </div>
+      ${renderBoardSchedulingChip(options.scheduling, options.agents)}
+      <div class="ac-board-actions">
+        ${childToggle}
+        <button class="ac-btn ac-btn--sm ac-board-cleanup-toggle ${options.cleanupBarOpen ? 'is-active' : ''}" data-action="toggle-cleanup-bar" aria-expanded="${options.cleanupBarOpen ? 'true' : 'false'}" ${disabled}>清理</button>
+      </div>
+    </div>
+    ${options.cleanupBarOpen ? renderCleanupBar(options.busyAction) : ''}
   `;
 }
 
@@ -886,12 +1001,44 @@ function renderConflictAndMergeBar(workflow: WorkflowRecord, busyAction: boolean
   return `<div class="ac-wf-merge-bar">${matrixHtml}${actionHtml}</div>`;
 }
 
+function renderWorkflowDeleteButton(
+  workflow: WorkflowRecord,
+  options: WorkflowsViewOptions,
+): string {
+  if (!isTerminalWorkflowStatus(workflow.status)) return '';
+  const workflowId = escapeHtml(workflow.workflowId);
+  const disabled = options.busyAction ? 'disabled' : '';
+  return `<button class="ac-btn ac-btn--sm ac-btn--ghost-danger ac-wf-delete" data-action="delete-workflow" data-wf-id="${workflowId}" ${disabled}>删除</button>`;
+}
+
+function renderWorkflowDeleteConfirm(
+  workflow: WorkflowRecord,
+  options: WorkflowsViewOptions,
+): string {
+  if (!isTerminalWorkflowStatus(workflow.status)) return '';
+  if (options.confirmDeleteWorkflowId !== workflow.workflowId) return '';
+  const workflowId = escapeHtml(workflow.workflowId);
+  const disabled = options.busyAction ? 'disabled' : '';
+  return `
+    <div class="ac-inline-confirm">
+      <span class="ac-muted">该工作流含有未合并的 Worktree，删除将同时丢弃节点 Worktree 与子任务。</span>
+      <button class="ac-btn ac-btn--danger ac-btn--sm" data-action="confirm-delete-workflow" data-wf-id="${workflowId}" ${disabled}>删除并丢弃 Worktree</button>
+      <button class="ac-btn ac-btn--sm" data-action="cancel-delete-confirm" ${disabled}>取消</button>
+    </div>
+  `;
+}
+
 function renderWorkflowCard(
   workflow: WorkflowRecord,
   taskById: ReadonlyMap<string, TaskRecord>,
   now: number,
   options: WorkflowsViewOptions,
 ): string {
+  const workflowId = escapeHtml(workflow.workflowId);
+  const attention = isAttentionWorkflow(workflow);
+  const expanded = attention
+    ? !options.collapsedWorkflowIds?.has(workflow.workflowId)
+    : Boolean(options.expandedWorkflowIds?.has(workflow.workflowId));
   const totalNodes = workflow.nodes.length;
   const completedNodes = workflow.nodes.filter((node) => node.status === 'completed').length;
   const liveWorkflow = isLiveWorkflowStatus(workflow.status);
@@ -914,23 +1061,36 @@ function renderWorkflowCard(
   const patternLabel = PATTERN_LABELS[workflow.pattern];
   const statusLabel = WORKFLOW_STATUS_LABELS[workflow.status];
   const budgetWarning = workflow.budgetExceededReason
-    ? `<span class="ac-badge ac-badge--warn" style="margin-left:4px;" title="${escapeHtml(workflow.budgetExceededReason)}">预算超限: ${escapeHtml(truncateVisual(workflow.budgetExceededReason, 30))}</span>`
+    ? `<span class="ac-badge ac-badge--warn" title="${escapeHtml(workflow.budgetExceededReason)}">预算超限: ${escapeHtml(truncateVisual(workflow.budgetExceededReason, 30))}</span>`
     : '';
+  const chevron = expanded ? '▾' : '▸';
+  const summaryRow = `
+    <div class="ac-wf-summary-row">
+      <button class="ac-wf-summary" type="button" data-action="toggle-wf-expand" data-wf-id="${workflowId}" aria-expanded="${expanded ? 'true' : 'false'}" title="${expanded ? '点击折叠工作流' : '点击展开工作流'}">
+        <span class="ac-chevron" aria-hidden="true">${chevron}</span>
+        <span class="ac-badge ac-badge--info">${escapeHtml(patternLabel)}</span>
+        <span class="${workflowStatusBadgeClass(workflow.status)}">${escapeHtml(statusLabel)}</span>
+        <strong class="ac-card-title ac-wf-name">${escapeHtml(workflow.name || workflow.workflowId)}</strong>
+        ${expanded ? `<span class="ac-muted ac-mono ac-wf-id">${workflowId}</span>` : ''}
+        ${budgetWarning}
+        <span class="ac-wf-summary-meta ac-muted ac-mono">节点 ${completedNodes}/${totalNodes} · ${elapsedHtml}</span>
+      </button>
+      ${renderWorkflowDeleteButton(workflow, options)}
+    </div>
+    ${renderWorkflowDeleteConfirm(workflow, options)}
+  `;
+
+  if (!expanded) {
+    return `
+      <article class="ac-card ac-wf-card ac-wf-card--compact" data-key="wf:${workflowId}" data-wf-id="${workflowId}">
+        ${summaryRow}
+      </article>
+    `;
+  }
 
   return `
-    <article class="ac-card ac-wf-card" data-key="wf:${escapeHtml(workflow.workflowId)}" data-wf-id="${escapeHtml(workflow.workflowId)}">
-      <div class="ac-card-row">
-        <div>
-          <span class="ac-badge ac-badge--info">${escapeHtml(patternLabel)}</span>
-          <span class="${workflowStatusBadgeClass(workflow.status)}" style="margin-left:4px;">${escapeHtml(statusLabel)}</span>
-          <strong class="ac-card-title" style="margin-left:6px;">${escapeHtml(workflow.name || workflow.workflowId)}</strong>
-          <span class="ac-muted ac-mono" style="margin-left:6px;">${escapeHtml(workflow.workflowId)}</span>
-          ${budgetWarning}
-        </div>
-        <div class="ac-muted ac-mono">
-          节点 ${completedNodes} / ${totalNodes} · 耗时 ${elapsedHtml}
-        </div>
-      </div>
+    <article class="ac-card ac-wf-card" data-key="wf:${workflowId}" data-wf-id="${workflowId}">
+      ${summaryRow}
       <div class="ac-muted ac-mono">
         cwd: ${escapeHtml(workflow.cwd)} · onNodeError: ${escapeHtml(workflow.onNodeError)}
       </div>
@@ -950,7 +1110,7 @@ function renderWorkflowCard(
   `;
 }
 
-export function renderWorkflowsSection(
+export function renderWorkflowCards(
   workflows: WorkflowRecord[],
   tasks: TaskRecord[],
   now: number,
@@ -958,9 +1118,19 @@ export function renderWorkflowsSection(
 ): string {
   if (workflows.length === 0) return '';
   const taskById = new Map(tasks.map((task) => [task.taskId, task]));
-  const cards = workflows
+  return workflows
     .map((workflow) => renderWorkflowCard(workflow, taskById, now, options))
     .join('');
+}
+
+export function renderWorkflowsSection(
+  workflows: WorkflowRecord[],
+  tasks: TaskRecord[],
+  now: number,
+  options: WorkflowsViewOptions,
+): string {
+  if (workflows.length === 0) return '';
+  const cards = renderWorkflowCards(workflows, tasks, now, options);
   return `
     <section class="ac-wf-section">
       <div class="ac-card-row">
@@ -968,7 +1138,7 @@ export function renderWorkflowsSection(
           <strong>多任务编排工作流</strong>
           <span class="ac-muted" style="margin-left:6px;">${workflows.length} 个</span>
         </div>
-        <span class="ac-muted">点击 DAG 节点可查看详情、重试或处理门禁</span>
+        <span class="ac-muted">点击卡片展开/折叠；点击 DAG 节点查看详情、重试或处理门禁</span>
       </div>
       <div class="ac-list">${cards}</div>
     </section>
@@ -1032,25 +1202,597 @@ export function renderTaskBadges(task: TaskRecord): string {
   return badges.join('');
 }
 
-export function renderTaskFilterToggle(input: {
-  workflowCount: number;
-  workflowTaskCount: number;
-  visibleTaskCount: number;
-  totalTaskCount: number;
-  showAllTasks: boolean;
+const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
+  queued: '排队中',
+  running: '运行中',
+  waiting_approval: '待审批',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+function taskStatusBadgeClass(status: string): string {
+  if (status === 'completed' || status === 'merged') return 'ac-badge ac-badge--ok';
+  if (status === 'waiting_approval' || status === 'conflict') return 'ac-badge ac-badge--warn';
+  if (status === 'failed' || status === 'cancelled' || status === 'discarded') {
+    return 'ac-badge ac-badge--danger';
+  }
+  return 'ac-badge ac-badge--info';
+}
+
+function taskWorktreeBadge(task: TaskRecord): string {
+  if (!task.worktree) return '';
+  const state = task.worktreeState ?? 'active';
+  const label =
+    state === 'merged'
+      ? '已合并'
+      : state === 'discarded'
+        ? '已丢弃'
+        : state === 'conflict'
+          ? '合并冲突'
+          : 'Worktree 待合并';
+  const cls =
+    state === 'merged'
+      ? 'ac-badge ac-badge--ok'
+      : state === 'discarded'
+        ? 'ac-badge'
+        : state === 'conflict'
+          ? 'ac-badge ac-badge--warn'
+          : 'ac-badge ac-badge--info';
+  return `<span class="${cls}" title="${escapeHtml(`Worktree: ${state}`)}">${escapeHtml(label)}</span>`;
+}
+
+function renderTaskMetricsBar(task: TaskRecord): string {
+  const usage = task.usage;
+  const metrics = task.metrics;
+  if (!usage && !metrics) return '';
+
+  const pills: string[] = [];
+  if (usage) {
+    const totalTokens = usage.totalTokens ?? usage.used;
+    const breakdown: string[] = [];
+    if (usage.inputTokens !== undefined) {
+      breakdown.push(`↑ ${formatCompactNumber(usage.inputTokens)} in`);
+    }
+    if (usage.outputTokens !== undefined) {
+      breakdown.push(`↓ ${formatCompactNumber(usage.outputTokens)} out`);
+    }
+    if (usage.cachedInputTokens !== undefined) {
+      breakdown.push(`⚡ ${formatCompactNumber(usage.cachedInputTokens)} cache`);
+    }
+    if (usage.thoughtTokens !== undefined) {
+      breakdown.push(`💭 ${formatCompactNumber(usage.thoughtTokens)} thought`);
+    }
+    pills.push(
+      `<span class="ac-metric-pill ac-metric-pill--strong">${escapeHtml(formatCompactNumber(totalTokens))} tok</span>`,
+    );
+    if (breakdown.length > 0) {
+      pills.push(
+        `<span class="ac-metric-pill ac-metric-pill--muted">${escapeHtml(breakdown.join(' · '))}</span>`,
+      );
+    }
+    if (usage.size > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((usage.used / usage.size) * 100)));
+      const fillClass =
+        pct >= 100
+          ? 'ac-ctx-fill ac-ctx-fill--danger'
+          : pct >= 80
+            ? 'ac-ctx-fill ac-ctx-fill--warn'
+            : 'ac-ctx-fill';
+      pills.push(
+        `<span class="ac-metric-pill ac-ctx" title="上下文占用"><span>Ctx ${pct}% (${escapeHtml(formatCompactNumber(usage.used))}/${escapeHtml(formatCompactNumber(usage.size))})</span><span class="ac-ctx-bar"><span class="${fillClass}" style="width:${pct}%"></span></span></span>`,
+      );
+    }
+    if (usage.cost) {
+      pills.push(
+        `<span class="ac-metric-pill ac-metric-cost">${escapeHtml(formatCostText(usage.cost))}</span>`,
+      );
+    }
+  }
+
+  if (metrics) {
+    if (metrics.outputTokensPerSec !== undefined) {
+      pills.push(
+        `<span class="ac-metric-pill">${escapeHtml(`${metrics.outputTokensPerSec.toFixed(1)} tok/s`)}</span>`,
+      );
+    } else if (metrics.charsPerSec !== undefined) {
+      pills.push(
+        `<span class="ac-metric-pill">${escapeHtml(`${metrics.charsPerSec.toFixed(1)} chars/s`)}</span>`,
+      );
+    }
+    if (metrics.ttftMs !== undefined) {
+      pills.push(
+        `<span class="ac-metric-pill">${escapeHtml(`TTFT ${(metrics.ttftMs / 1000).toFixed(1)}s`)}</span>`,
+      );
+    }
+    if (metrics.approvalWaitMs >= 1000) {
+      pills.push(
+        `<span class="ac-metric-pill ac-metric-pill--warn">${escapeHtml(`审批暂停 ${(metrics.approvalWaitMs / 1000).toFixed(1)}s`)}</span>`,
+      );
+    }
+  }
+
+  return `<div class="ac-metrics-bar">${pills.join('')}</div>`;
+}
+
+export interface TaskCardOptions {
+  busyAction?: boolean;
+  expanded?: boolean;
+  confirmDelete?: boolean;
+}
+
+export function renderTaskCard(
+  task: TaskRecord,
+  now: number,
+  options: TaskCardOptions = {},
+): string {
+  const busyAction = options.busyAction ?? false;
+  const attention = isAttentionTask(task);
+  const expanded = options.expanded ?? attention;
+  const confirmDelete = options.confirmDelete ?? false;
+  const disabled = busyAction ? 'disabled' : '';
+  const taskId = escapeHtml(task.taskId);
+  const duration = formatDuration((task.completedAt ?? now) - task.createdAt);
+  const durationHtml =
+    task.completedAt === undefined
+      ? `<span data-elapsed-start="${task.createdAt}">${escapeHtml(duration)}</span>`
+      : escapeHtml(duration);
+  const outputLen = task.outputTextLength ?? task.outputText.length;
+  const canStop = task.status === 'running' || task.status === 'waiting_approval';
+  const canWorktreeAct = taskHasActiveWorktree(task) && !canStop;
+  const terminal = isTerminalTaskStatus(task.status);
+  const basePath = task.worktree?.worktreePath ?? task.effectiveCwd;
+  const changed = task.diffSummary?.changedFiles ?? [];
+  const recentTools = task.toolActivities.slice(-5);
+  const chevron = expanded ? '▾' : '▸';
+  const promptSingleLine = task.prompt.replace(/\s+/g, ' ').trim();
+  const promptPreview =
+    promptSingleLine.length > 300 ? `${promptSingleLine.slice(0, 300)}…` : promptSingleLine;
+
+  let compactUsage = '';
+  if (task.usage) {
+    const totalTokens = task.usage.totalTokens ?? task.usage.used;
+    const usageParts = [`${formatCompactNumber(totalTokens)} tok`];
+    if (task.usage.cost) usageParts.push(formatCostText(task.usage.cost));
+    compactUsage = usageParts.join(' · ');
+  }
+
+  const deleteButton = `<button class="ac-btn ac-btn--sm ac-btn--ghost-danger ac-task-delete" data-action="delete-task" data-id="${taskId}" ${disabled}>删除</button>`;
+  const confirmButtons = `
+    <button class="ac-btn ac-btn--danger ac-btn--sm" data-action="confirm-delete-task" data-id="${taskId}" ${disabled}>删除并丢弃 Worktree</button>
+    <button class="ac-btn ac-btn--sm" data-action="cancel-delete-confirm" ${disabled}>取消</button>
+  `;
+  const confirmStrip = `
+    <div class="ac-inline-confirm">
+      <span class="ac-muted">该任务含有未合并的 Worktree，删除将同时丢弃？</span>
+      ${confirmButtons}
+    </div>
+  `;
+
+  const expandedBadges = `
+    <span class="ac-badge">${escapeHtml(task.permission)}</span>
+    ${task.worktree ? taskWorktreeBadge(task) : ''}
+    ${renderTaskBadges(task)}
+  `;
+  const compactMeta = `
+    <span class="ac-task-compact-meta">
+      ${taskWorktreeBadge(task)}
+      <span class="ac-muted ac-mono">${durationHtml}</span>
+      ${compactUsage ? `<span class="ac-muted ac-mono">${escapeHtml(compactUsage)}</span>` : ''}
+    </span>
+  `;
+
+  const summaryRow = `
+    <div class="ac-task-summary-row">
+      <button class="ac-task-summary" type="button" data-action="toggle-task-expand" data-id="${taskId}" aria-expanded="${expanded ? 'true' : 'false'}" title="${expanded ? '点击折叠任务详情' : '点击展开任务详情'}">
+        <span class="ac-chevron" aria-hidden="true">${chevron}</span>
+        <span class="${taskStatusBadgeClass(task.status)}">${escapeHtml(TASK_STATUS_LABELS[task.status])}</span>
+        <strong class="ac-card-title ac-task-agent">${escapeHtml(task.agentName)}</strong>
+        ${expanded ? expandedBadges : `<span class="ac-task-prompt-line">${escapeHtml(promptPreview)}</span>`}
+        ${expanded ? `<span class="ac-task-header-meta ac-muted ac-mono">${taskId} · ${durationHtml}</span>` : compactMeta}
+      </button>
+      ${!expanded && terminal && !confirmDelete ? deleteButton : ''}
+    </div>
+    ${!expanded && confirmDelete ? confirmStrip : ''}
+  `;
+
+  if (!expanded) {
+    return `
+      <article class="ac-card ac-task-card ac-task-card--compact${attention ? ' ac-task-card--active' : ''}" data-key="task:${taskId}">
+        ${summaryRow}
+      </article>
+    `;
+  }
+
+  const actionButtons: string[] = [];
+  if (canStop) {
+    actionButtons.push(
+      `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="cancel-task" data-id="${taskId}" ${disabled}>停止任务</button>`,
+    );
+  }
+  if (task.worktree) {
+    actionButtons.push(
+      `<button class="ac-btn ac-btn--sm" data-action="view-diff" data-id="${taskId}" ${disabled}>查看 Diff</button>`,
+    );
+  }
+  if (canWorktreeAct) {
+    actionButtons.push(
+      `<button class="ac-btn ac-btn--primary ac-btn--sm" data-action="merge-task" data-id="${taskId}" ${disabled}>合并到主工作区</button>`,
+      `<button class="ac-btn ac-btn--sm" data-action="discard-task" data-id="${taskId}" ${disabled}>丢弃</button>`,
+    );
+  }
+  if (terminal) {
+    actionButtons.push(confirmDelete ? confirmButtons : deleteButton);
+  }
+
+  return `
+    <article class="ac-card ac-task-card ac-task-card--expanded${attention ? ' ac-task-card--active' : ''}" data-key="task:${taskId}">
+      ${summaryRow}
+
+      <div class="ac-task-prompt-full">${escapeHtml(task.prompt)}</div>
+
+      <div class="ac-muted ac-mono">
+        cwd: ${escapeHtml(task.effectiveCwd)}${task.model ? ` · model: ${escapeHtml(task.model)}` : ''}${task.sessionId ? ` · ses: ${escapeHtml(task.sessionId.slice(0, 12))}` : ''}
+      </div>
+
+      ${renderTaskMetricsBar(task)}
+
+      ${task.isolationFallbackReason ? `<div class="ac-muted">ⓘ ${escapeHtml(task.isolationFallbackReason)}</div>` : ''}
+
+      ${
+        recentTools.length > 0
+          ? `<div class="ac-tools-list">
+              ${recentTools
+                .map(
+                  (tool) => `
+                <div class="ac-tool-item">
+                  <span class="ac-mono">${escapeHtml(tool.title)}</span>
+                  <span class="${taskStatusBadgeClass(tool.status)}">${escapeHtml(tool.status)}</span>
+                </div>
+              `,
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      ${
+        changed.length > 0
+          ? `<div>
+              <div class="ac-label" style="margin-bottom:4px;">变更文件 (${changed.length})：</div>
+              <div class="ac-files">
+                ${changed
+                  .slice(0, 12)
+                  .map(
+                    (f) => `<button class="ac-file-chip" data-action="open-file" data-path="${escapeHtml(`${basePath.replace(/[\\/]$/, '')}/${f.path}`)}" title="打开文件">${escapeHtml(f.status[0]?.toUpperCase() ?? 'M')} ${escapeHtml(f.path)}</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${task.error ? `<pre class="ac-pre" style="color:var(--ac-danger);">${escapeHtml(task.error)}</pre>` : ''}
+
+      ${
+        task.outputText
+          ? `<details data-preserve-open data-key="task-out:${taskId}">
+              <summary class="ac-muted" style="cursor:pointer;">查看输出摘要 (${outputLen} 字符)</summary>
+              <pre class="ac-pre">${escapeHtml(task.outputText.slice(0, 4000))}</pre>
+            </details>`
+          : ''
+      }
+
+      <div class="ac-control-group ac-task-actions">
+        ${actionButtons.join('')}
+      </div>
+    </article>
+  `;
+}
+
+const PERMISSION_TIERS: ReadonlyArray<{ id: PermissionTier; label: string }> = [
+  { id: 'read-only', label: '只读' },
+  { id: 'workspace-write', label: '工作区写入' },
+  { id: 'full-access', label: '完全权限' },
+];
+
+export function permissionTierLabel(tier: PermissionTier): string {
+  return PERMISSION_TIERS.find((item) => item.id === tier)?.label ?? tier;
+}
+
+export function renderHeaderView(state: DashboardState, busyAction: boolean): string {
+  const { settings } = state;
+  const disabled = busyAction ? 'disabled' : '';
+  const commanderEnabled = settings.commanderEnabled;
+  const permissionText = `${permissionTierLabel(settings.defaultPermission)} · Worktree ${settings.autoWorktree ? '开' : '关'}`;
+  return `
+    <header class="ac-header">
+      <div class="ac-brand">
+        <span class="ac-brand-title">Agent Commander</span>
+        <button class="ac-toggle ac-commander-toggle ${commanderEnabled ? 'is-on' : 'is-off'}" data-action="toggle-commander" aria-pressed="${commanderEnabled ? 'true' : 'false'}" title="点击切换指挥模式" ${disabled}>
+          <span class="ac-dot ${commanderEnabled ? 'ac-dot--on' : ''}"></span>
+          <span>${commanderEnabled ? '指挥中' : '已暂停'}</span>
+        </button>
+      </div>
+      <div class="ac-header-actions">
+        <button class="ac-settings-pill ${settings.defaultPermission === 'full-access' ? 'ac-settings-pill--warn' : ''}" data-action="open-settings-tab" title="打开「Agent 与模型」修改运行配置" ${disabled}>${escapeHtml(permissionText)}</button>
+        <button class="ac-btn ac-btn--sm" data-action="refresh" ${disabled}>刷新</button>
+      </div>
+    </header>
+  `;
+}
+
+function renderAgentForm(options: {
+  show: boolean;
+  editing?: AgentConfig | undefined;
   busyAction: boolean;
 }): string {
-  if (input.workflowCount === 0 && input.workflowTaskCount === 0) return '';
-  const label = input.showAllTasks
-    ? `仅看独立任务（隐藏 ${input.workflowTaskCount} 个工作流子任务）`
-    : `显示全部任务（含 ${input.workflowTaskCount} 个工作流子任务）`;
+  if (!options.show) return '';
+  const editing = options.editing;
+  const busyAction = options.busyAction;
+  const isEdit = Boolean(editing);
+  const protocol = editing?.protocol ?? 'acp';
+  const fallbackCommands = editing?.fallbackCommands?.join(', ') ?? '';
+  const cliArgs = editing?.cliOptions?.argsTemplate?.join(' ') ?? '-p {{prompt}}';
+  const resumeArgs = editing?.cliOptions?.resumeArgsTemplate?.join(' ') ?? '';
+  const promptVia = editing?.cliOptions?.promptVia ?? 'arg';
+  const outputFormat = editing?.cliOptions?.outputFormat ?? 'text';
+  const ndjsonDialect = editing?.cliOptions?.ndjsonDialect ?? 'dsh';
+
   return `
-    <div class="ac-task-filter-bar">
-      <div class="ac-control-group">
-        <span class="ac-label">外部任务</span>
-        <button class="ac-btn ac-btn--sm" data-action="toggle-workflow-tasks" ${input.busyAction ? 'disabled' : ''}>${label}</button>
+    <div class="ac-card" style="border-color: var(--ac-accent);">
+      <div class="ac-card-row">
+        <strong>${isEdit ? `编辑 Agent: ${escapeHtml(editing!.id)}` : '注册自定义外部 Agent'}</strong>
+        <button class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>
       </div>
-      <span class="ac-muted">显示 ${input.visibleTaskCount} / ${input.totalTaskCount}</span>
+      <form id="agent-form" class="ac-list" style="gap:8px;">
+        <div class="ac-grid">
+          <div class="ac-field">
+            <label class="ac-label">ID (唯一标识)</label>
+            <input class="ac-input" name="id" required pattern="[a-zA-Z0-9_-]+" value="${escapeHtml(editing?.id ?? '')}" ${isEdit ? 'readonly' : ''} placeholder="例如 my-agent" />
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">显示名称</label>
+            <input class="ac-input" name="name" required value="${escapeHtml(editing?.name ?? '')}" placeholder="例如 My Coding Agent" />
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">协议类型</label>
+            <select class="ac-select" name="protocol" id="agent-form-protocol">
+              <option value="acp" ${protocol === 'acp' ? 'selected' : ''}>ACP (JSON-RPC stdio)</option>
+              <option value="cli" ${protocol === 'cli' ? 'selected' : ''}>通用 CLI 子进程</option>
+            </select>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">可执行命令</label>
+            <input class="ac-input" name="command" required value="${escapeHtml(editing?.command ?? '')}" placeholder="例如 dsh 或 claude-code-acp" />
+          </div>
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">固定启动参数 (空格分隔)</label>
+          <input class="ac-input" name="args" value="${escapeHtml(editing?.args?.join(' ') ?? '')}" placeholder="例如 --profile acp" />
+        </div>
+        <div class="ac-field">
+          <label class="ac-label">备选命令别名 (逗号或空格分隔，可选)</label>
+          <input class="ac-input" name="fallbackCommands" value="${escapeHtml(fallbackCommands)}" placeholder="例如 agent 或 qoderclicn" />
+        </div>
+        <div id="cli-extra-fields" class="ac-grid" style="${protocol === 'cli' ? '' : 'display:none;'}">
+          <div class="ac-field">
+            <label class="ac-label">CLI Prompt 传入方式</label>
+            <select class="ac-select" name="promptVia">
+              <option value="arg" ${promptVia === 'arg' ? 'selected' : ''}>命令行参数 ({{prompt}})</option>
+              <option value="stdin" ${promptVia === 'stdin' ? 'selected' : ''}>标准输入 stdin</option>
+            </select>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">CLI 输出格式</label>
+            <select class="ac-select" name="outputFormat">
+              <option value="text" ${outputFormat === 'text' ? 'selected' : ''}>纯文本 stdout</option>
+              <option value="ndjson" ${outputFormat === 'ndjson' ? 'selected' : ''}>NDJSON 事件流</option>
+            </select>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">NDJSON 方言 (输出为 NDJSON 时生效)</label>
+            <select class="ac-select" name="ndjsonDialect">
+              <option value="dsh" ${ndjsonDialect === 'dsh' ? 'selected' : ''}>DSH 默认事件流</option>
+              <option value="claude" ${ndjsonDialect === 'claude' ? 'selected' : ''}>Claude stream-json</option>
+              <option value="codex" ${ndjsonDialect === 'codex' ? 'selected' : ''}>Codex exec --json</option>
+              <option value="gemini" ${ndjsonDialect === 'gemini' ? 'selected' : ''}>Gemini stream-json</option>
+              <option value="generic" ${ndjsonDialect === 'generic' ? 'selected' : ''}>通用兼容 (generic)</option>
+            </select>
+          </div>
+          <div class="ac-field" style="grid-column: 1 / -1;">
+            <label class="ac-label">CLI 参数模板 (支持 {{prompt}} {{cwd}} {{model}} {{reasoningEffort}} {{sessionId}} {{permissionArgs}})</label>
+            <input class="ac-input" name="argsTemplate" value="${escapeHtml(cliArgs)}" />
+          </div>
+          <div class="ac-field" style="grid-column: 1 / -1;">
+            <label class="ac-label">会话恢复参数模板 (可选，留空表示不启用恢复)</label>
+            <input class="ac-input" name="resumeArgsTemplate" value="${escapeHtml(resumeArgs)}" placeholder="例如 -p --resume {{sessionId}} --output-format stream-json" />
+          </div>
+        </div>
+        <div class="ac-control-group">
+          <button type="submit" class="ac-btn ac-btn--primary" ${busyAction ? 'disabled' : ''}>保存并探测</button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+function renderGroupedModelOptions(
+  models: AgentRuntimeInfo['models'],
+  selectedModel?: string,
+): string {
+  const groups = new Map<string, AgentRuntimeInfo['models']>();
+  for (const m of models) {
+    const key = m.provider ?? '';
+    const list = groups.get(key) ?? [];
+    list.push(m);
+    groups.set(key, list);
+  }
+
+  return [...groups.entries()]
+    .map(([provider, items]) => {
+      const optionsHtml = items
+        .map(
+          (m) =>
+            `<option value="${escapeHtml(m.value)}" ${selectedModel === m.value ? 'selected' : ''}>${escapeHtml(m.name)}</option>`,
+        )
+        .join('');
+      return provider
+        ? `<optgroup label="${escapeHtml(provider)}">${optionsHtml}</optgroup>`
+        : optionsHtml;
+    })
+    .join('');
+}
+
+export interface AgentsTabViewOptions {
+  busyAction: boolean;
+  showAgentForm?: boolean;
+  editingAgentId?: string | undefined;
+}
+
+export function renderAgentsTabView(
+  state: DashboardState,
+  options: AgentsTabViewOptions,
+): string {
+  const { settings, agents } = state;
+  const busyAction = options.busyAction;
+  const disabled = busyAction ? 'disabled' : '';
+  const defaultAgent = agents.find((a) => a.id === settings.defaultAgentId);
+  const models = defaultAgent?.models ?? [];
+  const reasoningOpts = defaultAgent?.reasoningOptions ?? [];
+  const probingDefaultAgent = Boolean(defaultAgent?.probing && models.length === 0);
+  const editingAgent = options.editingAgentId
+    ? settings.agents.find((a) => a.id === options.editingAgentId)
+    : undefined;
+
+  const visibleAgents = agents.filter((a) => a.installed || !a.builtin);
+  const uninstalledBuiltins = agents.filter((a) => a.builtin && !a.installed);
+
+  const renderAgentCard = (a: AgentRuntimeInfo): string => {
+    const badgeClass = !a.installed
+      ? 'ac-badge'
+      : a.connected
+        ? 'ac-badge ac-badge--ok'
+        : 'ac-badge ac-badge--info';
+    const badgeText = !a.installed ? '未安装' : a.connected ? 'ACP 已连接' : '已就绪';
+    const providers = [...new Set(a.models.map((m) => m.provider).filter(Boolean))] as string[];
+    return `
+      <div class="ac-card ac-agent-card" data-key="agent:${escapeHtml(a.id)}">
+        <div class="ac-card-row ac-agent-head">
+          <div class="ac-agent-identity">
+            <strong>${escapeHtml(a.name)}</strong>
+            <span class="ac-badge">${escapeHtml(a.protocol.toUpperCase())}</span>
+            <span class="${badgeClass}">${badgeText}</span>
+            ${a.probing ? '<span class="ac-badge ac-badge--info ac-badge--probing">探测中…</span>' : ''}
+            ${a.models.length > 0 ? `<span class="ac-badge">${a.models.length} 模型</span>` : ''}
+            ${providers.map((p) => `<span class="ac-badge ac-badge--info">${escapeHtml(p)}</span>`).join('')}
+            ${
+              a.quotaStatus && a.quotaStatus.level !== 'ok'
+                ? `<span class="ac-badge ${a.quotaStatus.blocked ? 'ac-badge--danger' : 'ac-badge--warn'}" title="${escapeHtml(a.quotaStatus.reasons.join('; '))}">${a.quotaStatus.blocked ? '已超额阻断' : '额度预警'}</span>`
+                : ''
+            }
+          </div>
+          <div class="ac-control-group">
+            <button class="ac-btn ac-btn--sm" data-action="toggle-agent" data-id="${escapeHtml(a.id)}" ${disabled}>${a.enabled ? '已启用' : '已禁用'}</button>
+            <button class="ac-btn ac-btn--sm" data-action="edit-agent" data-id="${escapeHtml(a.id)}" ${disabled}>编辑</button>
+            ${!a.builtin ? `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="delete-agent" data-id="${escapeHtml(a.id)}" ${disabled}>删除</button>` : ''}
+          </div>
+        </div>
+        <div class="ac-muted ac-mono ac-agent-cmd">
+          cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.fallbackCommands?.length ? ` (aliases: ${escapeHtml(a.fallbackCommands.join(', '))})` : ''}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}
+        </div>
+        ${a.description ? `<div class="ac-muted">${escapeHtml(a.description)}</div>` : ''}
+        ${a.id === 'dsh' ? `<div class="ac-muted">ⓘ 自动同步 DSH Web/Desktop 的第三方 API 配置；在 DSH 新增接口后点击「刷新」即可加载。</div>` : ''}
+        ${a.id === 'qoder-desktop' ? `<div class="ac-muted">ⓘ 自动发现本机 Qoder / Qoder CN 桌面端内置 ACP 运行时；首次使用需完成 Qoder CLI 登录或配置 QODER_PERSONAL_ACCESS_TOKEN。</div>` : ''}
+        ${a.id === 'qoder-cli' ? `<div class="ac-muted">ⓘ 自动匹配系统 PATH 中的 qodercli / qoderclicn（--acp 模式）。</div>` : ''}
+        ${a.probeError ? `<div class="ac-muted" style="color:var(--ac-danger);">探测错误: ${escapeHtml(a.probeError)}</div>` : ''}
+      </div>
+    `;
+  };
+
+  return `
+    <div class="ac-list">
+      <div class="ac-card ac-runtime-config">
+        <div class="ac-card-row">
+          <strong>运行配置与默认路由</strong>
+          <button class="ac-btn ac-btn--sm" data-action="open-agent-form" ${disabled}>+ 注册外部 Agent</button>
+        </div>
+        <div class="ac-runtime-toggles">
+          <div class="ac-control-group">
+            <span class="ac-label">默认权限</span>
+            <div class="ac-segmented" role="group" aria-label="默认权限等级">
+              ${PERMISSION_TIERS.map(
+                (t) =>
+                  `<button class="ac-seg-btn ${settings.defaultPermission === t.id ? 'is-active' : ''}" data-action="set-tier" data-tier="${t.id}" ${disabled}>${t.label}</button>`,
+              ).join('')}
+            </div>
+          </div>
+          <button class="ac-toggle ${settings.autoWorktree ? 'is-on' : ''}" data-action="toggle-worktree" aria-pressed="${settings.autoWorktree ? 'true' : 'false'}" title="并行写入任务自动创建独立 Git Worktree 隔离分支" ${disabled}>
+            <span class="ac-dot ${settings.autoWorktree ? 'ac-dot--on' : ''}"></span>
+            <span>自动 Worktree 隔离</span>
+          </button>
+        </div>
+        <div class="ac-grid">
+          <div class="ac-field">
+            <label class="ac-label">默认外部 Agent</label>
+            <select class="ac-select" id="select-default-agent" ${disabled}>
+              ${agents
+                .map(
+                  (a) =>
+                    `<option value="${escapeHtml(a.id)}" ${a.id === settings.defaultAgentId ? 'selected' : ''}>${escapeHtml(a.name)}${a.installed ? '' : ' (未检测到)'}</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">默认模型 (由 ACP 实时读取)</label>
+            <select class="ac-select" id="select-default-model" ${busyAction || models.length === 0 ? 'disabled' : ''}>
+              ${probingDefaultAgent ? '<option value="">正在探测可用模型…</option>' : '<option value="">跟随目标 Agent 默认模型</option>'}
+              ${renderGroupedModelOptions(models, settings.defaultModel)}
+            </select>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">默认推理强度</label>
+            <select class="ac-select" id="select-default-reasoning" ${busyAction || reasoningOpts.length === 0 ? 'disabled' : ''}>
+              <option value="">跟随模型默认</option>
+              ${reasoningOpts
+                .map(
+                  (r) =>
+                    `<option value="${escapeHtml(r.value)}" ${settings.defaultReasoningEffort === r.value ? 'selected' : ''}>${escapeHtml(r.name)}</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      ${renderSchedulingSettingsCard(state, busyAction)}
+
+      ${renderAgentForm({
+        show: Boolean(options.showAgentForm),
+        editing: editingAgent,
+        busyAction,
+      })}
+
+      <div class="ac-agent-group">
+        <div class="ac-group-label">已检测 / 自定义 Agent (${visibleAgents.length})</div>
+        ${
+          visibleAgents.length > 0
+            ? `<div class="ac-list ac-agent-list">${visibleAgents.map(renderAgentCard).join('')}</div>`
+            : '<div class="ac-empty ac-empty--compact">未检测到可用 Agent，可在下方展开其他内置预设或注册自定义 Agent。</div>'
+        }
+        ${
+          uninstalledBuiltins.length > 0
+            ? `<details class="ac-card ac-collapsed-group" data-preserve-open data-key="uninstalled-agents">
+                <summary class="ac-collapsed-group-summary">
+                  <span class="ac-collapsed-group-title">其他内置预设 · 未检测到 (${uninstalledBuiltins.length})</span>
+                  <span class="ac-muted">展开查看未安装的预设</span>
+                </summary>
+                <div class="ac-list ac-agent-list">${uninstalledBuiltins.map(renderAgentCard).join('')}</div>
+              </details>`
+            : ''
+        }
+      </div>
     </div>
   `;
 }
@@ -1102,10 +1844,10 @@ export function renderSchedulingSettingsCard(
 
   return `
     <div class="ac-card ac-sched-settings-card">
-      <details class="ac-sched-settings" open data-preserve-open data-key="sched-settings">
+      <details class="ac-sched-settings" data-preserve-open data-key="sched-settings">
         <summary class="ac-sched-settings-summary">
           <strong>调度并发与容错配置</strong>
-          <span class="ac-muted">全局并发 · Per-Agent 并发上限 · RPM 退避 · 默认超时 · Fallback 链</span>
+          <span class="ac-muted ac-mono">并发上限 ${maxConcurrentTasks} · RPM 退避${rpmBackoffEnabled ? '开' : '关'}</span>
         </summary>
         <form id="scheduling-form" class="ac-list" style="gap:8px;">
           <input type="hidden" name="__agentIds" value="${escapeHtml(agentIds.join(','))}" />

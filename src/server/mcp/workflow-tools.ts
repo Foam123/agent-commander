@@ -241,6 +241,37 @@ export const AppMergeWorkflowInputSchema = MergeWorkflowInputSchema.extend({
   includeUsage: z.boolean().optional(),
 });
 
+export const AppDeleteWorkflowInputSchema = z.object({
+  workflowId: z.string().min(1).describe('Terminal workflow ID to delete from history.'),
+  discardWorktrees: z
+    .boolean()
+    .optional()
+    .describe('Discard active/unmerged node worktrees and any staging worktree before deleting.'),
+  deleteTasks: z
+    .boolean()
+    .optional()
+    .describe('Cascade-delete child tasks belonging to the workflow (default true).'),
+  usageRange: UsageTimeRangeInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppClearWorkflowHistoryInputSchema = z.object({
+  statuses: z
+    .array(z.enum(['completed', 'partial_failed', 'failed', 'cancelled']))
+    .optional()
+    .describe('Terminal workflow statuses eligible for removal (defaults to completed, partial_failed, failed, and cancelled).'),
+  discardWorktrees: z
+    .boolean()
+    .optional()
+    .describe('Discard active/unmerged node worktrees and staging worktrees before removing workflows.'),
+  deleteTasks: z
+    .boolean()
+    .optional()
+    .describe('Cascade-delete child tasks belonging to removed workflows (default true).'),
+  usageRange: UsageTimeRangeInputSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
 export const AppResolveApprovalsBatchInputSchema = z.object({
   approvalIds: z.array(z.string().min(1)).min(1).optional(),
   workflowId: z.string().min(1).optional(),
@@ -689,6 +720,77 @@ export function registerWorkflowMcpTools(
       return {
         content: [{ type: 'text', text: formatMergeResultText(mergeResult) }],
         structuredContent: { mergeResult, state } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_delete_workflow',
+    {
+      title: 'App Delete Workflow',
+      description:
+        'Delete a single terminal workflow from history, optionally cascading child tasks and discarding worktrees.',
+      inputSchema: AppDeleteWorkflowInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const engine = await resolveWorkflowEngine();
+      const result = await engine.deleteWorkflow(args.workflowId, {
+        ...(args.discardWorktrees !== undefined
+          ? { discardWorktrees: args.discardWorktrees }
+          : {}),
+        ...(args.deleteTasks !== undefined ? { deleteTasks: args.deleteTasks } : {}),
+      });
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Deleted workflow ${result.workflowId} (removedTasks=${result.removedTaskIds.length}, worktreesDiscarded=${result.worktreesDiscarded}).`,
+          },
+        ],
+        structuredContent: { ...result, state } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_clear_workflow_history',
+    {
+      title: 'App Clear Workflow History',
+      description:
+        'Batch-delete terminal workflow history records, optionally cascading child tasks and discarding worktrees.',
+      inputSchema: AppClearWorkflowHistoryInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const engine = await resolveWorkflowEngine();
+      const result = await engine.clearWorkflowHistory({
+        ...(args.statuses !== undefined ? { statuses: args.statuses } : {}),
+        ...(args.discardWorktrees !== undefined
+          ? { discardWorktrees: args.discardWorktrees }
+          : {}),
+        ...(args.deleteTasks !== undefined ? { deleteTasks: args.deleteTasks } : {}),
+      });
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Cleared workflow history: removed=${result.removed}, skipped=${result.skipped}, remaining=${result.remaining}.`,
+          },
+        ],
+        structuredContent: { ...result, state } as unknown as Record<string, unknown>,
       };
     },
   );

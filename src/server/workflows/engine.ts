@@ -24,7 +24,11 @@ import type {
   WorktreeInfo,
 } from '../../shared/types.js';
 import { atomicWriteJson, type ConfigStore } from '../config/store.js';
-import { detectGitContext } from '../git/worktree.js';
+import {
+  detectGitContext,
+  normalizePathForCompare,
+  removeWorktree,
+} from '../git/worktree.js';
 import type { TaskManager } from '../tasks/manager.js';
 import {
   compileBestOfNNodes,
@@ -139,6 +143,35 @@ export interface MergeWorkflowInput {
   verifyCommand?: string;
   verifyTimeoutMs?: number;
   keepStagingOnConflict?: boolean;
+}
+
+export interface DeleteWorkflowOptions {
+  discardWorktrees?: boolean;
+  deleteTasks?: boolean;
+}
+
+export interface DeleteWorkflowResult {
+  deleted: true;
+  workflowId: string;
+  removedTaskIds: string[];
+  worktreesDiscarded: boolean;
+}
+
+export type ClearableWorkflowStatus = 'completed' | 'partial_failed' | 'failed' | 'cancelled';
+
+export interface ClearWorkflowHistoryOptions {
+  statuses?: ClearableWorkflowStatus[];
+  discardWorktrees?: boolean;
+  deleteTasks?: boolean;
+}
+
+export interface ClearWorkflowHistoryResult {
+  removed: number;
+  skipped: number;
+  remaining: number;
+  removedWorkflowIds: string[];
+  skippedWorkflowIds: string[];
+  removedTaskIds: string[];
 }
 
 export type ManageWorkflowAction =
@@ -374,6 +407,26 @@ function hasUsableWorktreeOnDisk(node: WorkflowNode): boolean {
   if (!node.worktree?.worktreePath) return false;
   if (node.worktreeState === 'discarded' || node.worktreeState === 'merged') return false;
   return existsSync(node.worktree.worktreePath);
+}
+
+function isActiveWorkflowStatus(status: WorkflowStatus): boolean {
+  return (
+    status === 'running' ||
+    status === 'waiting_approval' ||
+    status === 'waiting_gate' ||
+    status === 'paused'
+  );
+}
+
+function nodeHasProtectedWorktree(node: WorkflowNode): boolean {
+  return (
+    Boolean(node.worktree) &&
+    (node.worktreeState === 'active' || node.worktreeState === 'conflict')
+  );
+}
+
+function workflowHasProtectedWorktrees(workflow: WorkflowRecord): boolean {
+  return Boolean(workflow.stagingWorktree) || workflow.nodes.some(nodeHasProtectedWorktree);
 }
 
 function collectDescendantNodeIds(
@@ -796,6 +849,65 @@ export class WorkflowEngine {
     return await this.enqueueWorkflowOp(workflowId, () =>
       this.manageWorkflowInternal(input),
     );
+  }
+
+  async deleteWorkflow(
+    workflowId: string,
+    options?: DeleteWorkflowOptions,
+  ): Promise<DeleteWorkflowResult> {
+    return await this.enqueueWorkflowOp(workflowId, () =>
+      this.deleteWorkflowInternal(workflowId, options),
+    );
+  }
+
+  async clearWorkflowHistory(
+    options?: ClearWorkflowHistoryOptions,
+  ): Promise<ClearWorkflowHistoryResult> {
+    const statuses = new Set<ClearableWorkflowStatus>(
+      options?.statuses ?? ['completed', 'partial_failed', 'failed', 'cancelled'],
+    );
+    const discardWorktrees = options?.discardWorktrees === true;
+    const removedWorkflowIds: string[] = [];
+    const skippedWorkflowIds: string[] = [];
+    const removedTaskIds: string[] = [];
+
+    const candidateIds = [...this.workflows.values()]
+      .filter(
+        (workflow) =>
+          !isActiveWorkflowStatus(workflow.status) &&
+          statuses.has(workflow.status as ClearableWorkflowStatus),
+      )
+      .map((workflow) => workflow.workflowId);
+
+    for (const workflowId of candidateIds) {
+      await this.enqueueWorkflowOp(workflowId, async () => {
+        const workflow = this.workflows.get(workflowId);
+        if (!workflow) return;
+        if (isActiveWorkflowStatus(workflow.status)) return;
+        if (!statuses.has(workflow.status as ClearableWorkflowStatus)) return;
+        if (workflowHasProtectedWorktrees(workflow) && !discardWorktrees) {
+          skippedWorkflowIds.push(workflowId);
+          return;
+        }
+        const result = await this.deleteWorkflowInternal(workflowId, {
+          ...(options?.discardWorktrees !== undefined
+            ? { discardWorktrees: options.discardWorktrees }
+            : {}),
+          ...(options?.deleteTasks !== undefined ? { deleteTasks: options.deleteTasks } : {}),
+        });
+        removedWorkflowIds.push(result.workflowId);
+        removedTaskIds.push(...result.removedTaskIds);
+      });
+    }
+
+    return {
+      removed: removedWorkflowIds.length,
+      skipped: skippedWorkflowIds.length,
+      remaining: this.workflows.size,
+      removedWorkflowIds,
+      skippedWorkflowIds,
+      removedTaskIds,
+    };
   }
 
   private enqueueWorkflowOp<T>(
@@ -2255,6 +2367,104 @@ export class WorkflowEngine {
       action,
       workflow: structuredClone(workflow),
     };
+  }
+
+  private async deleteWorkflowInternal(
+    workflowId: string,
+    options?: DeleteWorkflowOptions,
+  ): Promise<DeleteWorkflowResult> {
+    const workflow = this.workflows.get(workflowId);
+    if (!workflow) {
+      throw new Error(`Unknown workflowId: ${workflowId}`);
+    }
+    if (isActiveWorkflowStatus(workflow.status)) {
+      throw new Error(
+        `Cannot delete workflow ${workflowId} with active/paused status "${workflow.status}". Cancel or wait for it to finish first.`,
+      );
+    }
+
+    const hasProtectedWorktrees = workflowHasProtectedWorktrees(workflow);
+    let worktreesDiscarded = false;
+    if (hasProtectedWorktrees) {
+      if (options?.discardWorktrees !== true) {
+        throw new Error(
+          `Workflow ${workflowId} still has active/unmerged worktrees or a staging worktree. Merge or discard them first, or pass discardWorktrees: true to discard the worktrees and delete the workflow.`,
+        );
+      }
+      await this.cleanupWorkflowWorktrees(workflow);
+      worktreesDiscarded = true;
+    }
+
+    const removedTaskIds: string[] = [];
+    if (options?.deleteTasks !== false) {
+      const taskIds = new Set<string>();
+      for (const node of workflow.nodes) {
+        if (node.taskId) taskIds.add(node.taskId);
+        for (const taskId of node.attemptTaskIds) taskIds.add(taskId);
+      }
+      for (const taskId of taskIds) {
+        try {
+          const result = await this.taskManager.deleteTask(taskId, {
+            discardWorktree: options?.discardWorktrees === true,
+          });
+          removedTaskIds.push(result.taskId);
+        } catch {
+          // Task cascade is best-effort: tasks may already be deleted, active, or unknown.
+        }
+      }
+    }
+
+    this.workflows.delete(workflowId);
+    this.notifyWorkflowWaiters(workflowId);
+    await this.save();
+
+    return {
+      deleted: true,
+      workflowId,
+      removedTaskIds,
+      worktreesDiscarded,
+    };
+  }
+
+  private async cleanupWorkflowWorktrees(workflow: WorkflowRecord): Promise<void> {
+    const timeoutMs = this.configStore.getSettings().worktreeDefaults?.gitTimeoutMs;
+    const cleanedPaths = new Set<string>();
+    for (const node of workflow.nodes) {
+      if (!node.worktree || !nodeHasProtectedWorktree(node)) continue;
+      const normalized = normalizePathForCompare(node.worktree.worktreePath);
+      if (cleanedPaths.has(normalized)) continue;
+      cleanedPaths.add(normalized);
+
+      let discardedViaTask = false;
+      if (node.taskId && this.taskManager.getTask(node.taskId)) {
+        try {
+          await this.taskManager.discardTask(node.taskId);
+          discardedViaTask = true;
+        } catch (error) {
+          process.stderr.write(
+            `[agent-commander] Failed to discard worktree for task ${node.taskId} while deleting workflow ${workflow.workflowId}: ${errorMessage(error)}\n`,
+          );
+        }
+      }
+      if (!discardedViaTask || existsSync(node.worktree.worktreePath)) {
+        try {
+          await removeWorktree(node.worktree, { timeoutMs });
+        } catch (error) {
+          process.stderr.write(
+            `[agent-commander] Failed to remove worktree ${node.worktree.worktreePath} while deleting workflow ${workflow.workflowId}: ${errorMessage(error)}\n`,
+          );
+        }
+      }
+    }
+    if (workflow.stagingWorktree) {
+      try {
+        await removeWorktree(workflow.stagingWorktree, { timeoutMs });
+      } catch (error) {
+        process.stderr.write(
+          `[agent-commander] Failed to remove staging worktree ${workflow.stagingWorktree.worktreePath} while deleting workflow ${workflow.workflowId}: ${errorMessage(error)}\n`,
+        );
+      }
+    }
   }
 
   private collectWorkflowTaskIds(workflow: WorkflowRecord): Set<string> {

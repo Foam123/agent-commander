@@ -67,6 +67,32 @@ export interface ApprovalResolutionResult {
   task?: TaskRecord;
 }
 
+export interface DeleteTaskOptions {
+  discardWorktree?: boolean;
+}
+
+export interface DeleteTaskResult {
+  deleted: true;
+  taskId: string;
+  worktreeDiscarded: boolean;
+}
+
+export type ClearableTaskStatus = 'completed' | 'failed' | 'cancelled';
+
+export interface ClearTaskHistoryOptions {
+  statuses?: ClearableTaskStatus[];
+  discardWorktrees?: boolean;
+  excludeWorkflowTasks?: boolean;
+}
+
+export interface ClearTaskHistoryResult {
+  removed: number;
+  skipped: number;
+  remaining: number;
+  removedTaskIds: string[];
+  skippedTaskIds: string[];
+}
+
 interface LiveApprovalEntry {
   pending: PendingApproval;
   resolve: (decision: 'allow' | 'deny' | 'cancelled') => void;
@@ -1405,6 +1431,103 @@ export class TaskManager {
     this.touchState();
     await this.save();
     return structuredClone(rec);
+  }
+
+  async deleteTask(taskId: string, options?: DeleteTaskOptions): Promise<DeleteTaskResult> {
+    const runtime = this.runtimes.get(taskId);
+    if (!runtime) {
+      throw new Error(`Unknown taskId: ${taskId}`);
+    }
+    const rec = runtime.record;
+    if (rec.status === 'running' || rec.status === 'waiting_approval' || rec.status === 'queued') {
+      throw new Error(
+        `Cannot delete active task ${taskId} (status: ${rec.status}). Cancel or wait for it to finish first.`,
+      );
+    }
+
+    let worktreeDiscarded = false;
+    const hasProtectedWorktree =
+      Boolean(rec.worktree) &&
+      (rec.worktreeState === 'active' || rec.worktreeState === 'conflict');
+    if (hasProtectedWorktree) {
+      if (options?.discardWorktree !== true) {
+        throw new Error(
+          `Task ${taskId} still has an active/unmerged worktree (${rec.worktree?.worktreePath ?? 'unknown path'}, state: ${rec.worktreeState ?? 'unknown'}). Merge it first or pass discardWorktree: true to discard the worktree and delete the task.`,
+        );
+      }
+      if (rec.sessionId) {
+        try {
+          const adapter = this.registry.getAdapter(rec.agentId);
+          await adapter.closeSession(rec.sessionId);
+        } catch {
+          // Best-effort: the session may already be closed or unavailable.
+        }
+      }
+      await this.worktreeService.discardTask(rec);
+      worktreeDiscarded = true;
+    }
+
+    this.runtimes.delete(taskId);
+    this.touchState();
+    await this.save();
+    return { deleted: true, taskId, worktreeDiscarded };
+  }
+
+  async clearTaskHistory(options?: ClearTaskHistoryOptions): Promise<ClearTaskHistoryResult> {
+    const statuses = new Set<ClearableTaskStatus>(
+      options?.statuses ?? ['completed', 'failed', 'cancelled'],
+    );
+    const discardWorktrees = options?.discardWorktrees === true;
+    const excludeWorkflowTasks = options?.excludeWorkflowTasks === true;
+    const removedTaskIds: string[] = [];
+    const skippedTaskIds: string[] = [];
+
+    for (const runtime of [...this.runtimes.values()]) {
+      const rec = runtime.record;
+      if (
+        rec.status === 'running' ||
+        rec.status === 'waiting_approval' ||
+        rec.status === 'queued'
+      ) {
+        continue;
+      }
+      if (!statuses.has(rec.status as ClearableTaskStatus)) continue;
+      if (excludeWorkflowTasks && rec.workflowId !== undefined) continue;
+
+      const hasProtectedWorktree =
+        Boolean(rec.worktree) &&
+        (rec.worktreeState === 'active' || rec.worktreeState === 'conflict');
+      if (hasProtectedWorktree) {
+        if (!discardWorktrees) {
+          skippedTaskIds.push(rec.taskId);
+          continue;
+        }
+        if (rec.sessionId) {
+          try {
+            const adapter = this.registry.getAdapter(rec.agentId);
+            await adapter.closeSession(rec.sessionId);
+          } catch {
+            // Best-effort: the session may already be closed or unavailable.
+          }
+        }
+        await this.worktreeService.discardTask(rec);
+      }
+
+      this.runtimes.delete(rec.taskId);
+      removedTaskIds.push(rec.taskId);
+    }
+
+    if (removedTaskIds.length > 0) {
+      this.touchState();
+      await this.save();
+    }
+    return {
+      removed: removedTaskIds.length,
+      skipped: skippedTaskIds.length,
+      remaining: this.runtimes.size,
+      removedTaskIds,
+      skippedTaskIds,
+    };
   }
 
   async manageWorktree(input: ManageWorktreeInput): Promise<ManageWorktreeResult> {

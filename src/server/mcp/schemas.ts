@@ -231,6 +231,8 @@ export const AppExportUsageLedgerInputSchema = z.object({
 });
 
 export {
+  AppClearWorkflowHistoryInputSchema,
+  AppDeleteWorkflowInputSchema,
   AppGetWorkflowsInputSchema,
   AppManageWorkflowInputSchema,
   AppMergeWorkflowInputSchema,
@@ -277,6 +279,33 @@ export const AppMergeTaskInputSchema = MergeTaskInputSchema.extend({
 });
 
 export const AppDiscardTaskInputSchema = DiscardTaskInputSchema.extend({
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppDeleteTaskInputSchema = z.object({
+  taskId: z.string().min(1).describe('Terminal task ID (completed, failed, or cancelled) to delete from history.'),
+  discardWorktree: z
+    .boolean()
+    .optional()
+    .describe('Discard an active/unmerged worktree before deleting the task.'),
+  usageRange: UsageTimeRangeSchema.optional(),
+  includeUsage: z.boolean().optional(),
+});
+
+export const AppClearTaskHistoryInputSchema = z.object({
+  statuses: z
+    .array(z.enum(['completed', 'failed', 'cancelled']))
+    .optional()
+    .describe('Terminal task statuses eligible for removal (defaults to completed, failed, and cancelled).'),
+  discardWorktrees: z
+    .boolean()
+    .optional()
+    .describe('Discard active/unmerged worktrees before removing their tasks.'),
+  excludeWorkflowTasks: z
+    .boolean()
+    .optional()
+    .describe('Keep tasks that belong to a workflow.'),
   usageRange: UsageTimeRangeSchema.optional(),
   includeUsage: z.boolean().optional(),
 });

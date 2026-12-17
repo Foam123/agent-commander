@@ -5,11 +5,8 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import type { McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import type {
-  AgentConfig,
   AgentQuotaStatus,
-  AgentRuntimeInfo,
   AgentUsageSummary,
-  CostInfo,
   DashboardState,
   DiffSummary,
   ModelUsageSummary,
@@ -22,13 +19,20 @@ import type {
 } from '../shared/types.js';
 import {
   buildSchedulingUpdatePayload,
+  isAttentionTask,
+  isAttentionWorkflow,
+  isTerminalTaskStatus,
+  isTerminalWorkflowStatus,
+  renderAgentsTabView,
   renderBatchApprovalBar,
-  renderSchedulingBar,
-  renderSchedulingSettingsCard,
-  renderTaskBadges,
-  renderTaskFilterToggle,
-  renderWorkflowsSection,
+  renderBoardToolbar,
+  renderHeaderView,
+  renderTaskCard as renderTaskCardView,
+  renderWorkflowCards,
+  taskHasActiveWorktree,
+  workflowHasUnmergedWorktrees,
 } from './workflows-view.js';
+import type { BoardFilter, WorkflowsViewOptions } from './workflows-view.js';
 import { computePollDelayMs, patchElementHtml } from './dom-patch.js';
 
 // Matches @modelcontextprotocol/sdk's zod-compat.js: a non-Zod-v4 schema only needs safeParse().
@@ -64,6 +68,15 @@ let hostContext: McpUiHostContext | undefined;
 let closed = false;
 let selectedWorkflowNode: { workflowId: string; nodeId: string } | undefined;
 let showAllWorkflowTasks = false;
+let boardFilter: BoardFilter = 'all';
+let historyVisibleLimit = 12;
+let cleanupBarOpen = false;
+let confirmDeleteTaskId: string | undefined;
+let confirmDeleteWorkflowId: string | undefined;
+const expandedTaskIds = new Set<string>();
+const collapsedTaskIds = new Set<string>();
+const expandedWorkflowIds = new Set<string>();
+const collapsedWorkflowIds = new Set<string>();
 let serverTimeOffsetMs = 0;
 let loadedUsageVersion: string | undefined;
 let elapsedTimer: number | undefined;
@@ -99,12 +112,6 @@ const SHELL_SKELETON_HTML = `
   <div id="ac-export-modal-slot" class="ac-slot"></div>
 `;
 
-const PERMISSION_TIERS: Array<{ id: PermissionTier; label: string }> = [
-  { id: 'read-only', label: '只读' },
-  { id: 'workspace-write', label: '工作区写入' },
-  { id: 'full-access', label: '完全权限' },
-];
-
 function toFileUri(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   if (/^[a-zA-Z]:\//.test(normalized)) {
@@ -132,32 +139,6 @@ function formatDuration(ms: number): string {
   if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);
   return `${min}m ${sec % 60}s`;
-}
-
-function statusBadgeClass(status: string): string {
-  if (status === 'completed' || status === 'merged') return 'ac-badge ac-badge--ok';
-  if (status === 'waiting_approval' || status === 'conflict') return 'ac-badge ac-badge--warn';
-  if (status === 'failed' || status === 'cancelled' || status === 'discarded') {
-    return 'ac-badge ac-badge--danger';
-  }
-  return 'ac-badge ac-badge--info';
-}
-
-function statusLabel(status: TaskRecord['status']): string {
-  switch (status) {
-    case 'running':
-      return '运行中';
-    case 'waiting_approval':
-      return '待审批';
-    case 'completed':
-      return '已完成';
-    case 'failed':
-      return '失败';
-    case 'cancelled':
-      return '已取消';
-    case 'queued':
-      return '排队中';
-  }
 }
 
 function trimFixed(value: number, digits = 1): string {
@@ -193,11 +174,6 @@ function formatCostAmount(amount: number, currency: string, estimated?: boolean)
     formatted = formatted.replace(/(\.\d{2}\d*?)0+$/, '$1');
   }
   return `${estimated ? '~' : ''}${currencySymbol(currency)}${formatted}`;
-}
-
-function formatCostText(cost: CostInfo | undefined): string {
-  if (!cost) return '';
-  return formatCostAmount(cost.amount, cost.currency, cost.estimated);
 }
 
 function formatCostGrouped(costs: Record<string, number>): string {
@@ -279,75 +255,6 @@ const PRICING_PRESETS: PricingPreset[] = [
     cachedInputPerMillion: 0.3125,
   },
 ];
-
-function renderTaskMetricsBar(task: TaskRecord): string {
-  const usage = task.usage;
-  const metrics = task.metrics;
-  if (!usage && !metrics) return '';
-
-  const pills: string[] = [];
-  if (usage) {
-    const totalTokens = usage.totalTokens ?? usage.used;
-    const breakdown: string[] = [];
-    if (usage.inputTokens !== undefined) {
-      breakdown.push(`↑ ${formatCompactNumber(usage.inputTokens)} in`);
-    }
-    if (usage.outputTokens !== undefined) {
-      breakdown.push(`↓ ${formatCompactNumber(usage.outputTokens)} out`);
-    }
-    if (usage.cachedInputTokens !== undefined) {
-      breakdown.push(`⚡ ${formatCompactNumber(usage.cachedInputTokens)} cache`);
-    }
-    if (usage.thoughtTokens !== undefined) {
-      breakdown.push(`💭 ${formatCompactNumber(usage.thoughtTokens)} thought`);
-    }
-    pills.push(
-      `<span class="ac-metric-pill ac-metric-pill--strong">${escapeHtml(formatCompactNumber(totalTokens))} tok</span>`,
-    );
-    if (breakdown.length > 0) {
-      pills.push(
-        `<span class="ac-metric-pill ac-metric-pill--muted">${escapeHtml(breakdown.join(' · '))}</span>`,
-      );
-    }
-    if (usage.size > 0) {
-      const pct = Math.max(0, Math.min(100, Math.round((usage.used / usage.size) * 100)));
-      const fillClass =
-        pct >= 100 ? 'ac-ctx-fill ac-ctx-fill--danger' : pct >= 80 ? 'ac-ctx-fill ac-ctx-fill--warn' : 'ac-ctx-fill';
-      pills.push(
-        `<span class="ac-metric-pill ac-ctx" title="上下文占用"><span>Ctx ${pct}% (${escapeHtml(formatCompactNumber(usage.used))}/${escapeHtml(formatCompactNumber(usage.size))})</span><span class="ac-ctx-bar"><span class="${fillClass}" style="width:${pct}%"></span></span></span>`,
-      );
-    }
-    if (usage.cost) {
-      pills.push(
-        `<span class="ac-metric-pill ac-metric-cost">${escapeHtml(formatCostText(usage.cost))}</span>`,
-      );
-    }
-  }
-
-  if (metrics) {
-    if (metrics.outputTokensPerSec !== undefined) {
-      pills.push(
-        `<span class="ac-metric-pill">${escapeHtml(`${metrics.outputTokensPerSec.toFixed(1)} tok/s`)}</span>`,
-      );
-    } else if (metrics.charsPerSec !== undefined) {
-      pills.push(
-        `<span class="ac-metric-pill">${escapeHtml(`${metrics.charsPerSec.toFixed(1)} chars/s`)}</span>`,
-      );
-    }
-    if (metrics.ttftMs !== undefined) {
-      pills.push(
-        `<span class="ac-metric-pill">${escapeHtml(`TTFT ${(metrics.ttftMs / 1000).toFixed(1)}s`)}</span>`,
-      );
-    }
-    if (metrics.approvalWaitMs >= 1000) {
-      pills.push(
-        `<span class="ac-metric-pill ac-metric-pill--warn">${escapeHtml(`审批暂停 ${(metrics.approvalWaitMs / 1000).toFixed(1)}s`)}</span>`,
-      );
-    }
-  }
-
-  return `<div class="ac-metrics-bar">${pills.join('')}</div>`;
-}
 
 function setToast(text: string, isError = false): void {
   if (closed) return;
@@ -610,7 +517,10 @@ async function refreshState(forceProbe = false): Promise<void> {
       diffModal ||
       editingQuotaAgentId ||
       exportModal ||
-      confirmResetUsage)
+      confirmResetUsage ||
+      cleanupBarOpen ||
+      confirmDeleteTaskId !== undefined ||
+      confirmDeleteWorkflowId !== undefined)
   ) {
     schedulePolling();
     return;
@@ -727,356 +637,125 @@ function renderPendingApprovals(approvals: PendingApproval[]): string {
   `;
 }
 
-function renderTaskCard(task: TaskRecord, now: number): string {
-  const duration = formatDuration((task.completedAt ?? now) - task.createdAt);
-  const durationHtml =
-    task.completedAt === undefined
-      ? `<span data-elapsed-start="${task.createdAt}">${escapeHtml(duration)}</span>`
-      : escapeHtml(duration);
-  const outputLen = task.outputTextLength ?? task.outputText.length;
-  const canStop = task.status === 'running' || task.status === 'waiting_approval';
-  const canWorktreeAct = Boolean(task.worktree) && (task.worktreeState === 'active' || task.worktreeState === 'conflict') && !canStop;
-  const basePath = task.worktree?.worktreePath ?? task.effectiveCwd;
-  const changed = task.diffSummary?.changedFiles ?? [];
-  const recentTools = task.toolActivities.slice(-5);
-
-  return `
-    <article class="ac-card" data-key="task:${escapeHtml(task.taskId)}">
-      <div class="ac-card-row">
-        <div>
-          <span class="${statusBadgeClass(task.status)}">${statusLabel(task.status)}</span>
-          <strong class="ac-card-title" style="margin-left:6px;">${escapeHtml(task.agentName)}</strong>
-          <span class="ac-badge" style="margin-left:4px;">${escapeHtml(task.permission)}</span>
-          ${task.worktree ? `<span class="ac-badge" style="margin-left:4px;">worktree:${escapeHtml(task.worktreeState ?? 'active')}</span>` : ''}
-          ${renderTaskBadges(task)}
-        </div>
-        <div class="ac-muted ac-mono">
-          ${escapeHtml(task.taskId)} · ${durationHtml}
-        </div>
-      </div>
-
-      <div class="ac-muted">${escapeHtml(task.prompt.slice(0, 200))}${task.prompt.length > 200 ? '...' : ''}</div>
-
-      <div class="ac-muted ac-mono">
-        cwd: ${escapeHtml(task.effectiveCwd)}${task.model ? ` · model: ${escapeHtml(task.model)}` : ''}${task.sessionId ? ` · ses: ${escapeHtml(task.sessionId.slice(0, 12))}` : ''}
-      </div>
-
-      ${renderTaskMetricsBar(task)}
-
-      ${task.isolationFallbackReason ? `<div class="ac-muted">ⓘ ${escapeHtml(task.isolationFallbackReason)}</div>` : ''}
-
-      ${
-        recentTools.length > 0
-          ? `<div class="ac-tools-list">
-              ${recentTools
-                .map(
-                  (tool) => `
-                <div class="ac-tool-item">
-                  <span class="ac-mono">${escapeHtml(tool.title)}</span>
-                  <span class="${statusBadgeClass(tool.status)}">${escapeHtml(tool.status)}</span>
-                </div>
-              `,
-                )
-                .join('')}
-            </div>`
-          : ''
-      }
-
-      ${
-        changed.length > 0
-          ? `<div>
-              <div class="ac-label" style="margin-bottom:4px;">变更文件 (${changed.length})：</div>
-              <div class="ac-files">
-                ${changed
-                  .slice(0, 12)
-                  .map(
-                    (f) => `<button class="ac-file-chip" data-action="open-file" data-path="${escapeHtml(`${basePath.replace(/[\\/]$/, '')}/${f.path}`)}" title="打开文件">${escapeHtml(f.status[0]?.toUpperCase() ?? 'M')} ${escapeHtml(f.path)}</button>`,
-                  )
-                  .join('')}
-              </div>
-            </div>`
-          : ''
-      }
-
-      ${task.error ? `<pre class="ac-pre" style="color:var(--ac-danger);">${escapeHtml(task.error)}</pre>` : ''}
-
-      ${
-        task.outputText
-          ? `<details data-preserve-open data-key="task-out:${escapeHtml(task.taskId)}">
-              <summary class="ac-muted" style="cursor:pointer;">查看输出摘要 (${outputLen} 字符)</summary>
-              <pre class="ac-pre">${escapeHtml(task.outputText.slice(0, 4000))}</pre>
-            </details>`
-          : ''
-      }
-
-      <div class="ac-control-group">
-        ${canStop ? `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="cancel-task" data-id="${escapeHtml(task.taskId)}" ${busyAction ? 'disabled' : ''}>停止任务</button>` : ''}
-        ${task.worktree ? `<button class="ac-btn ac-btn--sm" data-action="view-diff" data-id="${escapeHtml(task.taskId)}" ${busyAction ? 'disabled' : ''}>查看 Diff</button>` : ''}
-        ${canWorktreeAct ? `<button class="ac-btn ac-btn--primary ac-btn--sm" data-action="merge-task" data-id="${escapeHtml(task.taskId)}" ${busyAction ? 'disabled' : ''}>合并到主工作区</button>` : ''}
-        ${canWorktreeAct ? `<button class="ac-btn ac-btn--sm" data-action="discard-task" data-id="${escapeHtml(task.taskId)}" ${busyAction ? 'disabled' : ''}>丢弃</button>` : ''}
-      </div>
-    </article>
-  `;
-}
-
 function renderWorkersTab(state: DashboardState): string {
   const workflows = state.workflows ?? [];
   const workflowTasks = state.tasks.filter((task) => Boolean(task.workflowId));
   const visibleTasks = showAllWorkflowTasks
     ? state.tasks
     : state.tasks.filter((task) => !task.workflowId);
-  const parts: string[] = [];
+  const activeWorkflows = workflows.filter(isAttentionWorkflow);
+  const historyWorkflows = workflows.filter((workflow) => !isAttentionWorkflow(workflow));
+  const activeTasks = visibleTasks.filter(isAttentionTask);
+  const historyTasks = visibleTasks.filter((task) => !isAttentionTask(task));
+  const activeCount = activeWorkflows.length + activeTasks.length;
+  const historyCount = historyWorkflows.length + historyTasks.length;
+  const totalCount = activeCount + historyCount;
 
-  const schedulingBar = renderSchedulingBar(state.scheduling, busyAction, state.agents);
-  if (schedulingBar) parts.push(schedulingBar);
-
-  const workflowsHtml = renderWorkflowsSection(workflows, state.tasks, state.serverTime, {
+  const workflowOptions: WorkflowsViewOptions = {
     busyAction,
     selectedNode: selectedWorkflowNode,
-  });
-  if (workflowsHtml) parts.push(workflowsHtml);
+    expandedWorkflowIds,
+    collapsedWorkflowIds,
+    confirmDeleteWorkflowId,
+  };
 
-  const filterToggle = renderTaskFilterToggle({
-    workflowCount: workflows.length,
-    workflowTaskCount: workflowTasks.length,
-    visibleTaskCount: visibleTasks.length,
-    totalTaskCount: state.tasks.length,
-    showAllTasks: showAllWorkflowTasks,
-    busyAction,
-  });
-  if (filterToggle) parts.push(filterToggle);
+  const renderTaskItem = (task: TaskRecord): string => {
+    const attention = isAttentionTask(task);
+    const expanded = attention
+      ? !collapsedTaskIds.has(task.taskId)
+      : expandedTaskIds.has(task.taskId);
+    return renderTaskCardView(task, state.serverTime, {
+      busyAction,
+      expanded,
+      confirmDelete: confirmDeleteTaskId === task.taskId,
+    });
+  };
 
-  if (visibleTasks.length > 0) {
-    for (const task of visibleTasks) {
-      parts.push(renderTaskCard(task, state.serverTime));
-    }
-  } else if (workflows.length === 0) {
+  const sectionHeader = (label: string, count: number): string =>
+    `<div class="ac-section-divider"><span class="ac-section-title">${escapeHtml(label)} (${count})</span><span class="ac-section-line" aria-hidden="true"></span></div>`;
+
+  const renderActiveSection = (): string => {
+    const cards: string[] = [];
+    const workflowsHtml = renderWorkflowCards(
+      activeWorkflows,
+      state.tasks,
+      state.serverTime,
+      workflowOptions,
+    );
+    if (workflowsHtml) cards.push(workflowsHtml);
+    for (const task of activeTasks) cards.push(renderTaskItem(task));
+    return `
+      <section class="ac-board-section ac-board-section--active" data-key="board-active">
+        ${sectionHeader('进行中 / 待处理', activeCount)}
+        <div class="ac-list ac-board-cards">${cards.join('')}</div>
+      </section>
+    `;
+  };
+
+  const renderHistorySection = (): string => {
+    const visibleHistoryTasks = historyTasks.slice(0, historyVisibleLimit);
+    const remaining = historyTasks.length - visibleHistoryTasks.length;
+    const cards: string[] = [];
+    const workflowsHtml = renderWorkflowCards(
+      historyWorkflows,
+      state.tasks,
+      state.serverTime,
+      workflowOptions,
+    );
+    if (workflowsHtml) cards.push(workflowsHtml);
+    for (const task of visibleHistoryTasks) cards.push(renderTaskItem(task));
+    const moreHtml =
+      remaining > 0
+        ? `<div class="ac-history-more"><button class="ac-btn ac-btn--sm" data-action="show-more-history" ${busyAction ? 'disabled' : ''}>显示更多历史 (剩余 ${remaining} 条)</button></div>`
+        : '';
+    return `
+      <section class="ac-board-section ac-board-section--history" data-key="board-history">
+        ${sectionHeader('历史记录', historyCount)}
+        <div class="ac-list ac-board-cards">${cards.join('')}</div>
+        ${moreHtml}
+      </section>
+    `;
+  };
+
+  const parts: string[] = [
+    renderBoardToolbar({
+      filter: boardFilter,
+      activeCount,
+      historyCount,
+      totalCount,
+      workflowTaskCount: workflowTasks.length,
+      showAllWorkflowTasks,
+      scheduling: state.scheduling,
+      agents: state.agents,
+      busyAction,
+      cleanupBarOpen,
+    }),
+  ];
+
+  if (boardFilter !== 'history' && activeCount > 0) parts.push(renderActiveSection());
+  if (boardFilter !== 'active' && historyCount > 0) parts.push(renderHistorySection());
+
+  if (activeCount === 0 && historyCount === 0) {
     const emptyText =
-      workflowTasks.length > 0
-        ? '当前仅有工作流子任务，点击上方按钮可显示全部任务。'
+      workflowTasks.length > 0 && !showAllWorkflowTasks
+        ? '当前仅有工作流子任务，点击上方「含子任务」可显示全部任务。'
         : '暂无外部派发任务。在主对话中提出编码、重构或测试需求后，外部 Worker 的运行状态、工具流与 Diff 将在此处实时展示。';
     parts.push(`<div class="ac-empty">${emptyText}</div>`);
+  } else if (boardFilter === 'active' && activeCount === 0) {
+    parts.push('<div class="ac-empty">当前没有进行中的任务或工作流。</div>');
+  } else if (boardFilter === 'history' && historyCount === 0) {
+    parts.push('<div class="ac-empty">暂无历史记录。</div>');
   }
 
   return `<div class="ac-list">${parts.join('')}</div>`;
 }
 
-function renderAgentForm(editing?: AgentConfig): string {
-  if (!showAgentForm) return '';
-  const isEdit = Boolean(editing);
-  const protocol = editing?.protocol ?? 'acp';
-  const fallbackCommands = editing?.fallbackCommands?.join(', ') ?? '';
-  const cliArgs = editing?.cliOptions?.argsTemplate?.join(' ') ?? '-p {{prompt}}';
-  const resumeArgs = editing?.cliOptions?.resumeArgsTemplate?.join(' ') ?? '';
-  const promptVia = editing?.cliOptions?.promptVia ?? 'arg';
-  const outputFormat = editing?.cliOptions?.outputFormat ?? 'text';
-  const ndjsonDialect = editing?.cliOptions?.ndjsonDialect ?? 'dsh';
-
-  return `
-    <div class="ac-card" style="border-color: var(--ac-accent);">
-      <div class="ac-card-row">
-        <strong>${isEdit ? `编辑 Agent: ${escapeHtml(editing!.id)}` : '注册自定义外部 Agent'}</strong>
-        <button class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>
-      </div>
-      <form id="agent-form" class="ac-list" style="gap:8px;">
-        <div class="ac-grid">
-          <div class="ac-field">
-            <label class="ac-label">ID (唯一标识)</label>
-            <input class="ac-input" name="id" required pattern="[a-zA-Z0-9_-]+" value="${escapeHtml(editing?.id ?? '')}" ${isEdit ? 'readonly' : ''} placeholder="例如 my-agent" />
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">显示名称</label>
-            <input class="ac-input" name="name" required value="${escapeHtml(editing?.name ?? '')}" placeholder="例如 My Coding Agent" />
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">协议类型</label>
-            <select class="ac-select" name="protocol" id="agent-form-protocol">
-              <option value="acp" ${protocol === 'acp' ? 'selected' : ''}>ACP (JSON-RPC stdio)</option>
-              <option value="cli" ${protocol === 'cli' ? 'selected' : ''}>通用 CLI 子进程</option>
-            </select>
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">可执行命令</label>
-            <input class="ac-input" name="command" required value="${escapeHtml(editing?.command ?? '')}" placeholder="例如 dsh 或 claude-code-acp" />
-          </div>
-        </div>
-        <div class="ac-field">
-          <label class="ac-label">固定启动参数 (空格分隔)</label>
-          <input class="ac-input" name="args" value="${escapeHtml(editing?.args?.join(' ') ?? '')}" placeholder="例如 --profile acp" />
-        </div>
-        <div class="ac-field">
-          <label class="ac-label">备选命令别名 (逗号或空格分隔，可选)</label>
-          <input class="ac-input" name="fallbackCommands" value="${escapeHtml(fallbackCommands)}" placeholder="例如 agent 或 qoderclicn" />
-        </div>
-        <div id="cli-extra-fields" class="ac-grid" style="${protocol === 'cli' ? '' : 'display:none;'}">
-          <div class="ac-field">
-            <label class="ac-label">CLI Prompt 传入方式</label>
-            <select class="ac-select" name="promptVia">
-              <option value="arg" ${promptVia === 'arg' ? 'selected' : ''}>命令行参数 ({{prompt}})</option>
-              <option value="stdin" ${promptVia === 'stdin' ? 'selected' : ''}>标准输入 stdin</option>
-            </select>
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">CLI 输出格式</label>
-            <select class="ac-select" name="outputFormat">
-              <option value="text" ${outputFormat === 'text' ? 'selected' : ''}>纯文本 stdout</option>
-              <option value="ndjson" ${outputFormat === 'ndjson' ? 'selected' : ''}>NDJSON 事件流</option>
-            </select>
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">NDJSON 方言 (输出为 NDJSON 时生效)</label>
-            <select class="ac-select" name="ndjsonDialect">
-              <option value="dsh" ${ndjsonDialect === 'dsh' ? 'selected' : ''}>DSH 默认事件流</option>
-              <option value="claude" ${ndjsonDialect === 'claude' ? 'selected' : ''}>Claude stream-json</option>
-              <option value="codex" ${ndjsonDialect === 'codex' ? 'selected' : ''}>Codex exec --json</option>
-              <option value="gemini" ${ndjsonDialect === 'gemini' ? 'selected' : ''}>Gemini stream-json</option>
-              <option value="generic" ${ndjsonDialect === 'generic' ? 'selected' : ''}>通用兼容 (generic)</option>
-            </select>
-          </div>
-          <div class="ac-field" style="grid-column: 1 / -1;">
-            <label class="ac-label">CLI 参数模板 (支持 {{prompt}} {{cwd}} {{model}} {{reasoningEffort}} {{sessionId}} {{permissionArgs}})</label>
-            <input class="ac-input" name="argsTemplate" value="${escapeHtml(cliArgs)}" />
-          </div>
-          <div class="ac-field" style="grid-column: 1 / -1;">
-            <label class="ac-label">会话恢复参数模板 (可选，留空表示不启用恢复)</label>
-            <input class="ac-input" name="resumeArgsTemplate" value="${escapeHtml(resumeArgs)}" placeholder="例如 -p --resume {{sessionId}} --output-format stream-json" />
-          </div>
-        </div>
-        <div class="ac-control-group">
-          <button type="submit" class="ac-btn ac-btn--primary" ${busyAction ? 'disabled' : ''}>保存并探测</button>
-        </div>
-      </form>
-    </div>
-  `;
-}
-
-function renderGroupedModelOptions(
-  models: AgentRuntimeInfo['models'],
-  selectedModel?: string,
-): string {
-  const groups = new Map<string, AgentRuntimeInfo['models']>();
-  for (const m of models) {
-    const key = m.provider ?? '';
-    const list = groups.get(key) ?? [];
-    list.push(m);
-    groups.set(key, list);
-  }
-
-  return [...groups.entries()]
-    .map(([provider, items]) => {
-      const optionsHtml = items
-        .map(
-          (m) =>
-            `<option value="${escapeHtml(m.value)}" ${selectedModel === m.value ? 'selected' : ''}>${escapeHtml(m.name)}</option>`,
-        )
-        .join('');
-      return provider
-        ? `<optgroup label="${escapeHtml(provider)}">${optionsHtml}</optgroup>`
-        : optionsHtml;
-    })
-    .join('');
-}
-
 function renderAgentsTab(state: DashboardState): string {
-  const { settings, agents } = state;
-  const defaultAgent = agents.find((a) => a.id === settings.defaultAgentId);
-  const models = defaultAgent?.models ?? [];
-  const reasoningOpts = defaultAgent?.reasoningOptions ?? [];
-  const probingDefaultAgent = Boolean(defaultAgent?.probing && models.length === 0);
-  const editingAgent = editingAgentId
-    ? settings.agents.find((a) => a.id === editingAgentId)
-    : undefined;
-
-  return `
-    <div class="ac-list">
-      <div class="ac-card">
-        <div class="ac-card-row">
-          <strong>默认派发路由</strong>
-          <button class="ac-btn ac-btn--sm" data-action="open-agent-form">+ 注册外部 Agent</button>
-        </div>
-        <div class="ac-grid">
-          <div class="ac-field">
-            <label class="ac-label">默认外部 Agent</label>
-            <select class="ac-select" id="select-default-agent" ${busyAction ? 'disabled' : ''}>
-              ${agents
-                .map(
-                  (a) =>
-                    `<option value="${escapeHtml(a.id)}" ${a.id === settings.defaultAgentId ? 'selected' : ''}>${escapeHtml(a.name)}${a.installed ? '' : ' (未检测到)'}</option>`,
-                )
-                .join('')}
-            </select>
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">默认模型 (由 ACP 实时读取)</label>
-            <select class="ac-select" id="select-default-model" ${busyAction || models.length === 0 ? 'disabled' : ''}>
-              ${probingDefaultAgent ? '<option value="">正在探测可用模型…</option>' : '<option value="">跟随目标 Agent 默认模型</option>'}
-              ${renderGroupedModelOptions(models, settings.defaultModel)}
-            </select>
-          </div>
-          <div class="ac-field">
-            <label class="ac-label">默认推理强度</label>
-            <select class="ac-select" id="select-default-reasoning" ${busyAction || reasoningOpts.length === 0 ? 'disabled' : ''}>
-              <option value="">跟随模型默认</option>
-              ${reasoningOpts
-                .map(
-                  (r) =>
-                    `<option value="${escapeHtml(r.value)}" ${settings.defaultReasoningEffort === r.value ? 'selected' : ''}>${escapeHtml(r.name)}</option>`,
-                )
-                .join('')}
-            </select>
-          </div>
-        </div>
-      </div>
-
-      ${renderSchedulingSettingsCard(state, busyAction)}
-
-      ${renderAgentForm(editingAgent)}
-
-      ${agents
-        .map((a: AgentRuntimeInfo) => {
-          const badgeClass = !a.installed
-            ? 'ac-badge'
-            : a.connected
-              ? 'ac-badge ac-badge--ok'
-              : 'ac-badge ac-badge--info';
-          const badgeText = !a.installed ? '未安装' : a.connected ? 'ACP 已连接' : '已就绪';
-          const providers = [...new Set(a.models.map((m) => m.provider).filter(Boolean))] as string[];
-          return `
-          <div class="ac-card" data-key="agent:${escapeHtml(a.id)}">
-            <div class="ac-card-row">
-              <div>
-                <strong>${escapeHtml(a.name)}</strong>
-                <span class="ac-badge" style="margin-left:5px;">${escapeHtml(a.protocol.toUpperCase())}</span>
-                <span class="${badgeClass}" style="margin-left:4px;">${badgeText}</span>
-                ${a.probing ? '<span class="ac-badge ac-badge--info ac-badge--probing" style="margin-left:4px;">探测中…</span>' : ''}
-                ${a.models.length > 0 ? `<span class="ac-badge" style="margin-left:4px;">${a.models.length} 模型</span>` : ''}
-                ${providers.map((p) => `<span class="ac-badge ac-badge--info" style="margin-left:4px;">${escapeHtml(p)}</span>`).join('')}
-                ${
-                  a.quotaStatus && a.quotaStatus.level !== 'ok'
-                    ? `<span class="ac-badge ${a.quotaStatus.blocked ? 'ac-badge--danger' : 'ac-badge--warn'}" style="margin-left:4px;" title="${escapeHtml(a.quotaStatus.reasons.join('; '))}">${a.quotaStatus.blocked ? '已超额阻断' : '额度预警'}</span>`
-                    : ''
-                }
-              </div>
-              <div class="ac-control-group">
-                <button class="ac-btn ac-btn--sm" data-action="toggle-agent" data-id="${escapeHtml(a.id)}" ${busyAction ? 'disabled' : ''}>${a.enabled ? '已启用' : '已禁用'}</button>
-                <button class="ac-btn ac-btn--sm" data-action="edit-agent" data-id="${escapeHtml(a.id)}" ${busyAction ? 'disabled' : ''}>编辑</button>
-                ${!a.builtin ? `<button class="ac-btn ac-btn--danger ac-btn--sm" data-action="delete-agent" data-id="${escapeHtml(a.id)}" ${busyAction ? 'disabled' : ''}>删除</button>` : ''}
-              </div>
-            </div>
-            <div class="ac-muted ac-mono">
-              cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.fallbackCommands?.length ? ` (aliases: ${escapeHtml(a.fallbackCommands.join(', '))})` : ''}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}
-            </div>
-            ${a.description ? `<div class="ac-muted">${escapeHtml(a.description)}</div>` : ''}
-            ${a.id === 'dsh' ? `<div class="ac-muted">ⓘ 自动同步 DSH Web/Desktop 的第三方 API 配置；在 DSH 新增接口后点击「刷新探测」即可加载。</div>` : ''}
-            ${a.id === 'qoder-desktop' ? `<div class="ac-muted">ⓘ 自动发现本机 Qoder / Qoder CN 桌面端内置 ACP 运行时；首次使用需完成 Qoder CLI 登录或配置 QODER_PERSONAL_ACCESS_TOKEN。</div>` : ''}
-            ${a.id === 'qoder-cli' ? `<div class="ac-muted">ⓘ 自动匹配系统 PATH 中的 qodercli / qoderclicn（--acp 模式）。</div>` : ''}
-            ${a.probeError ? `<div class="ac-muted" style="color:var(--ac-danger);">探测错误: ${escapeHtml(a.probeError)}</div>` : ''}
-          </div>
-        `;
-        })
-        .join('')}
-    </div>
-  `;
+  return renderAgentsTabView(state, {
+    busyAction,
+    showAgentForm,
+    editingAgentId,
+  });
 }
 
 function renderQuotaForm(item: AgentUsageSummary, state: DashboardState): string {
@@ -1477,43 +1156,7 @@ function reportInlineSize(): void {
 }
 
 function renderHeaderSlot(state: DashboardState): string {
-  const { settings } = state;
-  return `
-    <header class="ac-header">
-      <div class="ac-header-top">
-        <div class="ac-brand">
-          <span class="ac-brand-title">Agent Commander</span>
-          <span class="ac-badge ${settings.commanderEnabled ? 'ac-badge--ok' : 'ac-badge--warn'}">
-            ${settings.commanderEnabled ? '指挥模式开启' : '指挥模式暂停'}
-          </span>
-        </div>
-        <div class="ac-control-group">
-          <button class="ac-toggle" data-action="toggle-commander" ${busyAction ? 'disabled' : ''}>
-            <span class="ac-dot ${settings.commanderEnabled ? 'ac-dot--on' : ''}"></span>
-            <span>${settings.commanderEnabled ? '停用指挥' : '启用指挥'}</span>
-          </button>
-          <button class="ac-btn ac-btn--sm" data-action="refresh" ${busyAction ? 'disabled' : ''}>刷新探测</button>
-        </div>
-      </div>
-
-      <div class="ac-controls">
-        <div class="ac-control-group">
-          <span class="ac-label">默认权限:</span>
-          <div class="ac-segmented" role="group" aria-label="默认权限等级">
-            ${PERMISSION_TIERS.map(
-              (t) =>
-                `<button class="ac-seg-btn ${settings.defaultPermission === t.id ? 'is-active' : ''}" data-action="set-tier" data-tier="${t.id}" ${busyAction ? 'disabled' : ''}>${t.label}</button>`,
-            ).join('')}
-          </div>
-        </div>
-
-        <button class="ac-toggle" data-action="toggle-worktree" ${busyAction ? 'disabled' : ''} title="并行写入任务自动创建独立 Git Worktree 隔离分支">
-          <span class="ac-dot ${settings.autoWorktree ? 'ac-dot--on' : ''}"></span>
-          <span>自动 Worktree 隔离</span>
-        </button>
-      </div>
-    </header>
-  `;
+  return renderHeaderView(state, busyAction);
 }
 
 function renderToastSlot(): string {
@@ -1522,7 +1165,7 @@ function renderToastSlot(): string {
 }
 
 function renderTabsSlot(state: DashboardState): string {
-  const { tasks, agents } = state;
+  const { tasks, agents, workflows = [] } = state;
   const hasQuotaDanger = agents.some(
     (agent) => agent.quotaStatus?.level === 'exceeded',
   );
@@ -1534,11 +1177,19 @@ function renderTabsSlot(state: DashboardState): string {
     : hasQuotaWarning
       ? '<span class="ac-tab-dot ac-tab-dot--warn" title="存在额度预警 Agent"></span>'
       : '';
+  const visibleAgentCount = agents.filter((agent) => agent.installed || !agent.builtin).length;
+  const activeItemCount =
+    workflows.filter(isAttentionWorkflow).length +
+    tasks.filter((task) => !task.workflowId && isAttentionTask(task)).length;
+  const workersLabel =
+    activeItemCount > 0
+      ? `运行看板 (${activeItemCount} 活跃 / ${tasks.length})`
+      : `运行看板 (${tasks.length})`;
 
   return `
     <nav class="ac-tabs">
-      <button class="ac-tab ${activeTab === 'workers' ? 'is-active' : ''}" data-action="tab" data-tab="workers">运行看板 (${tasks.length})</button>
-      <button class="ac-tab ${activeTab === 'agents' ? 'is-active' : ''}" data-action="tab" data-tab="agents">Agent 与模型 (${agents.length})</button>
+      <button class="ac-tab ${activeTab === 'workers' ? 'is-active' : ''}" data-action="tab" data-tab="workers">${workersLabel}</button>
+      <button class="ac-tab ${activeTab === 'agents' ? 'is-active' : ''}" data-action="tab" data-tab="agents">Agent 与模型 (${visibleAgentCount}/${agents.length})</button>
       <button class="ac-tab ${activeTab === 'usage' ? 'is-active' : ''}" data-action="tab" data-tab="usage">用量与额度${quotaTabDot}</button>
     </nav>
   `;
@@ -1639,6 +1290,127 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
+function pruneDeletedState(removedTaskIds?: unknown, removedWorkflowIds?: unknown): void {
+  if (Array.isArray(removedTaskIds)) {
+    for (const entry of removedTaskIds) {
+      if (typeof entry !== 'string') continue;
+      expandedTaskIds.delete(entry);
+      collapsedTaskIds.delete(entry);
+      if (confirmDeleteTaskId === entry) confirmDeleteTaskId = undefined;
+    }
+  }
+  if (Array.isArray(removedWorkflowIds)) {
+    for (const entry of removedWorkflowIds) {
+      if (typeof entry !== 'string') continue;
+      expandedWorkflowIds.delete(entry);
+      collapsedWorkflowIds.delete(entry);
+      if (confirmDeleteWorkflowId === entry) confirmDeleteWorkflowId = undefined;
+      if (selectedWorkflowNode?.workflowId === entry) selectedWorkflowNode = undefined;
+    }
+  }
+}
+
+async function deleteTaskRecord(taskId: string, discardWorktree: boolean): Promise<void> {
+  confirmDeleteTaskId = undefined;
+  await runAction(async () => {
+    const sc = await callServer('app_delete_task', {
+      taskId,
+      ...(discardWorktree ? { discardWorktree: true } : {}),
+      ...usageQueryArgs(),
+    });
+    if (!sc) return;
+    expandedTaskIds.delete(taskId);
+    collapsedTaskIds.delete(taskId);
+    await applyMutationState(sc);
+    const deleted = sc.deleted !== false;
+    setToast(deleted ? '已删除任务记录' : `任务 ${taskId} 未被删除`, !deleted);
+  });
+}
+
+async function deleteWorkflowRecord(
+  workflowId: string,
+  discardWorktrees: boolean,
+): Promise<void> {
+  confirmDeleteWorkflowId = undefined;
+  await runAction(async () => {
+    const sc = await callServer('app_delete_workflow', {
+      workflowId,
+      ...(discardWorktrees ? { discardWorktrees: true } : {}),
+      deleteTasks: true,
+      ...usageQueryArgs(),
+    });
+    if (!sc) return;
+    pruneDeletedState(sc.removedTaskIds, [workflowId]);
+    await applyMutationState(sc);
+    const deleted = sc.deleted !== false;
+    setToast(deleted ? '已删除工作流记录' : `工作流 ${workflowId} 未被删除`, !deleted);
+  });
+}
+
+async function clearHistory(scope: 'all' | 'failed'): Promise<void> {
+  const taskStatuses = scope === 'failed' ? ['failed', 'cancelled'] : undefined;
+  const workflowStatuses =
+    scope === 'failed' ? ['failed', 'cancelled', 'partial_failed'] : undefined;
+  const hasTerminalWorkflows = (currentState?.workflows ?? []).some((workflow) =>
+    scope === 'failed'
+      ? workflow.status === 'failed' ||
+        workflow.status === 'cancelled' ||
+        workflow.status === 'partial_failed'
+      : isTerminalWorkflowStatus(workflow.status),
+  );
+  await runAction(async () => {
+    let removed = 0;
+    let skipped = 0;
+    let failed = false;
+    const removedTaskIds: unknown[] = [];
+    const removedWorkflowIds: unknown[] = [];
+    let lastState: Record<string, unknown> | undefined;
+    if (hasTerminalWorkflows) {
+      const wfSc = await callServer('app_clear_workflow_history', {
+        ...(workflowStatuses ? { statuses: workflowStatuses } : {}),
+        discardWorktrees: false,
+        deleteTasks: true,
+        ...usageQueryArgs(),
+      });
+      if (!wfSc) return;
+      removed += typeof wfSc.removed === 'number' ? wfSc.removed : 0;
+      skipped += typeof wfSc.skipped === 'number' ? wfSc.skipped : 0;
+      if (Array.isArray(wfSc.removedTaskIds)) removedTaskIds.push(...wfSc.removedTaskIds);
+      if (Array.isArray(wfSc.removedWorkflowIds)) {
+        removedWorkflowIds.push(...wfSc.removedWorkflowIds);
+      }
+      lastState = wfSc;
+    }
+    const taskSc = await callServer('app_clear_task_history', {
+      ...(taskStatuses ? { statuses: taskStatuses } : {}),
+      discardWorktrees: false,
+      ...usageQueryArgs(),
+    });
+    if (taskSc) {
+      removed += typeof taskSc.removed === 'number' ? taskSc.removed : 0;
+      skipped += typeof taskSc.skipped === 'number' ? taskSc.skipped : 0;
+      if (Array.isArray(taskSc.removedTaskIds)) removedTaskIds.push(...taskSc.removedTaskIds);
+      lastState = taskSc;
+    } else {
+      failed = true;
+    }
+    if (!lastState) return;
+    pruneDeletedState(removedTaskIds, removedWorkflowIds);
+    await applyMutationState(lastState);
+    cleanupBarOpen = false;
+    if (failed) {
+      render();
+      return;
+    }
+    if (removed === 0 && skipped === 0) {
+      setToast('没有可清理的历史记录');
+    } else {
+      const skippedSuffix = skipped > 0 ? `，跳过 ${skipped} 项（含未合并 Worktree）` : '';
+      setToast(`已清理 ${removed} 项历史记录${skippedSuffix}`);
+    }
+  });
+}
+
 document.addEventListener('click', (event) => {
   const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
   if (!target) {
@@ -1667,6 +1439,102 @@ document.addEventListener('click', (event) => {
     if (activeTab === 'usage' && needsUsageFetch()) {
       void fetchUsageForCurrentTab();
     }
+    return;
+  }
+  if (action === 'open-settings-tab') {
+    activeTab = 'agents';
+    render();
+    return;
+  }
+  if (action === 'set-board-filter') {
+    const nextFilter = target.dataset.filter;
+    if (nextFilter === 'all' || nextFilter === 'active' || nextFilter === 'history') {
+      boardFilter = nextFilter;
+      render();
+    }
+    return;
+  }
+  if (action === 'toggle-cleanup-bar') {
+    cleanupBarOpen = !cleanupBarOpen;
+    render();
+    return;
+  }
+  if (action === 'clear-history') {
+    const scope = target.dataset.scope === 'failed' ? 'failed' : 'all';
+    void clearHistory(scope);
+    return;
+  }
+  if (action === 'show-more-history') {
+    historyVisibleLimit += 20;
+    render();
+    return;
+  }
+  if (action === 'toggle-task-expand') {
+    const task = currentState?.tasks.find((item) => item.taskId === id);
+    if (!task) return;
+    if (isAttentionTask(task)) {
+      if (collapsedTaskIds.has(id)) collapsedTaskIds.delete(id);
+      else collapsedTaskIds.add(id);
+    } else if (expandedTaskIds.has(id)) {
+      expandedTaskIds.delete(id);
+    } else {
+      expandedTaskIds.add(id);
+    }
+    render();
+    return;
+  }
+  if (action === 'toggle-wf-expand') {
+    const workflowId = target.dataset.wfId ?? '';
+    const workflow = currentState?.workflows?.find((item) => item.workflowId === workflowId);
+    if (!workflow) return;
+    if (isAttentionWorkflow(workflow)) {
+      if (collapsedWorkflowIds.has(workflowId)) collapsedWorkflowIds.delete(workflowId);
+      else collapsedWorkflowIds.add(workflowId);
+    } else if (expandedWorkflowIds.has(workflowId)) {
+      expandedWorkflowIds.delete(workflowId);
+    } else {
+      expandedWorkflowIds.add(workflowId);
+    }
+    render();
+    return;
+  }
+  if (action === 'delete-task' || action === 'confirm-delete-task') {
+    const task = currentState?.tasks.find((item) => item.taskId === id);
+    if (!task || !isTerminalTaskStatus(task.status)) return;
+    if (action === 'confirm-delete-task') {
+      void deleteTaskRecord(id, true);
+      return;
+    }
+    if (taskHasActiveWorktree(task)) {
+      confirmDeleteTaskId = confirmDeleteTaskId === id ? undefined : id;
+      confirmDeleteWorkflowId = undefined;
+      render();
+      return;
+    }
+    void deleteTaskRecord(id, false);
+    return;
+  }
+  if (action === 'delete-workflow' || action === 'confirm-delete-workflow') {
+    const workflowId = target.dataset.wfId ?? '';
+    const workflow = currentState?.workflows?.find((item) => item.workflowId === workflowId);
+    if (!workflow || !isTerminalWorkflowStatus(workflow.status)) return;
+    if (action === 'confirm-delete-workflow') {
+      void deleteWorkflowRecord(workflowId, true);
+      return;
+    }
+    if (workflowHasUnmergedWorktrees(workflow)) {
+      confirmDeleteWorkflowId = confirmDeleteWorkflowId === workflowId ? undefined : workflowId;
+      confirmDeleteTaskId = undefined;
+      render();
+      return;
+    }
+    void deleteWorkflowRecord(workflowId, false);
+    return;
+  }
+  if (action === 'cancel-delete-confirm') {
+    confirmDeleteTaskId = undefined;
+    confirmDeleteWorkflowId = undefined;
+    render();
     return;
   }
   if (action === 'dismiss-toast') {

@@ -20,8 +20,10 @@ import type { DashboardStateOrUnchangedOptions, TaskManager } from '../tasks/man
 import type { WorkflowEngine } from '../workflows/engine.js';
 import {
   AppCancelTaskInputSchema,
+  AppClearTaskHistoryInputSchema,
   AppDeleteAgentInputSchema,
   AppDeleteAgentQuotaInputSchema,
+  AppDeleteTaskInputSchema,
   AppDiscardTaskInputSchema,
   AppExportUsageLedgerInputSchema,
   AppGetStateInputSchema,
@@ -1086,6 +1088,76 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       return {
         content: [{ type: 'text', text: `Discarded ${args.taskId}` }],
         structuredContent: state as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_delete_task',
+    {
+      title: 'App Delete Task',
+      description:
+        'Delete a single terminal task from history without altering usage ledger entries.',
+      inputSchema: AppDeleteTaskInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const result = await taskManager.deleteTask(args.taskId, {
+        ...(args.discardWorktree !== undefined
+          ? { discardWorktree: args.discardWorktree }
+          : {}),
+      });
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Deleted task ${result.taskId}${result.worktreeDiscarded ? ' (worktree discarded)' : ''}.`,
+          },
+        ],
+        structuredContent: { ...result, state } as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    'app_clear_task_history',
+    {
+      title: 'App Clear Task History',
+      description:
+        'Batch-delete terminal task history records without altering usage ledger entries.',
+      inputSchema: AppClearTaskHistoryInputSchema.shape,
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const result = await taskManager.clearTaskHistory({
+        ...(args.statuses !== undefined ? { statuses: args.statuses } : {}),
+        ...(args.discardWorktrees !== undefined
+          ? { discardWorktrees: args.discardWorktrees }
+          : {}),
+        ...(args.excludeWorkflowTasks !== undefined
+          ? { excludeWorkflowTasks: args.excludeWorkflowTasks }
+          : {}),
+      });
+      const state = await taskManager.getDashboardState({
+        usageRange: args.usageRange,
+        includeUsage: args.includeUsage,
+        backgroundProbe: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Cleared task history: removed=${result.removed}, skipped=${result.skipped}, remaining=${result.remaining}.`,
+          },
+        ],
+        structuredContent: { ...result, state } as unknown as Record<string, unknown>,
       };
     },
   );
