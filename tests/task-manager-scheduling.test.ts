@@ -536,6 +536,7 @@ describe('TaskManager scheduling, batching, and lifecycle extensions', () => {
 
   it('waitTasks with waitMode all waits for terminal states and returns early on waiting_approval', async () => {
     const { workspace, manager } = await createManager({
+      defaultPermission: 'workspace-write',
       scheduling: {
         maxConcurrentTasks: 4,
         perAgentMaxConcurrency: { dsh: 4 },
@@ -580,7 +581,7 @@ describe('TaskManager scheduling, batching, and lifecycle extensions', () => {
 
   it('resolves approvals in batches by approvalIds and workflowId, and records deniedByApproval', async () => {
     const { workspace, manager } = await createManager({
-      defaultPermission: 'full-access',
+      defaultPermission: 'workspace-write',
       scheduling: {
         maxConcurrentTasks: 4,
         perAgentMaxConcurrency: { dsh: 4 },

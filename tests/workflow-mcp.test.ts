@@ -311,7 +311,7 @@ describe('Workflow & scheduling MCP tools', () => {
     await store.load();
     await store.updateSettings({
       autoWorktree: false,
-      defaultPermission: 'full-access',
+      defaultPermission: 'workspace-write',
       defaultAgentId: 'dsh',
       scheduling: {
         maxConcurrentTasks: 8,

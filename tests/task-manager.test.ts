@@ -214,6 +214,7 @@ describe('TaskManager', () => {
     const paused = await manager.dispatchTask({
       prompt: 'DANGEROUS',
       cwd: repoDir,
+      permission: 'workspace-write',
       waitMs: 5000,
     });
     expect(paused.status).toBe('waiting_approval');

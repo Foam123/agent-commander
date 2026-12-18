@@ -83,22 +83,30 @@ const EXEC_TOOL_PATTERNS = [
   /^command$/i,
 ];
 
-const HIGH_RISK_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
+const HIGH_RISK_COMMAND_PATTERNS: Array<{
+  pattern: RegExp;
+  reason: string;
+  kind?: 'recursive-delete';
+}> = [
   {
     pattern: /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+-[a-zA-Z]*[rf]|-[a-zA-Z]*(?:rf|fr)[a-zA-Z]*\b|--recursive\b)/i,
     reason: '检测到递归/强制删除命令 (rm -rf)',
+    kind: 'recursive-delete',
   },
   {
-    pattern: /\bRemove-Item\b[^;\n]*\b-Recurse\b/i,
+    pattern: /\bRemove-Item\b[^;\n]*\s-Recurse\b/i,
     reason: '检测到 PowerShell 递归删除命令 (Remove-Item -Recurse)',
+    kind: 'recursive-delete',
   },
   {
     pattern: /\b(?:rmdir|rd)\s+\/[sq]/i,
     reason: '检测到 Windows 递归目录删除命令 (rmdir /s)',
+    kind: 'recursive-delete',
   },
   {
     pattern: /\bdel\s+(?:\/[sfq]\s+)*\/s\b/i,
     reason: '检测到 Windows 递归文件删除命令 (del /s)',
+    kind: 'recursive-delete',
   },
   {
     pattern: /\bgit\s+push\b/i,
@@ -133,7 +141,15 @@ const HIGH_RISK_COMMAND_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
     reason: '检测到系统级软件管理命令',
   },
   {
-    pattern: /\b(?:reg\s+(?:delete|add)|shutdown|format|diskpart|bcdedit)\b/i,
+    pattern: /(?:^|[;&|\r\n]\s*)reg(?:\.exe)?\s+(?:delete|add)\b/i,
+    reason: '检测到高危系统配置或磁盘命令',
+  },
+  {
+    pattern: /(?:^|[;&|\r\n]\s*)(?:shutdown|diskpart|bcdedit)(?:\.exe)?(?:\s|$|[;&|\r\n])/i,
+    reason: '检测到高危系统配置或磁盘命令',
+  },
+  {
+    pattern: /(?:^|[;&|\r\n]\s*)format(?:\.com|\.exe)?\s+[a-zA-Z]:/i,
     reason: '检测到高危系统配置或磁盘命令',
   },
   {
@@ -415,6 +431,25 @@ export function isCompanionSensitivePath(root: string, target: string): string |
   return undefined;
 }
 
+function extractAbsolutePathTokens(command: string): string[] {
+  const tokens: string[] = [];
+  const drivePattern = /(?:^|[^a-zA-Z0-9+.-])([a-zA-Z]:[\\/](?!\/)[^\s"'`;&|<>]+)/g;
+  let driveMatch: RegExpExecArray | null;
+  while ((driveMatch = drivePattern.exec(command)) !== null) {
+    if (driveMatch[1]) {
+      tokens.push(driveMatch[1]);
+    }
+  }
+  const unixPattern = /(?:^|[\s"'=<>])(\/[a-zA-Z0-9._-]+(?:\/[^\s"'`;&|<>]*)*)/g;
+  let unixMatch: RegExpExecArray | null;
+  while ((unixMatch = unixPattern.exec(command)) !== null) {
+    if (unixMatch[1]) {
+      tokens.push(unixMatch[1]);
+    }
+  }
+  return tokens;
+}
+
 function findSensitiveCommandReference(command: string, workspaceRoot: string): string | undefined {
   const normalized = command.replace(/\\/g, '/');
   if (/(?:^|[\s"'=])(?:\S*\/)?\.git\/(?:hooks(?:\/|$)|config(?=$|[\s"'&;|]))/i.test(normalized)) {
@@ -431,15 +466,13 @@ function findSensitiveCommandReference(command: string, workspaceRoot: string): 
   }
 
   // Also check explicit path tokens inside the command
-  const pathTokens = command.match(/(?:[a-zA-Z]:[\\/][^\s"'`;&|<>]+|(?:^|\s)\/[a-zA-Z0-9._-]+(?:\/[^\s"'`;&|<>]+)*)/g);
-  if (pathTokens) {
-    for (const rawToken of pathTokens) {
-      const candidate = rawToken.trim();
-      if (/^\/[a-zA-Z]{1,2}$/.test(candidate)) continue;
-      const sensitive = isCompanionSensitivePath(workspaceRoot, candidate);
-      if (sensitive) {
-        return sensitive;
-      }
+  const pathTokens = extractAbsolutePathTokens(command);
+  for (const rawToken of pathTokens) {
+    const candidate = rawToken.trim();
+    if (/^\/[a-zA-Z]{1,2}$/.test(candidate)) continue;
+    const sensitive = isCompanionSensitivePath(workspaceRoot, candidate);
+    if (sensitive) {
+      return sensitive;
     }
   }
   return undefined;
@@ -1081,29 +1114,756 @@ export function isSafeReadOnlyCommand(
   return true;
 }
 
-function findOutsideDestructivePath(command: string, workspaceRoot: string): string | undefined {
-  const commandWithoutStderr = stripHarmlessStderrRedirections(command);
-  const hasWriteOrDeleteVerb =
-    /\b(?:rm|del|rmdir|rd|mv|cp|Remove-Item|Move-Item|Copy-Item|Set-Content|Out-File|chmod|chown)\b/i.test(
-      commandWithoutStderr,
-    ) || /(?:^|[^>])>{1,2}\s*\S/.test(commandWithoutStderr);
-  if (!hasWriteOrDeleteVerb) {
-    return undefined;
-  }
+const WRITE_DELETE_VERBS = new Set([
+  'rm',
+  'del',
+  'erase',
+  'rmdir',
+  'rd',
+  'mv',
+  'move',
+  'cp',
+  'copy',
+  'remove-item',
+  'move-item',
+  'copy-item',
+  'set-content',
+  'out-file',
+  'chmod',
+  'chown',
+]);
 
-  // Match Windows absolute paths (C:\... or C:/...) or Unix root paths (/foo/bar)
-  const pathTokens = command.match(/(?:[a-zA-Z]:[\\/][^\s"'`;&|<>]+|(?:^|\s)\/[a-zA-Z0-9._-]+(?:\/[^\s"'`;&|<>]+)*)/g);
-  if (!pathTokens) {
-    return undefined;
-  }
-  for (const token of pathTokens) {
-    const candidate = token.trim();
-    // Ignore flags like /s /f /q on Windows commands
-    if (/^\/[a-zA-Z]{1,2}$/.test(candidate) || candidate.toLowerCase() === '/dev/null') {
+const DELETE_VERBS = new Set(['rm', 'del', 'erase', 'rmdir', 'rd', 'remove-item']);
+
+const PS_TARGET_OPTIONS = new Set([
+  'path',
+  'literalpath',
+  'lp',
+  'pspath',
+  'filepath',
+  'destination',
+]);
+
+const PS_VALUE_OPTIONS = new Set([
+  'path',
+  'literalpath',
+  'lp',
+  'pspath',
+  'filepath',
+  'destination',
+  'filter',
+  'include',
+  'exclude',
+  'value',
+  'encoding',
+  'inputobject',
+  'width',
+  'delimiter',
+  'stream',
+  'credential',
+  'erroraction',
+  'ea',
+  'warningaction',
+  'wa',
+  'informationaction',
+  'ia',
+  'errorvariable',
+  'ev',
+  'warningvariable',
+  'wv',
+  'outvariable',
+  'ov',
+  'outbuffer',
+  'ob',
+  'pipelinevariable',
+  'pv',
+  'conflictaction',
+]);
+
+function splitLogicalCommandSegments(command: string): string[] | null {
+  const segments: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
       continue;
     }
-    if (!isPathInsideRoot(workspaceRoot, candidate)) {
-      return candidate;
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    const two = command.slice(i, i + 2);
+    if (two === '&&' || two === '||') {
+      segments.push(current.trim());
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '\r') {
+      if (command[i + 1] === '\n') {
+        i += 1;
+      }
+      segments.push(current.trim());
+      current = '';
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '|') {
+      segments.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (quote) {
+    return null;
+  }
+  segments.push(current.trim());
+  return segments.filter(Boolean);
+}
+
+interface SegmentRedirectionParse {
+  cleanCommand: string;
+  targets: string[];
+  valid: boolean;
+}
+
+function parseSegmentRedirections(segment: string): SegmentRedirectionParse {
+  let cleanCommand = '';
+  const targets: string[] = [];
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      cleanCommand += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cleanCommand += ch;
+      continue;
+    }
+    if (ch !== '>') {
+      cleanCommand += ch;
+      continue;
+    }
+    const prev = i > 0 ? segment[i - 1]! : '';
+    const next = i + 1 < segment.length ? segment[i + 1]! : '';
+    if (prev === '-' || prev === '=' || next === '=') {
+      cleanCommand += ch;
+      continue;
+    }
+    const hasFdPrefix =
+      i > 0 && /[0-9]/.test(prev) && (i === 1 || /\s/.test(segment[i - 2]!));
+    if (hasFdPrefix) {
+      cleanCommand = cleanCommand.slice(0, -1);
+    }
+    if (next === '&') {
+      cleanCommand += ' ';
+      i += 1;
+      while (i + 1 < segment.length && /[0-9]/.test(segment[i + 1]!)) {
+        i += 1;
+      }
+      continue;
+    }
+    let j = i + (next === '>' ? 2 : 1);
+    while (j < segment.length && /\s/.test(segment[j]!)) {
+      j += 1;
+    }
+    let target = '';
+    if (j < segment.length) {
+      const targetStart = segment[j]!;
+      if (targetStart === '"' || targetStart === "'") {
+        j += 1;
+        while (j < segment.length && segment[j] !== targetStart) {
+          target += segment[j];
+          j += 1;
+        }
+        if (j < segment.length) {
+          j += 1;
+        }
+      } else {
+        while (j < segment.length && !/[\s;&|<>]/.test(segment[j]!)) {
+          target += segment[j];
+          j += 1;
+        }
+      }
+    }
+    targets.push(target);
+    cleanCommand += ' ';
+    i = j - 1;
+  }
+  return { cleanCommand, targets, valid: quote === null };
+}
+
+function stripCommandWrappers(tokens: string[]): string[] {
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (
+      token === '&' ||
+      /^[A-Za-z_][A-Za-z0-9_]*=/.test(token)
+    ) {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  const rest = tokens.slice(index);
+  if (rest.length > 0 && rest[0]!.startsWith('&') && rest[0]!.length > 1) {
+    rest[0] = rest[0]!.slice(1);
+  }
+  return rest;
+}
+
+function getCommandVerb(token: string): string {
+  let value = token.trim();
+  const slashIndex = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
+  if (slashIndex >= 0) {
+    value = value.slice(slashIndex + 1);
+  }
+  value = value.toLowerCase();
+  if (
+    value.endsWith('.exe') ||
+    value.endsWith('.com') ||
+    value.endsWith('.cmd') ||
+    value.endsWith('.bat')
+  ) {
+    value = value.slice(0, value.lastIndexOf('.'));
+  }
+  return value;
+}
+
+function parseOptionToken(token: string): { name: string; value?: string } | null {
+  if (!token.startsWith('-') || token === '-' || token === '--') {
+    return null;
+  }
+  const body = token.startsWith('--') ? token.slice(2) : token.slice(1);
+  if (!body) {
+    return null;
+  }
+  const sepIndex = body.search(/[:=]/);
+  if (sepIndex >= 0) {
+    return {
+      name: body.slice(0, sepIndex).toLowerCase(),
+      value: body.slice(sepIndex + 1),
+    };
+  }
+  return { name: body.toLowerCase() };
+}
+
+function extractWriteVerbTargets(verb: string, args: string[]): string[] {
+  if (verb === 'copy-item' || verb === 'cp' || verb === 'copy') {
+    const positionals: string[] = [];
+    let destination: string | undefined;
+    let hasSourceOption = false;
+    let endOfOptions = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i]!;
+      if (!endOfOptions && token === '--') {
+        endOfOptions = true;
+        continue;
+      }
+      if (!endOfOptions) {
+        if (verb === 'copy' && /^\/[a-zA-Z]{1,2}$/.test(token)) {
+          continue;
+        }
+        if (token === '-t' || token === '--target-directory') {
+          const next = args[i + 1];
+          if (next !== undefined) {
+            destination = next;
+            i += 1;
+          }
+          continue;
+        }
+        if (token.startsWith('--target-directory=')) {
+          destination = token.slice('--target-directory='.length);
+          continue;
+        }
+        const opt = parseOptionToken(token);
+        if (opt) {
+          if (verb === 'copy-item' && opt.name === 'destination') {
+            if (opt.value !== undefined) {
+              destination = opt.value;
+            } else if (args[i + 1] !== undefined) {
+              destination = args[i + 1]!;
+              i += 1;
+            }
+            continue;
+          }
+          if (
+            verb === 'copy-item' &&
+            (opt.name === 'path' ||
+              opt.name === 'literalpath' ||
+              opt.name === 'lp' ||
+              opt.name === 'pspath')
+          ) {
+            hasSourceOption = true;
+          }
+          if (
+            PS_VALUE_OPTIONS.has(opt.name) &&
+            opt.value === undefined &&
+            args[i + 1] !== undefined
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+      }
+      positionals.push(token);
+    }
+    if (destination !== undefined) {
+      return destination ? [destination] : [];
+    }
+    if (positionals.length >= 2) {
+      return [positionals[positionals.length - 1]!];
+    }
+    if (positionals.length === 1 && hasSourceOption) {
+      return [positionals[0]!];
+    }
+    return [];
+  }
+
+  if (verb === 'set-content' || verb === 'out-file') {
+    const positionals: string[] = [];
+    const explicitTargets: string[] = [];
+    let endOfOptions = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i]!;
+      if (!endOfOptions && token === '--') {
+        endOfOptions = true;
+        continue;
+      }
+      if (!endOfOptions) {
+        const opt = parseOptionToken(token);
+        if (opt) {
+          if (PS_TARGET_OPTIONS.has(opt.name)) {
+            if (opt.value !== undefined) {
+              if (opt.value) {
+                explicitTargets.push(opt.value);
+              }
+            } else if (args[i + 1] !== undefined) {
+              explicitTargets.push(args[i + 1]!);
+              i += 1;
+            }
+            continue;
+          }
+          if (
+            PS_VALUE_OPTIONS.has(opt.name) &&
+            opt.value === undefined &&
+            args[i + 1] !== undefined
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+      }
+      positionals.push(token);
+    }
+    if (explicitTargets.length > 0) {
+      return explicitTargets;
+    }
+    return positionals.length > 0 ? [positionals[0]!] : [];
+  }
+
+  if (verb === 'remove-item' || verb === 'move-item' || verb === 'mv' || verb === 'move') {
+    const targets: string[] = [];
+    let endOfOptions = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i]!;
+      if (!endOfOptions && token === '--') {
+        endOfOptions = true;
+        continue;
+      }
+      if (!endOfOptions) {
+        if (verb === 'move' && /^\/[a-zA-Z]{1,2}$/.test(token)) {
+          continue;
+        }
+        if (token === '-t' || token === '--target-directory') {
+          const next = args[i + 1];
+          if (next !== undefined) {
+            targets.push(next);
+            i += 1;
+          }
+          continue;
+        }
+        if (token.startsWith('--target-directory=')) {
+          targets.push(token.slice('--target-directory='.length));
+          continue;
+        }
+        const opt = parseOptionToken(token);
+        if (opt) {
+          if (PS_TARGET_OPTIONS.has(opt.name)) {
+            if (opt.value !== undefined) {
+              if (opt.value) {
+                targets.push(opt.value);
+              }
+            } else if (args[i + 1] !== undefined) {
+              targets.push(args[i + 1]!);
+              i += 1;
+            }
+            continue;
+          }
+          if (
+            PS_VALUE_OPTIONS.has(opt.name) &&
+            opt.value === undefined &&
+            args[i + 1] !== undefined
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+      }
+      targets.push(token);
+    }
+    return targets;
+  }
+
+  if (
+    verb === 'rm' ||
+    verb === 'del' ||
+    verb === 'erase' ||
+    verb === 'rmdir' ||
+    verb === 'rd' ||
+    verb === 'chmod' ||
+    verb === 'chown'
+  ) {
+    const targets: string[] = [];
+    let endOfOptions = false;
+    for (const token of args) {
+      if (!endOfOptions && token === '--') {
+        endOfOptions = true;
+        continue;
+      }
+      if (!endOfOptions && token.startsWith('-') && token !== '-') {
+        continue;
+      }
+      if (
+        !endOfOptions &&
+        (verb === 'rmdir' || verb === 'rd' || verb === 'del' || verb === 'erase') &&
+        (/^\/[a-zA-Z]{1,2}$/.test(token) || /^\/[a-zA-Z]:/.test(token))
+      ) {
+        continue;
+      }
+      targets.push(token);
+    }
+    if ((verb === 'chmod' || verb === 'chown') && targets.length > 1) {
+      return targets.slice(1);
+    }
+    return targets;
+  }
+
+  return [];
+}
+
+function isIgnoredTarget(target: string): boolean {
+  const lower = target.toLowerCase();
+  return (
+    lower === '/dev/null' ||
+    lower === '/dev/stdout' ||
+    lower === '/dev/stderr' ||
+    lower === 'nul' ||
+    lower === '$null' ||
+    lower === '-' ||
+    /^&\d+$/.test(target)
+  );
+}
+
+function isStandardTempPath(raw: string, resolved: string): boolean {
+  if (isPathInsideRoot(os.tmpdir(), resolved)) {
+    return true;
+  }
+  const normalizedRaw = raw.replace(/\\/g, '/').toLowerCase();
+  if (normalizedRaw === '/tmp' || normalizedRaw.startsWith('/tmp/')) {
+    return true;
+  }
+  if (normalizedRaw === '/private/tmp' || normalizedRaw.startsWith('/private/tmp/')) {
+    return true;
+  }
+  const normalizedResolved = resolved.replace(/\\/g, '/').toLowerCase();
+  if (normalizedResolved === '/tmp' || normalizedResolved.startsWith('/tmp/')) {
+    return true;
+  }
+  if (
+    normalizedResolved === '/private/tmp' ||
+    normalizedResolved.startsWith('/private/tmp/')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isForeignWindowsDrivePath(value: string): boolean {
+  return process.platform !== 'win32' && /^[a-zA-Z]:[\\/]/.test(value);
+}
+
+function isAbsoluteLikePath(value: string): boolean {
+  return path.isAbsolute(value) || /^[a-zA-Z]:[\\/]/.test(value) || value.startsWith('\\\\');
+}
+
+function findOutsideWorkspaceTarget(
+  rawTarget: string,
+  workspaceRoot: string,
+  baseCwd: string | undefined = workspaceRoot,
+): string | undefined {
+  const target = rawTarget.trim();
+  if (!target || isIgnoredTarget(target)) {
+    return undefined;
+  }
+  if (target.startsWith('~') || /[$`]/.test(target) || /%[^%\s]+%/.test(target)) {
+    return target;
+  }
+  if (isForeignWindowsDrivePath(target)) {
+    return target;
+  }
+  if (baseCwd === undefined && !isAbsoluteLikePath(target)) {
+    return target;
+  }
+  const expanded = expandHomeToken(target);
+  const resolved = path.resolve(baseCwd ?? workspaceRoot, expanded);
+  if (isStandardTempPath(target, resolved)) {
+    return undefined;
+  }
+  if (!isPathInsideRoot(workspaceRoot, resolved)) {
+    return target;
+  }
+  return undefined;
+}
+
+function findGlobIndex(value: string): number {
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (ch === '*' || ch === '?' || ch === '[') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function isStrictlyInsideWorkspace(root: string, target: string): boolean {
+  const resolved = path.resolve(root, target);
+  if (!isPathInsideRoot(root, resolved)) {
+    return false;
+  }
+  return normalizeForCompare(resolved) !== normalizeForCompare(root);
+}
+
+function isDeleteSensitivePath(workspaceRoot: string, resolved: string): boolean {
+  if (isCompanionSensitivePath(workspaceRoot, resolved)) {
+    return true;
+  }
+  const relative = path.relative(normalizeForCompare(workspaceRoot), normalizeForCompare(resolved));
+  const parts = relative.split(/[\\/]+/).filter(Boolean);
+  for (const part of parts) {
+    if (part.toLowerCase() === '.git') {
+      return true;
+    }
+  }
+  const baseName = (parts[parts.length - 1] ?? '').toLowerCase();
+  return baseName.startsWith('.env');
+}
+
+function evaluateDeleteTargetSafety(
+  rawTarget: string,
+  workspaceRoot: string,
+  baseCwd: string = workspaceRoot,
+): { safe: boolean; reason?: string } {
+  const target = rawTarget.trim();
+  if (!target) {
+    return { safe: false, reason: '递归删除命令缺少明确目标' };
+  }
+  if (target.startsWith('~') || /[$`]/.test(target) || /%[^%\s]+%/.test(target)) {
+    return { safe: false, reason: `递归删除目标包含动态路径 (${target})` };
+  }
+  const normalizedSlashes = target.replace(/\\/g, '/');
+  if (isForeignWindowsDrivePath(normalizedSlashes)) {
+    return { safe: false, reason: `递归删除目标越出当前工作区 (${target})` };
+  }
+  const globIndex = findGlobIndex(normalizedSlashes);
+  if (globIndex >= 0) {
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(normalizedSlashes)) {
+      return {
+        safe: false,
+        reason: `递归删除通配符目标包含父目录跳转 (${target})`,
+      };
+    }
+    const prefix = normalizedSlashes.slice(0, globIndex);
+    let dirPart: string;
+    if (prefix.endsWith('/')) {
+      dirPart = prefix;
+    } else {
+      const slashIndex = prefix.lastIndexOf('/');
+      dirPart = slashIndex >= 0 ? prefix.slice(0, slashIndex + 1) : '';
+    }
+    if (!dirPart) {
+      return {
+        safe: false,
+        reason: `拒绝在工作区根目录使用通配符递归删除 (${target})`,
+      };
+    }
+    const basePrefix = prefix.slice(prefix.lastIndexOf('/') + 1).toLowerCase();
+    if (
+      basePrefix === '.git' ||
+      basePrefix.startsWith('.git.') ||
+      basePrefix.startsWith('.env')
+    ) {
+      return { safe: false, reason: `递归删除目标涉及敏感路径 (${target})` };
+    }
+    const resolvedDir = path.resolve(baseCwd, dirPart);
+    if (!isStrictlyInsideWorkspace(workspaceRoot, resolvedDir)) {
+      return {
+        safe: false,
+        reason: `递归删除目标越出当前工作区 (${target})`,
+      };
+    }
+    if (isDeleteSensitivePath(workspaceRoot, resolvedDir)) {
+      return { safe: false, reason: `递归删除目标涉及敏感路径 (${target})` };
+    }
+    return { safe: true };
+  }
+  const resolved = path.resolve(baseCwd, normalizedSlashes);
+  if (!isStrictlyInsideWorkspace(workspaceRoot, resolved)) {
+    return { safe: false, reason: `递归删除目标越出当前工作区 (${target})` };
+  }
+  if (isDeleteSensitivePath(workspaceRoot, resolved)) {
+    return { safe: false, reason: `递归删除目标涉及敏感路径 (${target})` };
+  }
+  return { safe: true };
+}
+
+function evaluateRecursiveDeleteCommand(
+  command: string,
+  workspaceRoot: string,
+  tier: CliPermissionTier,
+): { allowed: boolean; reason?: string } {
+  if (tier === 'read-only') {
+    return { allowed: false };
+  }
+  const sanitized = stripHarmlessStderrRedirections(command);
+  const segments = splitLogicalCommandSegments(sanitized);
+  if (!segments) {
+    return { allowed: false, reason: '无法可靠解析递归删除命令' };
+  }
+  let effectiveCwd = path.resolve(workspaceRoot);
+  let sawDelete = false;
+  for (const segment of segments) {
+    const parsed = parseSegmentRedirections(segment);
+    const tokens = tokenizeCommandSegment(parsed.cleanCommand);
+    if (!tokens || tokens.length === 0) {
+      continue;
+    }
+    const unwrapped = stripCommandWrappers(tokens);
+    if (unwrapped.length === 0) {
+      continue;
+    }
+    const verb = getCommandVerb(unwrapped[0]!);
+    if (verb === 'cd' || verb === 'set-location' || verb === 'push-location') {
+      const nextCwd = resolveSafeCdTarget(unwrapped.slice(1), effectiveCwd, workspaceRoot);
+      if (!nextCwd) {
+        return { allowed: false, reason: '递归删除命令包含越界目录切换' };
+      }
+      effectiveCwd = nextCwd;
+      continue;
+    }
+    if (!DELETE_VERBS.has(verb)) {
+      continue;
+    }
+    sawDelete = true;
+    const targets = extractWriteVerbTargets(verb, unwrapped.slice(1));
+    if (targets.length === 0) {
+      return { allowed: false, reason: `递归删除命令缺少明确目标 (${verb})` };
+    }
+    for (const target of targets) {
+      if (isIgnoredTarget(target)) {
+        continue;
+      }
+      const safety = evaluateDeleteTargetSafety(target, workspaceRoot, effectiveCwd);
+      if (!safety.safe) {
+        return { allowed: false, reason: safety.reason };
+      }
+    }
+  }
+  if (!sawDelete) {
+    return { allowed: false, reason: '无法可靠解析递归删除命令' };
+  }
+  return { allowed: true };
+}
+
+function getHighRiskCommandReason(
+  command: string,
+  workspaceRoot: string,
+  tier: CliPermissionTier,
+): string | undefined {
+  for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
+    if (!rule.pattern.test(command)) {
+      continue;
+    }
+    if (rule.kind === 'recursive-delete') {
+      if (tier === 'read-only') {
+        return rule.reason;
+      }
+      const result = evaluateRecursiveDeleteCommand(command, workspaceRoot, tier);
+      if (!result.allowed) {
+        return result.reason ?? rule.reason;
+      }
+      continue;
+    }
+    return rule.reason;
+  }
+  return undefined;
+}
+
+function findOutsideDestructivePath(command: string, workspaceRoot: string): string | undefined {
+  const sanitized = stripHarmlessStderrRedirections(command);
+  const segments = splitLogicalCommandSegments(sanitized) ?? [sanitized];
+  let effectiveCwd: string | undefined = path.resolve(workspaceRoot);
+  for (const segment of segments) {
+    const parsed = parseSegmentRedirections(segment);
+    for (const rawTarget of parsed.targets) {
+      if (!rawTarget) {
+        continue;
+      }
+      const outside = findOutsideWorkspaceTarget(rawTarget, workspaceRoot, effectiveCwd);
+      if (outside) {
+        return outside;
+      }
+    }
+    const tokens = tokenizeCommandSegment(parsed.cleanCommand);
+    if (!tokens || tokens.length === 0) {
+      continue;
+    }
+    const unwrapped = stripCommandWrappers(tokens);
+    if (unwrapped.length === 0) {
+      continue;
+    }
+    const verb = getCommandVerb(unwrapped[0]!);
+    if (verb === 'cd' || verb === 'set-location' || verb === 'push-location') {
+      effectiveCwd =
+        effectiveCwd === undefined
+          ? undefined
+          : resolveSafeCdTarget(unwrapped.slice(1), effectiveCwd, workspaceRoot);
+      continue;
+    }
+    if (!WRITE_DELETE_VERBS.has(verb)) {
+      continue;
+    }
+    const targets = extractWriteVerbTargets(verb, unwrapped.slice(1));
+    for (const rawTarget of targets) {
+      if (!rawTarget) {
+        continue;
+      }
+      const outside = findOutsideWorkspaceTarget(rawTarget, workspaceRoot, effectiveCwd);
+      if (outside) {
+        return outside;
+      }
     }
   }
   return undefined;
@@ -1156,6 +1916,20 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
   const tool = input.toolName.trim() || 'unknown_tool';
   const targetPaths = extractTargetPaths(input.rawInput);
   const commandText = extractCommandText(input.rawInput);
+
+  if (input.tier === 'full-access') {
+    return {
+      action: 'allow',
+      riskLevel: 'medium',
+      reason: '完全权限模式 (full-access) 下自动放行',
+      summary: targetPaths[0]
+        ? `${tool}: ${truncateText(targetPaths[0])}`
+        : commandText
+          ? `${tool}: ${truncateText(commandText)}`
+          : tool,
+    };
+  }
+
   const access = classifyToolAccess(tool, input.toolKind, commandText);
 
   // 1. Read-only tools
@@ -1170,7 +1944,7 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
           summary: `${tool}: ${truncateText(p)}`,
         };
       }
-      if (!isPathInsideRoot(input.workspaceRoot, p) && input.tier !== 'full-access') {
+      if (!isPathInsideRoot(input.workspaceRoot, p)) {
         return {
           action: 'allow',
           riskLevel: 'low',
@@ -1192,15 +1966,14 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
     const cmd = commandText ?? JSON.stringify(input.rawInput ?? '');
     const summary = `${tool}: ${truncateText(cmd)}`;
 
-    for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
-      if (rule.pattern.test(cmd)) {
-        return {
-          action: 'ask',
-          riskLevel: 'high',
-          reason: rule.reason,
-          summary,
-        };
-      }
+    const highRiskReason = getHighRiskCommandReason(cmd, input.workspaceRoot, input.tier);
+    if (highRiskReason) {
+      return {
+        action: 'ask',
+        riskLevel: 'high',
+        reason: highRiskReason,
+        summary,
+      };
     }
 
     const outsidePath = findOutsideDestructivePath(cmd, input.workspaceRoot);
@@ -1281,15 +2054,6 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
   }
 
   // 4. Unknown tools
-  if (input.tier === 'full-access') {
-    return {
-      action: 'allow',
-      riskLevel: 'medium',
-      reason: '完全权限模式下放行扩展工具调用',
-      summary: tool,
-    };
-  }
-
   return {
     action: 'ask',
     riskLevel: 'medium',
@@ -1379,15 +2143,14 @@ export function evaluateCompanionPermission(
     const cmd = commandText ?? JSON.stringify(input.rawInput ?? '');
     const summary = `${tool}: ${truncateText(cmd)}`;
 
-    for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
-      if (rule.pattern.test(cmd)) {
-        return {
-          action: 'ask',
-          riskLevel: 'high',
-          reason: rule.reason,
-          summary,
-        };
-      }
+    const highRiskReason = getHighRiskCommandReason(cmd, input.workspaceRoot, input.tier);
+    if (highRiskReason) {
+      return {
+        action: 'ask',
+        riskLevel: 'high',
+        reason: highRiskReason,
+        summary,
+      };
     }
 
     const outsidePath = findOutsideDestructivePath(cmd, input.workspaceRoot);

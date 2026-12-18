@@ -692,6 +692,7 @@ describe('WorkflowEngine', () => {
     const junkSeen: boolean[] = [];
     const { repoDir, engine, manager, state } = await createHarness({
       agents: [{ id: 'primary-agent' }, { id: 'backup-agent' }],
+      defaultPermission: 'workspace-write',
       behavior: async ({ request, sessionId, config, callbacks }) => {
         if (request.prompt.includes('RETRY_TARGET')) {
           junkSeen.push(existsSync(path.join(request.cwd, 'junk.txt')));
