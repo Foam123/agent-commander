@@ -1,7 +1,7 @@
 {
   "name": "agy-powertools-mods-agent-commander",
   "displayName": "Agent Commander ACP Bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": "buguoshixc",
   "description": "Bridge local ACP/CLI coding agents (DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot, OpenCode) into Agy Powertools Subagents and official MCP."
 }

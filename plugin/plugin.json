@@ -1,7 +1,7 @@
 {
   "name": "agent-commander",
   "displayName": "Agent Commander",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Orchestrate external coding agents (DSH, Qoder Desktop/CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode) over ACP/CLI with tiered permissions, Git worktree isolation, and a unified control panel.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
