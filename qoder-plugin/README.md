@@ -68,7 +68,7 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 - **指挥模式**（`commanderEnabled`）：开启后 Qoder 只做规划与审查，实现类工作交给 Worker。
 - **默认权限**：`read-only` / `workspace-write` / `full-access`；越界写入与高危命令会暂停为 `waiting_approval`，需要你确认“允许一次”或“拒绝”。
-- **Agent 与模型**：选择默认 Worker、模型与推理强度，刷新探测，或注册自定义 ACP（JSON-RPC stdio）/ CLI Agent。
+- **Agent 与模型**：支持在顶部默认路由以及**每个 Agent 卡片和编辑表单中独立配置默认模型与默认推理强度**（切换默认外部 Agent 时保留并自动载入各 Agent 已保存的配置，不再局限于默认路由）；支持内置 `antigravity-subagent` Host 预设（覆盖 `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen`、`Orchestrator (Neon)` / `Orchestrator (Carbon)` 与 `inherit` 及对应推理强度映射）；可刷新探测，或注册自定义 ACP（JSON-RPC stdio）/ CLI Agent。
 - **并发与回退配置**（「Agent 与模型」分页）：配置全局/单 Agent 并发池上限（`maxConcurrentTasks`、`perAgentMaxConcurrency`）、RPM 软退避（`rpmBackoffEnabled`、`rpmBackoffMaxWaitMs`）、默认任务超时，以及按 Agent 配置有序回退链（`fallbackChains`）。
 - **调度池状态栏**：实时查看全局与各 Agent 的运行/排队数量、排队原因（`global_limit` / `agent_limit` / `rpm_backoff`）及预计重试时间。
 - **批量审批**：并行 Worker 同时暂停时，可按任务或整个工作流批量执行“允许一次”或“拒绝”，并展示每个操作的风险摘要与原因。

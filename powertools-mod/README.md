@@ -20,7 +20,16 @@
 
 自动复用 Powertools 的原生流式抽屉、用量统计与 `beta.21` 零轮询唤醒能力（冷启动 `probe` 采用有界并发 + 缓存，确保在 4000ms 上限内返回）。
 
-> 如果需要完整的交互式 **Git Worktree 隔离 + Diff 审查/三路合并** 以及 **高危操作交互审批弹窗**，请安装完整版 [Agent Commander](https://github.com/buguoshixc/agent-commander) MCP 插件（支持与本伴生适配器并排共存）。
+### 强烈建议：搭配安装完全体 Agent Commander 插件
+
+本伴生插件只负责把外部 Agent 桥接进 Agy Powertools；**强烈建议**同时在 Antigravity 中并排安装完整版 [Agent Commander](https://github.com/buguoshixc/agent-commander) MCP 插件，以获得完整能力：
+
+- **完整可视化控制面板与单 Agent 默认模型/推理强度配置**：在完全体插件的「Agent 与模型」面板中，可为每个 Agent 卡片或编辑表单独立配置默认模型与默认推理强度，以及配额与计价；本伴生插件会自动只读同步这些配置，在 Powertools 中调用 `<agent>/default` 时直接生效。
+- **Git Worktree 隔离 + Diff 审查与三路/选择性合并**：并行任务互不覆盖主工作区，可视化审阅统一 Diff 并安全合并或丢弃。
+- **高危操作交互审批弹窗**：越界写入与危险命令暂停并弹出交互式审批。
+- **多任务工作流编排**：支持 DAG、Maker-Checker、Best-of-N Arena、Map-Reduce、双层并发池、故障回退链与断点恢复。
+- **内部宿主子代理（Orchestrator 模式）**：内置 `antigravity-subagent`（支持 `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen` 及其推理强度映射，以及 `Orchestrator (Neon)` / `Orchestrator (Carbon)` / `inherit`），将任务路由回 Antigravity 内置子代理。
+- **和平共存**：与本伴生插件及 `agy-powertools` 互不冲突，并排安装即可同时享受 Powertools 原生子智能体入口与完全体插件的全部能力。安装方式见[主仓库安装指引](https://github.com/buguoshixc/agent-commander#方式一让-agent-一键安装推荐)（或运行 `npm run install:plugin`）。
 
 ### 安装与启用
 
@@ -34,7 +43,7 @@
 
 - **不修改客户端与 Powertools 本体**：不触碰 `app.asar`，不写入或修改 `~/.gemini/config/plugins/agy-powertools/`，不读取 Powertools 配置文件或系统凭据管理器/钥匙串。
 - **本地读写路径披露**：
-  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`，用于读取用户自定义的 Agent 列表与启用状态）。
+  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`）；用于只读同步用户自定义 Agent 列表、启用状态与 `quotas`，以及每个 Agent 的 `defaultModel` / `defaultReasoningEffort`（在 `<agent>/default` 调用与 ACP 探测时自动生效）。
   - 读写（仅本伴生插件私有目录）：`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`（保存 `probe-cache.json` 模型缓存与 `sessions.json` 会话映射；`ephemeral: true` 调用时严格零落盘）。
 - **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`、`agy`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush`、`trae-cli`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。
 - **无头权限边界**：忠实遵循 Powertools 钳制后的 4 档权限（`read-only` / `workspace-write` / `workspace-exec` / `full-access`）；在非 `full-access` 下对工作区外写入、敏感路径（`.env`、`.ssh`、`.git/hooks`、`~/.gemini/antigravity` 等）与高危命令一律硬拒绝。
@@ -72,7 +81,16 @@ It bridges all locally installed, enabled external coding agents (Strategy B: an
   - **Headless CLI fallback presets (10, disabled by default alongside their enabled ACP counterparts)**: `opencode-cli`, `qwen-cli`, `kimi-cli`, `cursor-cli`, `copilot-cli`, `codebuddy-cli`, `qoder-cli-headless`, `droid-cli`, `openhands-cli`, `antigravity-cli`
 - **Host handoff preset (never spawned externally)**: `antigravity-subagent` (`protocol: host`) is for Agent Commander MCP host handoffs (Orchestrator mode) and is not exposed to Powertools as an external subagent process.
 
-> For full interactive **Git Worktree isolation + 3-way diff/merge** and **interactive high-risk approval prompts**, run the standalone [Agent Commander](https://github.com/buguoshixc/agent-commander) plugin side-by-side.
+### Recommended: Install the Full Agent Commander Plugin
+
+This companion mod only bridges external agents into Agy Powertools. We **strongly recommend** installing the full standalone [Agent Commander](https://github.com/buguoshixc/agent-commander) MCP plugin side-by-side in Antigravity for the complete experience:
+
+- **Full visual control panel & per-agent default model/reasoning settings**: The full plugin's **Agents & Models** tab lets you configure a default model and default reasoning effort independently per agent card or edit form, plus quotas and pricing; this companion mod syncs those settings read-only so they take effect immediately on `<agent>/default` calls from Powertools.
+- **Git Worktree isolation + diff review and 3-way/selective merge**: Parallel tasks never overwrite the main workspace; review unified diffs visually and merge or discard safely.
+- **Interactive high-risk approval prompts**: Out-of-bounds writes and dangerous commands pause with an interactive approval dialog.
+- **Multi-task workflow orchestration**: DAG, Maker-Checker, Best-of-N Arena, Map-Reduce, dual concurrency pools, fallback chains, and breakpoint recovery.
+- **Internal host subagents (Orchestrator mode)**: Built-in `antigravity-subagent` (supporting `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen` with their reasoning-effort mapping, plus `Orchestrator (Neon)` / `Orchestrator (Carbon)` / `inherit`) routes tasks back to Antigravity's built-in subagents.
+- **Peaceful coexistence**: Does not conflict with this companion mod or `agy-powertools`; install both side-by-side to keep Powertools' native subagent entry point and gain the full plugin's complete capabilities. See the [main repository installation guide](https://github.com/buguoshixc/agent-commander#option-1-install-via-antigravity-agent-recommended) (or run `npm run install:plugin`).
 
 ### Installation & Activation
 
@@ -86,7 +104,7 @@ It bridges all locally installed, enabled external coding agents (Strategy B: an
 
 - **Zero tampering**: Never modifies `app.asar`, never edits files inside `agy-powertools/`, and never reads Powertools settings or OS keyring credentials.
 - **Local paths**:
-  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory; custom agent presets & enabled flags).
+  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory); read-only syncs custom agent presets, enabled flags, `quotas`, and per-agent `defaultModel` / `defaultReasoningEffort` (honored automatically on `<agent>/default` turns and ACP probing).
   - Read/write (private mod data only): `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/` (`probe-cache.json` and `sessions.json`; zero disk writes when `ephemeral: true`).
 - **Process & network scope**: Spawns only locally installed, enabled ACP/CLI executables (such as `agy`, `dsh`, `qodercli`) with `shell: false`. Performs zero remote code downloads or hidden outbound connections of its own.
 - **Uninstall**: Disable the adapter toggle in Powertools Settings and delete `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (and optionally `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`).

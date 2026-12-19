@@ -7,11 +7,11 @@
 ## 核心特性
 
 - **ACP 与 CLI 双适配器**：支持基于 Agent Client Protocol（ACP）JSON-RPC stdio 的持久化会话（支持 `session/resume` 与 `session/load` 回退），并支持多方言 NDJSON（`dsh`、`claude`、`codex`、`gemini`、`opencode`、`generic`）无头 CLI、权限档位参数映射与 `fallbackCommands` 命令别名回退。
-- **内部宿主子代理（Orchestrator 模式）**：内置 `antigravity-subagent` 预设（协议 `host`），可将任务交回指挥官宿主自身的内置子代理（`invoke_subagent`）执行。`dispatch_task({ agentId: "antigravity-subagent", ... })` 以及使用该 `agentId` 的工作流节点会返回 `HOST HANDOFF REQUIRED` 块（建议的 `TypeName`/`Model`/`cwd` 与完整提示词），指挥官执行后通过 `complete_host_task` 回报真实最终报告。Worktree 隔离、Diff 审查、合并、重试、工作流与待交接等待语义均与外部 Agent 一致，且不消耗外部 Token 配额。
+- **内部宿主子代理（Orchestrator 模式）**：内置 `antigravity-subagent` 预设（协议 `host`），可将任务交回指挥官宿主自身的内置子代理（`invoke_subagent`）执行。`dispatch_task({ agentId: "antigravity-subagent", ... })` 以及使用该 `agentId` 的工作流节点会返回 `HOST HANDOFF REQUIRED` 块（建议的 `TypeName`/`Model`/`cwd` 与完整提示词），指挥官执行后通过 `complete_host_task` 回报真实最终报告。Worktree 隔离、Diff 审查、合并、重试、工作流与待交接等待语义均与外部 Agent 一致，且不消耗外部 Token 配额。支持的 Antigravity 宿主模型目录：`Gemini Neon`、`Gemini Carbon`、`Gemini Helium`、`Gemini Hydrogen`（`Low`–`XHigh` 推理强度映射，`Gemini Carbon` 最高 `High`），以及 `Orchestrator (Neon)`、`Orchestrator (Carbon)` 与 `inherit`（跟随当前主会话模型）。
 - **Antigravity CLI 预设（`agy`）**：`antigravity-acp`（`agy acp`，原生 ACP JSON-RPC stdio）与 `antigravity-cli`（无头 `agy -p`，支持 `--model`、`--effort`、`--mode` / `--dangerously-skip-permissions` 权限映射，默认禁用）。二者均需先在终端交互式运行一次 `agy` 完成登录。
 - **内置外部 Agent 预设（共 43 个）**：
   - **内部宿主子代理**：
-    - `antigravity-subagent` — 通过 Antigravity 内置子代理（`invoke_subagent`：`self` / `research` / `browser`）以 Orchestrator 模式执行任务（`complete_host_task` 回报）。
+    - `antigravity-subagent` — 通过 Antigravity 内置子代理（`invoke_subagent`：`self` / `research` / `browser`）以 Orchestrator 模式执行任务（`complete_host_task` 回报）；支持宿主模型 `Gemini Neon` / `Gemini Carbon` / `Gemini Helium` / `Gemini Hydrogen`（`Low`–`XHigh` 推理强度映射，`Gemini Carbon` 最高 `High`）、`Orchestrator (Neon)` / `Orchestrator (Carbon)` 与 `inherit`。
   - **本机原生实机验证**：
     - `dsh` — 通过持久化 ACP 运行 DeepSeek Harness（`dsh --profile acp`，默认）
     - `dsh-headless` — DeepSeek Harness 单次无头 CLI 模式（`--profile headless --json`，默认禁用）
@@ -167,7 +167,9 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 ### 作为 Agy Powertools 伴生插件安装
 
-如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机全部已安装且启用的外部编码 Agent（涵盖全部 40 个内置 ACP / CLI 预设：`DSH`、`Qoder Desktop/CLI`、`Claude Code`、`Codex`、`Gemini CLI`、`CodeBuddy`、`Qwen Code`、`Kimi CLI`、`Cursor Agent`、`GitHub Copilot CLI`、`OpenCode`、`Kiro`、`Junie`、`Goose`、`Auggie`、`Mistral Vibe`、`Cline`、`Factory Droid`、`Amp`、`Devin`、`OpenHands`、`Aider`、`Continue`、`Crush`、`Trae Agent` 等，`mod:agent-commander::*`）。
+如果你已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`v2.20.0-beta+`），可以将本仓库提供的独立伴生适配器（`agy-powertools-mods-agent-commander`）并排安装到 `~/.gemini/config/plugins/`，直接在 Powertools 原生子智能体模型选择器与官方 MCP 中调用本机全部已安装且启用的外部编码 Agent（涵盖全部 42 个内置 ACP / CLI 预设：`DSH`、`Qoder Desktop/CLI`、`Claude Code`、`Codex`、`Gemini CLI`、`CodeBuddy`、`Qwen Code`、`Kimi CLI`、`Cursor Agent`、`GitHub Copilot CLI`、`OpenCode`、`Kiro`、`Junie`、`Goose`、`Auggie`、`Mistral Vibe`、`Cline`、`Factory Droid`、`Amp`、`Devin`、`OpenHands`、`Aider`、`Continue`、`Crush`、`Trae Agent` 等，`mod:agent-commander::*`）。
+
+> **强烈建议同时并排安装完整版 [Agent Commander](https://github.com/buguoshixc/agent-commander) 插件**：伴生插件只提供 Powertools 子智能体桥接；并排安装完整版后可获得完整可视化控制面板、单 Agent 默认模型/推理强度与配额管理（只读同步到伴生插件）、Git Worktree Diff 审查与合并、交互式高危审批、多任务工作流，以及 `antigravity-subagent` 内部宿主子代理（Orchestrator 模式）。安装方式见上方[方式一：让 Agent 一键安装（推荐）](#方式一让-agent-一键安装推荐)或 [`powertools-mod/README.md`](./powertools-mod/README.md)。
 
 #### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
 
@@ -258,7 +260,7 @@ npm run smoke:qoder
   - **完全权限**（`full-access`）：自动放行工具调用，不再暂停审批。
 - **自动 Worktree 隔离**（`autoWorktree`，默认开启）：开启后，具备写入权限的任务会自动在独立的 Git Worktree 与临时分支中执行，避免多任务并行时相互覆盖工作区文件。
 - **Agent 与模型**分页：
-  - 配置**默认外部 Agent**（`defaultAgentId`）、**默认模型**（由 ACP 实时探测并按 Provider 分组）与**默认推理强度**。
+  - 配置**默认外部 Agent**（`defaultAgentId`）、**默认模型**（由 ACP 实时探测并按 Provider 分组）与**默认推理强度**；**每个 Agent 卡片与编辑表单也支持独立配置 `defaultModel` 与 `defaultReasoningEffort`**（切换 `defaultAgentId` 时保留各自配置，互不串用）。
   - 点击右上角 **刷新探测** 可重新检测本机可用外部 Agent 与模型列表。
   - 点击 **+ 注册外部 Agent** 可新增或编辑自定义 Agent，支持 **ACP (`JSON-RPC stdio`)** 与 **通用 CLI 子进程**（CLI 模式支持 `{{prompt}}`、`{{cwd}}`、`{{model}}`、`{{sessionId}}` 参数模板、`arg` / `stdin` 传参以及 `text` / `ndjson` 输出解析）。
   - 配置调度与容错：全局并发上限（`maxConcurrentTasks`）、单 Agent 并发上限（`perAgentMaxConcurrency`）、RPM 软退避（`rpmBackoffEnabled`、`rpmBackoffMaxWaitMs`）、默认任务超时，以及按 Agent 配置的有序回退链（`fallbackChains`）。
