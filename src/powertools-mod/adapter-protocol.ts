@@ -223,6 +223,8 @@ export function formatAgentShortLabel(agent: Pick<AgentConfig, 'id' | 'name'>): 
       return 'Devin (ACP)';
     case 'openhands-acp':
       return 'OpenHands (ACP)';
+    case 'antigravity-acp':
+      return 'Antigravity (ACP)';
     case 'amp-cli':
       return 'Amp CLI';
     case 'aider-cli':
@@ -251,6 +253,8 @@ export function formatAgentShortLabel(agent: Pick<AgentConfig, 'id' | 'name'>): 
       return 'Droid CLI';
     case 'openhands-cli':
       return 'OpenHands CLI';
+    case 'antigravity-cli':
+      return 'Antigravity CLI';
     default:
       return sanitizeCompanionLabel(agent.name, 32) || agent.id;
   }

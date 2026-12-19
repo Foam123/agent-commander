@@ -6,15 +6,16 @@ description: >-
   Qoder CLI via the agent-commander_commander MCP server. Use whenever planning or delegating
   implementation work to external workers, running multi-node workflows (DAG, Maker-Checker,
   Best-of-N Arena, Map-Reduce), monitoring parallel worktree tasks, resolving high-risk
-  permission approvals, inspecting and merging external agent diffs, or recovering paused
-  workflows after a restart.
+  permission approvals, inspecting and merging external agent diffs, orchestrating the host's
+  own built-in subagents (`agentId="antigravity-subagent"` host handoffs + `complete_host_task`),
+  or recovering paused workflows after a restart.
 ---
 
 # Agent Commander Runbook
 
 Use `call_mcp_tool` against server `agent-commander_commander` to dispatch work to DSH, Qoder Desktop / Qoder CLI, and other configured ACP/CLI agents while keeping Antigravity focused on orchestration, review, and verification.
 
-All 12 existing single-task tools remain backward compatible. Four new model-visible workflow tools — `dispatch_workflow`, `wait_workflow`, `manage_workflow`, and `merge_workflow` — bring the total to 16 model-visible tools.
+All 12 existing single-task tools remain backward compatible. `complete_host_task` finishes tasks routed to the host subagent (`agentId="antigravity-subagent"`). Four model-visible workflow tools — `dispatch_workflow`, `wait_workflow`, `manage_workflow`, and `merge_workflow` — bring the total to 17 model-visible tools.
 
 ## 1. Inspect Capabilities & Default Routing
 1. Call `list_agents` (optionally passing the workspace `cwd`) to read:
@@ -23,7 +24,7 @@ All 12 existing single-task tools remain backward compatible. Four new model-vis
    - Installed external agents with live `models` and `reasoningOptions`
    - Per-agent `quotaStatus` (`level`: `ok` / `warning` / `exceeded`, `blocked`, `reasons`, today/month token & cost, live `RPM`/`TPM`). Avoid dispatching to blocked agents unless the user explicitly requests an override, and inform the user about warning/exceeded agents so they can switch agents or adjust quotas.
    - Any currently active tasks or `pendingApprovals`
-2. Built-in presets to route between: `dsh`, `qoder-desktop`, `qoder-cli`, `claude-acp`, `codex-acp`, `opencode-acp`, and `gemini-cli`. Prefer one whose `installed` and `connected` are both `true`.
+2. Built-in presets to route between: `dsh`, `qoder-desktop`, `qoder-cli`, `claude-acp`, `codex-acp`, `opencode-acp`, `gemini-cli`, `antigravity-acp`, `antigravity-cli` (headless, disabled by default; requires one-time interactive `agy` sign-in), and `antigravity-subagent` (protocol `host`, routes work back to Antigravity's own built-in subagents — see Section 4.1). Prefer one whose `installed` and `connected` are both `true`.
 3. Choose models appropriately:
    - Leave `model` / `reasoningEffort` omitted to use the console's configured default.
    - Override `model` or `reasoningEffort` for a task when complexity warrants a stronger or faster model from the probed `models` list, or when the user specifies one.
@@ -47,6 +48,15 @@ When splitting independent work across modules or files:
 2. Show the user the exact operation `summary`, `reason`, and `riskLevel`, and ask whether to allow once or deny (users can also click directly in the Agent Commander UI panel).
 3. Call `resolve_approval({ approvalId, decision: "allow" | "deny" })`, then call `wait_task({ taskId })` to resume waiting for completion.
 4. For parallel workers paused at the same time, batch them: `resolve_approval({ approvalIds: [...], decision })` or `resolve_approval({ workflowId, decision })` resolves all pending approvals of a workflow. Still present each operation to the user and get confirmation before batch allow or deny; then call `wait_task({ taskIds, ... })` or `wait_workflow` to resume.
+
+## 4.1 Internal Host Subagents (Orchestrator mode)
+`agentId="antigravity-subagent"` is a built-in host-protocol preset that routes a task back to Antigravity's own built-in subagents (`invoke_subagent`) while keeping Agent Commander's worktree isolation, diff review, merge, retries, quota-free usage, and workflows. Loop:
+1. Dispatch with `dispatch_task({ prompt, cwd, agentId: "antigravity-subagent", ... })` (or set `agentId: "antigravity-subagent"` on any `dispatch_workflow` node / pattern role). `dispatch_task` (or `wait_task` / `wait_workflow` / `manage_workflow`) returns a `HOST HANDOFF REQUIRED (hnd_...)` block with suggested `TypeName`, `Model`, `cwd`, and the full subagent prompt. The task stays `running` (pending handoff) until reported.
+2. Run the task with your own `invoke_subagent` using the suggested `TypeName` (`self` for write-capable work, `research` for read-only analysis, `browser` for web UI work), the given `Model`/`Workspace`/`cwd`, and the **exact** prompt between `----- subagent prompt -----` and `----- end prompt -----`.
+3. When the subagent finishes, call `complete_host_task(taskId, status="completed", outputText="<subagent final report>")` — or `status="failed"` with `error` if it failed (this counts as a normal task failure: retries, `fallbackChain`, and `onNodeError` apply). Never fabricate `outputText`; pass the subagent's actual final report.
+4. Then review with `inspect_task_diff` / `merge_task` exactly as for external workers, or let the workflow continue automatically (dependent nodes start once the host node completes).
+- **Parallel handoffs**: dispatch multiple host tasks with `waitMs: 0` (or `wait_task({ taskIds, waitMode: "any" | "all" })`); each pending task's block is returned, and you may run several `invoke_subagent` calls before reporting each with `complete_host_task`.
+- **Mixed workflows**: host nodes and external agent nodes can be freely mixed in one DAG / maker-checker / best-of-n / map-reduce workflow. `wait_workflow` and `manage_workflow(action="status")` list pending host handoffs (with node IDs) so you can execute them immediately.
 
 ## 5. Review, Worktree Lifecycle, Rework, Merge & Discard
 1. **Dirty Workspace Policy & Custom Worktrees**: When `dispatch_task` detects uncommitted changes in the main workspace under default `dirtyPolicy: "ask"`, it returns `requiresDirtyDecision: true` with `dirtyFiles` without creating a worktree or starting a worker. Decide or ask the user, then re-dispatch with `worktreeOptions: { dirtyPolicy: "snapshot-dirty" | "head" }`. `worktreeOptions` also supports `baseRef`, `branchName`, `reuseFromTaskId` (cross-task/cross-agent sequential reuse, write-exclusive / read-shared), `copyFiles`, `symlinkDirs`, and `setupCommands` (repo `.agent-commander.json` `setupCommands` require explicit trust or `allowRepoSetupCommands: true`).

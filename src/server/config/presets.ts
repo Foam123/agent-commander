@@ -19,6 +19,18 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
     enabled: true,
     builtin: true,
   },
+  // Internal host subagents (Orchestrator mode) — tasks are handed back to the Commander host
+  {
+    id: 'antigravity-subagent',
+    name: 'Antigravity Subagent (Host)',
+    description:
+      'Runs the task with the Commander host\'s own built-in subagents (Antigravity invoke_subagent: self / research / browser), Orchestrator-style. The task is handed back to the Commander, which executes it and reports via complete_host_task. Worktree isolation, diff review, merge, retries and workflows work as for external agents.',
+    protocol: 'host',
+    command: 'host',
+    args: [],
+    enabled: true,
+    builtin: true,
+  },
   // DeepSeek Harness Headless CLI — verified locally (`dsh --profile headless --json -`)
   {
     id: 'dsh-headless',
@@ -229,6 +241,49 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
         'workspace-write': ['--approval-mode', 'auto_edit'],
         'workspace-exec': ['--approval-mode', 'auto_edit'],
         'full-access': ['--approval-mode', 'yolo'],
+      },
+    },
+  },
+  // Antigravity CLI (agy) native ACP — one-time interactive sign-in required (`agy`)
+  {
+    id: 'antigravity-acp',
+    name: 'Antigravity CLI (ACP)',
+    description:
+      'Antigravity CLI (agy) over native ACP JSON-RPC stdio (agy acp). Requires a one-time interactive sign-in by running `agy` in a terminal first.',
+    protocol: 'acp',
+    command: 'agy',
+    args: ['acp'],
+    enabled: true,
+    builtin: true,
+  },
+  // Antigravity CLI (agy) headless — disabled fallback alongside enabled Antigravity ACP preset
+  {
+    id: 'antigravity-cli',
+    name: 'Antigravity CLI (Headless)',
+    description:
+      'Antigravity CLI headless mode (agy -p) with model, effort and permission mapping. Requires a one-time interactive sign-in by running `agy` in a terminal first.',
+    protocol: 'cli',
+    command: 'agy',
+    args: [],
+    enabled: false,
+    builtin: true,
+    cliOptions: {
+      promptVia: 'arg',
+      argsTemplate: [
+        '-p',
+        '{{prompt}}',
+        '--model',
+        '{{model}}',
+        '--effort',
+        '{{reasoningEffort}}',
+        '{{permissionArgs}}',
+      ],
+      outputFormat: 'text',
+      permissionArgs: {
+        'read-only': ['--mode', 'plan'],
+        'workspace-write': ['--mode', 'accept-edits'],
+        'workspace-exec': ['--mode', 'accept-edits'],
+        'full-access': ['--dangerously-skip-permissions'],
       },
     },
   },

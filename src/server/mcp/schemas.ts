@@ -77,6 +77,30 @@ export const CancelTaskInputSchema = z.object({
   taskId: z.string().min(1).describe('Task ID to cancel.'),
 });
 
+export const CompleteHostTaskInputSchema = z.object({
+  taskId: z.string().min(1).describe('Task ID from a HOST HANDOFF REQUIRED block.'),
+  status: z
+    .enum(['completed', 'failed'])
+    .optional()
+    .describe('Outcome of the host subagent run (default: completed).'),
+  outputText: z
+    .string()
+    .optional()
+    .describe('The subagent\'s actual final report (required when status="completed").'),
+  error: z.string().optional().describe('Failure reason when status="failed".'),
+  subagentConversationId: z
+    .string()
+    .optional()
+    .describe('Optional host subagent conversation ID for traceability.'),
+  waitMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(150000)
+    .optional()
+    .describe('Optional wait budget in ms for the task to settle (default 30000).'),
+});
+
 export const ResolveApprovalInputSchema = z.object({
   approvalId: z
     .string()
@@ -148,7 +172,7 @@ export const AppSaveAgentInputSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
   name: z.string().min(1),
   description: z.string().optional(),
-  protocol: z.enum(['acp', 'cli']),
+  protocol: z.enum(['acp', 'cli', 'host']),
   command: z.string().min(1),
   fallbackCommands: z.array(z.string().min(1)).optional(),
   args: z.array(z.string()).default([]),

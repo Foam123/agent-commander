@@ -72,6 +72,11 @@ export interface CompanionRunnerDeps {
 }
 
 function defaultCreateAdapter(config: AgentConfig, dataDir: string): ExternalAgentAdapter {
+  if (config.protocol === 'host') {
+    throw new Error(
+      `Agent "${config.id}" uses protocol "host": host-protocol agents (such as antigravity-subagent) run via Agent Commander MCP host handoffs and cannot be spawned as external Powertools subagent processes.`,
+    );
+  }
   return config.protocol === 'acp'
     ? new AcpAdapter(config, undefined, dataDir)
     : new CliAdapter(config);
@@ -286,7 +291,7 @@ export async function runProbeAction(
       });
   const usageLedger = await loadUsageLedgerIfPresent(dataDir);
 
-  const enabledAgents = catalog.agents.filter((a) => a.enabled);
+  const enabledAgents = catalog.agents.filter((a) => a.enabled && a.protocol !== 'host');
   const detections = await Promise.all(
     enabledAgents.map(async (config) => ({
       config,
@@ -528,6 +533,13 @@ export async function runExecAction(
     }
     requestedModel = parsed.model;
     publicSessionId = ephemeral ? '' : CompanionSessionStore.generateSessionId();
+  }
+
+  if (targetConfig.protocol === 'host') {
+    return fail(
+      'unsupported-protocol',
+      `Agent "${targetConfig.id}" uses protocol "host": host-protocol agents run via Agent Commander MCP host handoffs rather than the Powertools external adapter.`,
+    );
   }
 
   const detection = await detectCommandFn(

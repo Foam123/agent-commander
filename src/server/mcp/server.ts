@@ -35,6 +35,7 @@ import {
   AppSaveAgentQuotaInputSchema,
   AppUpdateSettingsInputSchema,
   CancelTaskInputSchema,
+  CompleteHostTaskInputSchema,
   DiscardTaskInputSchema,
   DispatchTaskInputSchema,
   GetTaskStatusInputSchema,
@@ -47,6 +48,7 @@ import {
   ResolveApprovalInputSchema,
   WaitTaskInputSchema,
 } from './schemas.js';
+import { formatHostHandoffBlock, HOST_PROMPT_TEXT_LIMIT } from './host-handoff-text.js';
 import { registerWorkflowMcpTools } from './workflow-tools.js';
 
 export const PANEL_URI = 'ui://agent-commander/panel.html';
@@ -148,6 +150,14 @@ function compactTaskForModel(task: TaskRecord): Record<string, unknown> {
       outputPreview: t.outputPreview,
     })),
     pendingApprovals: task.pendingApprovals,
+    ...(task.hostHandoff
+      ? {
+          hostHandoff: {
+            ...task.hostHandoff,
+            prompt: task.hostHandoff.prompt.slice(0, HOST_PROMPT_TEXT_LIMIT),
+          },
+        }
+      : {}),
     changedFiles: task.diffSummary?.changedFiles,
     diffStat: task.diffSummary?.statText,
     usage: task.usage,
@@ -270,6 +280,9 @@ function summarizeTaskText(task: TaskRecord): string {
     task.worktree?.skippedSetupCommands && task.worktree.skippedSetupCommands.length > 0
       ? `\nSkipped untrusted repo setupCommands: ${task.worktree.skippedSetupCommands.join(' ; ')} (add repo to worktreeDefaults.trustedSetupRepos or pass worktreeOptions.allowRepoSetupCommands=true to execute).`
       : '';
+  if (task.hostHandoff?.state === 'pending') {
+    return `${header}${skippedSetupNote}\n${formatHostHandoffBlock(task.hostHandoff)}`;
+  }
   if (task.status === 'waiting_approval' && task.pendingApprovals.length > 0) {
     const first = task.pendingApprovals[0]!;
     return `${header}${skippedSetupNote}\nApproval required (${first.approvalId}): ${first.summary}\nReason: ${first.reason}\nCall resolve_approval(approvalId="${first.approvalId}", decision="allow"|"deny") or approve in Agent Commander panel.`;
@@ -400,13 +413,13 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     }),
   );
 
-  // 2. Model-visible tools (10 tools)
+  // 2. Model-visible tools (11 single-task tools; 6 more workflow tools registered below)
   server.registerTool(
     'list_agents',
     {
       title: 'List External Agents',
       description:
-        'Check commander mode status, default permission tier, installed external agents (DSH, Qoder Desktop / Qoder CN, and other ACP or CLI agents), live available models/reasoning options, and active tasks.',
+        'Check commander mode status, default permission tier, installed external agents (DSH, Qoder Desktop / Qoder CN, and other ACP or CLI agents), live available models/reasoning options, and active tasks. Agent agentId="antigravity-subagent" (protocol host) routes work back to the host\'s own built-in subagents via host handoffs.',
       inputSchema: ListAgentsInputSchema,
       annotations: READ_ONLY_ANNOTATIONS,
     },
@@ -492,7 +505,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     {
       title: 'Dispatch Task to External Agent',
       description:
-        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups.',
+        'Delegate a coding, refactoring, debugging, or shell task to an external agent (such as DSH, Qoder Desktop / Qoder CN, or another ACP or CLI worker). Supports hybrid async wait (waitMs=0 for parallel fan-out), Git worktree isolation, model overrides, and multi-turn sessionId follow-ups. Use agentId="antigravity-subagent" to route work back to the host\'s own built-in subagents (Orchestrator mode): the response contains a HOST HANDOFF block to run with invoke_subagent, then report back via complete_host_task.',
       inputSchema: DispatchTaskInputSchema,
     },
     async (args) => {
@@ -523,6 +536,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
           waitMode: args.waitMode,
           waitMs: args.waitMs,
         });
+        const pendingHostBlocks = tasks
+          .filter((task) => task.hostHandoff?.state === 'pending')
+          .map((task) => formatHostHandoffBlock(task.hostHandoff!));
         const summary = [
           `Waited for ${tasks.length} task(s) (waitMode=${waitMode}):`,
           ...tasks.map((task) => {
@@ -533,6 +549,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
             const error = task.error ? ` error="${task.error}"` : '';
             return `- [${task.taskId}] agent=${task.agentId} status=${task.status}${approvals}${error}`;
           }),
+          ...(pendingHostBlocks.length > 0 ? ['', ...pendingHostBlocks] : []),
         ].join('\n');
         return {
           content: [{ type: 'text', text: summary }],
@@ -596,6 +613,30 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
     },
     async (args) => {
       const task = await taskManager.cancelTask(args.taskId);
+      return {
+        content: [{ type: 'text', text: summarizeTaskText(task) }],
+        structuredContent: compactTaskForModel(task),
+      };
+    },
+  );
+
+  server.registerTool(
+    'complete_host_task',
+    {
+      title: 'Complete Host Handoff Task',
+      description:
+        'Submit the result of a host handoff after running it with your own built-in subagent (invoke_subagent). Required to finish tasks routed to agentId="antigravity-subagent". Never fabricate outputText — pass the subagent\'s actual final report.',
+      inputSchema: CompleteHostTaskInputSchema,
+    },
+    async (args) => {
+      const task = await taskManager.completeHostTask({
+        taskId: args.taskId,
+        status: args.status,
+        outputText: args.outputText,
+        error: args.error,
+        subagentConversationId: args.subagentConversationId,
+        waitMs: args.waitMs,
+      });
       return {
         content: [{ type: 'text', text: summarizeTaskText(task) }],
         structuredContent: compactTaskForModel(task),

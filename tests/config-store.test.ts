@@ -12,6 +12,7 @@ import {
   SchedulingSettingsSchema,
 } from '../src/server/config/store.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
+import { AppSaveAgentInputSchema } from '../src/server/mcp/schemas.js';
 import type { AgentConfig, AgentQuotaConfig } from '../src/shared/types.js';
 
 const tempDirs: string[] = [];
@@ -253,7 +254,7 @@ describe('ConfigStore scheduling', () => {
 });
 
 describe('ConfigStore builtin preset merge', () => {
-  it('merges all 40 builtin presets onto an older saved config, backfills claude-acp fallback alias, and validates opencode dialect', async () => {
+  it('merges all 43 builtin presets onto an older saved config, backfills claude-acp fallback alias, and validates opencode dialect', async () => {
     const dir = await makeTempDir();
     await writeFile(
       path.join(dir, 'config.json'),
@@ -296,8 +297,8 @@ describe('ConfigStore builtin preset merge', () => {
 
     const store = new ConfigStore(dir);
     const loaded = await store.load();
-    expect(BUILTIN_AGENT_PRESETS).toHaveLength(40);
-    expect(new Set(BUILTIN_AGENT_PRESETS.map((p) => p.id)).size).toBe(40);
+    expect(BUILTIN_AGENT_PRESETS).toHaveLength(43);
+    expect(new Set(BUILTIN_AGENT_PRESETS.map((p) => p.id)).size).toBe(43);
     expect(loaded.agents).toHaveLength(BUILTIN_AGENT_PRESETS.length + 1);
 
     for (const preset of BUILTIN_AGENT_PRESETS) {
@@ -332,6 +333,83 @@ describe('ConfigStore builtin preset merge', () => {
           outputFormat: 'ndjson',
           ndjsonDialect: 'bogus',
         },
+      }),
+    ).toThrow();
+  });
+
+  it('ships host subagent and Antigravity CLI presets and accepts protocol host in schemas', () => {
+    const byId = new Map(BUILTIN_AGENT_PRESETS.map((preset) => [preset.id, preset]));
+
+    const hostPreset = byId.get('antigravity-subagent');
+    expect(hostPreset).toBeDefined();
+    expect(hostPreset?.protocol).toBe('host');
+    expect(hostPreset?.command).toBe('host');
+    expect(hostPreset?.args).toEqual([]);
+    expect(hostPreset?.enabled).toBe(true);
+    expect(hostPreset?.builtin).toBe(true);
+    expect(hostPreset?.description).toContain('invoke_subagent');
+    expect(hostPreset?.description).toContain('complete_host_task');
+
+    const agyAcp = byId.get('antigravity-acp');
+    expect(agyAcp).toBeDefined();
+    expect(agyAcp?.protocol).toBe('acp');
+    expect(agyAcp?.command).toBe('agy');
+    expect(agyAcp?.args).toEqual(['acp']);
+    expect(agyAcp?.enabled).toBe(true);
+    expect(agyAcp?.builtin).toBe(true);
+    expect(agyAcp?.description?.toLowerCase()).toContain('sign-in');
+
+    const agyCli = byId.get('antigravity-cli');
+    expect(agyCli).toBeDefined();
+    expect(agyCli?.protocol).toBe('cli');
+    expect(agyCli?.command).toBe('agy');
+    expect(agyCli?.enabled).toBe(false);
+    expect(agyCli?.builtin).toBe(true);
+    expect(agyCli?.cliOptions?.promptVia).toBe('arg');
+    expect(agyCli?.cliOptions?.argsTemplate).toEqual([
+      '-p',
+      '{{prompt}}',
+      '--model',
+      '{{model}}',
+      '--effort',
+      '{{reasoningEffort}}',
+      '{{permissionArgs}}',
+    ]);
+    expect(agyCli?.cliOptions?.outputFormat).toBe('text');
+    expect(agyCli?.cliOptions?.resumeArgsTemplate).toBeUndefined();
+    expect(agyCli?.cliOptions?.permissionArgs).toEqual({
+      'read-only': ['--mode', 'plan'],
+      'workspace-write': ['--mode', 'accept-edits'],
+      'workspace-exec': ['--mode', 'accept-edits'],
+      'full-access': ['--dangerously-skip-permissions'],
+    });
+    expect(AgentConfigSchema.parse(structuredClone(agyCli)).protocol).toBe('cli');
+    expect(AgentConfigSchema.parse(structuredClone(hostPreset)).protocol).toBe('host');
+
+    expect(() =>
+      AgentConfigSchema.parse({
+        id: 'bogus-protocol',
+        name: 'Bogus',
+        protocol: 'bogus',
+        command: 'node',
+        args: [],
+      }),
+    ).toThrow();
+
+    const savedViaMcp = AppSaveAgentInputSchema.parse({
+      id: 'custom-host',
+      name: 'Custom Host',
+      protocol: 'host',
+      command: 'host',
+      args: [],
+      enabled: true,
+    });
+    expect(savedViaMcp.protocol).toBe('host');
+    expect(() =>
+      AppSaveAgentInputSchema.parse({
+        id: 'bad-mcp-protocol',
+        name: 'Bad',
+        protocol: 'bogus',
       }),
     ).toThrow();
   });

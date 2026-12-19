@@ -788,6 +788,7 @@ describe('Powertools Companion Adapter', () => {
       'aider-cli',
       'continue-cli',
       'crush-cli',
+      'antigravity-subagent',
       'trae-cli',
       'opencode-cli',
       'qwen-cli',
@@ -798,8 +799,10 @@ describe('Powertools Companion Adapter', () => {
       'qoder-cli-headless',
       'droid-cli',
       'openhands-cli',
+      'antigravity-acp',
+      'antigravity-cli',
     ];
-    expect(expectedIds).toHaveLength(40);
+    expect(expectedIds).toHaveLength(43);
     expect(sorted.map((a) => a.id)).toEqual(expectedIds);
 
     const seenDetections: Array<{ command: string; fallbackCommands?: string[] }> = [];
@@ -857,11 +860,17 @@ describe('Powertools Companion Adapter', () => {
       'aider-cli',
       'continue-cli',
       'crush-cli',
+      'antigravity-acp',
       'trae-cli',
     ];
     for (const id of enabledIds) {
       expect(slugs).toContain(`${id}/default`);
     }
+    // Host-protocol presets run via Agent Commander MCP host handoffs, never as external processes
+    expect(slugs).not.toContain('antigravity-subagent/default');
+    expect(seenDetections.some((d) => d.command === 'host')).toBe(false);
+    const agAcpEntry = probeRes.models?.find((m) => m.model === 'antigravity-acp/default');
+    expect(agAcpEntry?.displayName).toContain('Antigravity (ACP)');
     // Disabled fallback presets must not be exposed until the user enables them
     for (const id of [
       'dsh-headless',
@@ -874,6 +883,7 @@ describe('Powertools Companion Adapter', () => {
       'qoder-cli-headless',
       'droid-cli',
       'openhands-cli',
+      'antigravity-cli',
     ]) {
       expect(slugs).not.toContain(`${id}/default`);
     }
@@ -902,7 +912,7 @@ describe('Powertools Companion Adapter', () => {
     expect(emptyRes.error ?? '').not.toMatch(/[\u00b7\u2022\u2027\u30fb]/);
   });
 
-  it('formats short labels for all 24 newly added ACP and CLI presets', () => {
+  it('formats short labels for all 26 newly added ACP and CLI presets', () => {
     const expectedLabels: Record<string, string> = {
       'kiro-acp': 'Kiro CLI (ACP)',
       'junie-acp': 'Junie (ACP)',
@@ -914,6 +924,7 @@ describe('Powertools Companion Adapter', () => {
       'amp-acp': 'Amp (ACP)',
       'devin-acp': 'Devin (ACP)',
       'openhands-acp': 'OpenHands (ACP)',
+      'antigravity-acp': 'Antigravity (ACP)',
       'amp-cli': 'Amp CLI',
       'aider-cli': 'Aider CLI',
       'continue-cli': 'Continue CLI',
@@ -928,8 +939,9 @@ describe('Powertools Companion Adapter', () => {
       'qoder-cli-headless': 'Qoder CLI (Headless)',
       'droid-cli': 'Droid CLI',
       'openhands-cli': 'OpenHands CLI',
+      'antigravity-cli': 'Antigravity CLI',
     };
-    expect(Object.keys(expectedLabels)).toHaveLength(24);
+    expect(Object.keys(expectedLabels)).toHaveLength(26);
     const byId = new Map(BUILTIN_AGENT_PRESETS.map((p) => [p.id, p]));
     for (const [id, label] of Object.entries(expectedLabels)) {
       const preset = byId.get(id);
@@ -938,6 +950,48 @@ describe('Powertools Companion Adapter', () => {
       expect(actual, id).toBe(label);
       expect(actual).not.toMatch(/[\u00b7\u2022\u2027\u30fb\u0000-\u001f\u007f-\u009f]/);
     }
+  });
+
+  it('rejects host-protocol agents in run action with unsupported-protocol before detection or spawn', async () => {
+    const hostPreset = BUILTIN_AGENT_PRESETS.find((p) => p.id === 'antigravity-subagent');
+    expect(hostPreset?.protocol).toBe('host');
+
+    let detectCalls = 0;
+    let adapterCreated = false;
+    const events: NdjsonEvent[] = [];
+    const res = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'delegate to host',
+        cwd: workspaceDir,
+        model: 'antigravity-subagent/default',
+      },
+      {
+        dataDir,
+        loadCatalog: () => ({
+          agents: [makeAgent('dsh', 'DSH'), structuredClone(hostPreset!)],
+          defaultAgentId: 'dsh',
+        }),
+        detectCommandFn: async () => {
+          detectCalls += 1;
+          return { installed: true };
+        },
+        emit: (ev) => events.push(ev),
+        createAdapter: (cfg) => {
+          adapterCreated = true;
+          return new MockAdapter(cfg);
+        },
+      },
+    );
+
+    expect(res).toEqual({ ok: false, exitCode: 1 });
+    expect(detectCalls).toBe(0);
+    expect(adapterCreated).toBe(false);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: 'error', code: 'unsupported-protocol' });
+    const errorEv = events[0] as Extract<NdjsonEvent, { type: 'error' }>;
+    expect(errorEv.message).toContain('antigravity-subagent');
+    expect(errorEv.message).toContain('host handoffs');
   });
 
   it('forwards Powertools 4-tier permissions into CliAdapter subprocesses, reports split usage, and keeps ephemeral zero-disk', async () => {

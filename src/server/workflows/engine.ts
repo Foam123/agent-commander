@@ -5,6 +5,7 @@ import path from 'node:path';
 import type {
   AgentQuotaStatus,
   FallbackTarget,
+  HostHandoff,
   IsolationMode,
   NodeWorkspaceMode,
   PendingApproval,
@@ -224,6 +225,7 @@ export interface ManageWorkflowResult {
   action: ManageWorkflowAction;
   workflow: WorkflowRecord;
   pendingApprovals?: PendingApproval[];
+  pendingHostHandoffs?: HostHandoff[];
   usageTotals?: WorkflowUsageTotals;
   scheduling?: SchedulingSnapshot;
   mergeResult?: WorkflowMergeResult;
@@ -759,6 +761,7 @@ export class WorkflowEngine {
       status !== 'waiting_approval' || !this.isStaleWaitingApproval(workflowId);
     if (
       waitMs === 0 ||
+      this.hasPendingHostHandoff(workflowId) ||
       (DEFAULT_WAIT_STATUSES.includes(workflow.status) && isBlockedStatus(workflow.status))
     ) {
       return structuredClone(workflow);
@@ -792,6 +795,7 @@ export class WorkflowEngine {
       ) {
         return true;
       }
+      if (this.hasPendingHostHandoff(workflowId)) return true;
       if (mode === 'any_event') return anyEventReached();
       return false;
     };
@@ -980,6 +984,28 @@ export class WorkflowEngine {
       const task = this.taskManager.getTask(node.taskId);
       return task === undefined || task.status !== 'waiting_approval';
     });
+  }
+
+  private hasPendingHostHandoff(workflowId: string): boolean {
+    const workflow = this.workflows.get(workflowId);
+    if (!workflow) return false;
+    for (const node of workflow.nodes) {
+      if (!node.taskId) continue;
+      if (
+        node.status === 'pending' ||
+        node.status === 'completed' ||
+        node.status === 'failed' ||
+        node.status === 'skipped' ||
+        node.status === 'cancelled'
+      ) {
+        continue;
+      }
+      const task = this.taskManager.getTask(node.taskId);
+      if (task && task.status === 'running' && task.hostHandoff?.state === 'pending') {
+        return true;
+      }
+    }
+    return false;
   }
 
   private handleTaskEvent(task: TaskRecord): Promise<void> {
@@ -1886,11 +1912,18 @@ export class WorkflowEngine {
         const pendingApprovals = this.taskManager
           .listPendingApprovals()
           .filter((approval) => taskIds.has(approval.taskId));
+        const pendingHostHandoffs =
+          typeof this.taskManager.listPendingHostHandoffs === 'function'
+            ? this.taskManager
+                .listPendingHostHandoffs()
+                .filter((handoff) => taskIds.has(handoff.taskId))
+            : [];
         return {
           ok: true,
           action: 'status',
           workflow: structuredClone(workflow),
           pendingApprovals,
+          pendingHostHandoffs,
           usageTotals: this.aggregateWorkflowUsage(workflow),
           scheduling: this.taskManager.getSchedulingSnapshot(),
         };

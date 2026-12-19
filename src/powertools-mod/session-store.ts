@@ -63,6 +63,8 @@ const AGENT_PRIORITY = new Map<string, number>([
   ['qoder-cli-headless', 37],
   ['droid-cli', 38],
   ['openhands-cli', 39],
+  ['antigravity-acp', 40],
+  ['antigravity-cli', 41],
 ]);
 
 function readCleanDirEnv(value: string | undefined): string | undefined {

@@ -2,6 +2,7 @@ import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type {
+  HostHandoff,
   WorkflowMergeResult,
   WorkflowNode,
   WorkflowRecord,
@@ -15,6 +16,7 @@ import {
   type ManageWorkflowResult,
   type MergeWorkflowInput,
 } from '../workflows/engine.js';
+import { formatHostHandoffBlock } from './host-handoff-text.js';
 
 // Kept local (rather than imported from schemas.ts) so schemas.ts can safely
 // re-export this module without creating a circular evaluation order.
@@ -446,6 +448,46 @@ function formatWorkflowSummary(workflow: WorkflowRecord): string {
   return [header, meta, ...nodeLines, ...hints].join('\n');
 }
 
+function formatPendingHostHandoffsSection(
+  entries: Array<{ nodeId?: string; handoff: HostHandoff }>,
+): string | undefined {
+  if (entries.length === 0) return undefined;
+  const lines = [`Pending host handoffs (${entries.length}):`];
+  for (const { nodeId, handoff } of entries) {
+    lines.push(
+      `${nodeId ? `node=${nodeId} ` : ''}[${handoff.taskId}] agent=${handoff.agentId} status=running${handoff.sessionId ? ` session=${handoff.sessionId}` : ''}`,
+    );
+    lines.push(formatHostHandoffBlock(handoff));
+  }
+  return lines.join('\n');
+}
+
+function collectWorkflowPendingHostHandoffs(
+  workflow: WorkflowRecord,
+  taskManager: TaskManager,
+): Array<{ nodeId: string; handoff: HostHandoff }> {
+  const entries: Array<{ nodeId: string; handoff: HostHandoff }> = [];
+  if (typeof taskManager.getTask !== 'function') return entries;
+  for (const node of workflow.nodes) {
+    if (!node.taskId) continue;
+    const task = taskManager.getTask(node.taskId);
+    if (task && task.status === 'running' && task.hostHandoff?.state === 'pending') {
+      entries.push({ nodeId: node.nodeId, handoff: task.hostHandoff });
+    }
+  }
+  return entries;
+}
+
+function formatWorkflowWithHostHandoffs(
+  workflow: WorkflowRecord,
+  taskManager: TaskManager,
+): string {
+  const section = formatPendingHostHandoffsSection(
+    collectWorkflowPendingHostHandoffs(workflow, taskManager),
+  );
+  return section ? `${formatWorkflowSummary(workflow)}\n${section}` : formatWorkflowSummary(workflow);
+}
+
 function formatManageResultText(result: ManageWorkflowResult): string {
   const lines = [
     `manage_workflow action=${result.action} ok=${result.ok}`,
@@ -463,6 +505,19 @@ function formatManageResultText(result: ManageWorkflowResult): string {
         `- ${approval.approvalId} task=${approval.taskId} tool=${approval.toolName} summary="${truncateLine(approval.summary)}"`,
       );
     }
+  }
+  if (result.pendingHostHandoffs && result.pendingHostHandoffs.length > 0) {
+    const nodeIdByTaskId = new Map<string, string>();
+    for (const node of result.workflow.nodes) {
+      if (node.taskId) nodeIdByTaskId.set(node.taskId, node.nodeId);
+    }
+    const section = formatPendingHostHandoffsSection(
+      result.pendingHostHandoffs.map((handoff) => ({
+        nodeId: nodeIdByTaskId.get(handoff.taskId),
+        handoff,
+      })),
+    );
+    if (section) lines.push(section);
   }
   if (result.usageTotals) {
     const costParts = Object.entries(result.usageTotals.totalCostByCurrency).map(
@@ -574,14 +629,14 @@ export function registerWorkflowMcpTools(
     {
       title: 'Dispatch Workflow',
       description:
-        'Dispatch an autonomous multi-node workflow (DAG, maker-checker, best-of-n arena, or map-reduce) to external agents with dependency injection, worktree isolation, gates, budgets, and fallback chains.',
+        'Dispatch an autonomous multi-node workflow (DAG, maker-checker, best-of-n arena, or map-reduce) to external agents with dependency injection, worktree isolation, gates, budgets, and fallback chains. Nodes with agentId="antigravity-subagent" route work back to the host\'s own built-in subagents (Orchestrator mode); responses include a Pending host handoffs section to execute with invoke_subagent and report via complete_host_task.',
       inputSchema: DispatchWorkflowInputSchema,
     },
     async (args) => {
       const engine = await resolveWorkflowEngine();
       const workflow = await engine.dispatchWorkflow(args as DispatchWorkflowInput);
       return {
-        content: [{ type: 'text', text: formatWorkflowSummary(workflow) }],
+        content: [{ type: 'text', text: formatWorkflowWithHostHandoffs(workflow, taskManager) }],
         structuredContent: compactWorkflowForModel(workflow),
       };
     },
@@ -602,7 +657,7 @@ export function registerWorkflowMcpTools(
         ...(args.waitMs !== undefined ? { waitMs: args.waitMs } : {}),
       });
       return {
-        content: [{ type: 'text', text: formatWorkflowSummary(workflow) }],
+        content: [{ type: 'text', text: formatWorkflowWithHostHandoffs(workflow, taskManager) }],
         structuredContent: compactWorkflowForModel(workflow),
       };
     },

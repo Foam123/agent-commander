@@ -1,6 +1,7 @@
 import type {
   AgentConfig,
   CliPermissionTier,
+  HostHandoff,
   ModelOption,
   ReasoningOption,
   ToolActivity,
@@ -39,6 +40,7 @@ export interface AdapterTurnCallbacks {
     request: AdapterPermissionRequest,
     signal: AbortSignal,
   ) => Promise<'allow' | 'deny' | 'cancelled'>;
+  onHostHandoff?: (handoff: HostHandoff) => void;
 }
 
 export interface AdapterTurnRequest {
@@ -48,6 +50,7 @@ export interface AdapterTurnRequest {
   model?: string;
   reasoningEffort?: string;
   permission?: CliPermissionTier;
+  taskId?: string;
 }
 
 export interface AdapterTurnResult {

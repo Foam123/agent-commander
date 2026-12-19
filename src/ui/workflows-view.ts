@@ -726,6 +726,7 @@ function renderNodeDetailDrawer(
           <strong class="ac-card-title" style="margin-left:6px;">${escapeHtml(title)}</strong>
           <span class="ac-muted ac-mono" style="margin-left:6px;">${nodeId}</span>
           ${node.kind === 'gate' ? '<span class="ac-badge ac-badge--warn" style="margin-left:4px;">门禁</span>' : ''}
+          ${task?.hostHandoff?.state === 'pending' ? '<span class="ac-badge ac-badge--warn" style="margin-left:4px;" title="Host 交接等待指挥官调用内置子代理执行">等待指挥官执行</span>' : ''}
           ${attempts > 1 ? `<span class="ac-badge ac-badge--warn" style="margin-left:4px;">#${attempts}</span>` : ''}
           ${(task?.fallbackHistory?.length ?? 0) > 0 ? '<span class="ac-badge ac-badge--warn" style="margin-left:4px;">FB</span>' : ''}
         </div>
@@ -734,6 +735,11 @@ function renderNodeDetailDrawer(
       <div class="ac-muted ac-mono">
         Agent: ${escapeHtml(node.agentId ?? '默认')}${node.model ? ` · 模型: ${escapeHtml(node.model)}` : ''}${node.reasoningEffort ? ` · 推理: ${escapeHtml(node.reasoningEffort)}` : ''} · 工作区: ${escapeHtml(node.workspaceMode)}${attempts > 0 ? ` · 尝试次数: ${attempts}` : ''}${durationMs !== undefined ? ` · 耗时: ${escapeHtml(formatDuration(durationMs))}` : ''}
       </div>
+      ${
+        task?.hostHandoff?.state === 'pending'
+          ? `<div class="ac-muted ac-mono">Host 交接 ${escapeHtml(task.hostHandoff.handoffId)} · 建议子代理: ${escapeHtml(task.hostHandoff.suggestedSubagent)} · cwd: ${escapeHtml(task.hostHandoff.cwd)}</div>`
+          : ''
+      }
       ${
         node.gatePrompt || node.gateReason || node.gateDecision
           ? `<div class="ac-node-detail-block">
@@ -1164,6 +1170,12 @@ export function renderTaskBadges(task: TaskRecord): string {
       `<span class="ac-badge ac-badge--warn" style="margin-left:4px;" title="${escapeHtml(title)}">${escapeHtml(`排队${positionPart}${reasonPart}`)}</span>`,
     );
   }
+  if (task.hostHandoff?.state === 'pending') {
+    const title = `Host 交接 ${task.hostHandoff.handoffId} · 建议子代理: ${task.hostHandoff.suggestedSubagent} · cwd: ${task.hostHandoff.cwd}`;
+    badges.push(
+      `<span class="ac-badge ac-badge--warn" style="margin-left:4px;" title="${escapeHtml(title)}">等待指挥官执行</span>`,
+    );
+  }
 
   const retryParts: string[] = [];
   if (task.timeoutMs !== undefined) {
@@ -1435,6 +1447,14 @@ export function renderTaskCard(
         cwd: ${escapeHtml(task.effectiveCwd)}${task.model ? ` · model: ${escapeHtml(task.model)}` : ''}${task.sessionId ? ` · ses: ${escapeHtml(task.sessionId.slice(0, 12))}` : ''}
       </div>
 
+      ${
+        task.hostHandoff
+          ? `<div class="ac-muted ac-mono">
+        host handoff: ${escapeHtml(task.hostHandoff.handoffId)} · 状态: ${escapeHtml(task.hostHandoff.state)} · 建议子代理: ${escapeHtml(task.hostHandoff.suggestedSubagent)} · cwd: ${escapeHtml(task.hostHandoff.cwd)}${task.hostHandoff.suggestedModel ? ` · model: ${escapeHtml(task.hostHandoff.suggestedModel)}` : ''}
+      </div>`
+          : ''
+      }
+
       ${renderTaskMetricsBar(task)}
 
       ${task.isolationFallbackReason ? `<div class="ac-muted">ⓘ ${escapeHtml(task.isolationFallbackReason)}</div>` : ''}
@@ -1560,16 +1580,17 @@ function renderAgentForm(options: {
             <select class="ac-select" name="protocol" id="agent-form-protocol">
               <option value="acp" ${protocol === 'acp' ? 'selected' : ''}>ACP (JSON-RPC stdio)</option>
               <option value="cli" ${protocol === 'cli' ? 'selected' : ''}>通用 CLI 子进程</option>
+              <option value="host" ${protocol === 'host' ? 'selected' : ''}>Host 内置子代理 (invoke_subagent)</option>
             </select>
           </div>
-          <div class="ac-field">
+          <div class="ac-field" id="agent-command-field" style="${protocol === 'host' ? 'display:none;' : ''}">
             <label class="ac-label">可执行命令</label>
-            <input class="ac-input" name="command" required value="${escapeHtml(editing?.command ?? '')}" placeholder="例如 dsh 或 claude-code-acp" />
+            <input class="ac-input" name="command" ${protocol === 'host' ? 'disabled' : 'required'} value="${escapeHtml(editing?.command ?? '')}" placeholder="例如 dsh 或 claude-code-acp" />
           </div>
         </div>
-        <div class="ac-field">
+        <div class="ac-field" id="agent-args-field" style="${protocol === 'host' ? 'display:none;' : ''}">
           <label class="ac-label">固定启动参数 (空格分隔)</label>
-          <input class="ac-input" name="args" value="${escapeHtml(editing?.args?.join(' ') ?? '')}" placeholder="例如 --profile acp" />
+          <input class="ac-input" name="args" ${protocol === 'host' ? 'disabled' : ''} value="${escapeHtml(editing?.args?.join(' ') ?? '')}" placeholder="例如 --profile acp" />
         </div>
         <div class="ac-field">
           <label class="ac-label">备选命令别名 (逗号或空格分隔，可选)</label>
@@ -1675,7 +1696,13 @@ export function renderAgentsTabView(
       : a.connected
         ? 'ac-badge ac-badge--ok'
         : 'ac-badge ac-badge--info';
-    const badgeText = !a.installed ? '未安装' : a.connected ? 'ACP 已连接' : '已就绪';
+    const badgeText = !a.installed
+      ? '未安装'
+      : a.protocol === 'host'
+        ? 'Host 可用'
+        : a.connected
+          ? 'ACP 已连接'
+          : '已就绪';
     const providers = [...new Set(a.models.map((m) => m.provider).filter(Boolean))] as string[];
     return `
       <div class="ac-card ac-agent-card" data-key="agent:${escapeHtml(a.id)}">
@@ -1700,7 +1727,7 @@ export function renderAgentsTabView(
           </div>
         </div>
         <div class="ac-muted ac-mono ac-agent-cmd">
-          cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.fallbackCommands?.length ? ` (aliases: ${escapeHtml(a.fallbackCommands.join(', '))})` : ''}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}
+          ${a.protocol === 'host' ? 'host: 由指挥官内置子代理执行 (invoke_subagent) + complete_host_task 回报' : `cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.fallbackCommands?.length ? ` (aliases: ${escapeHtml(a.fallbackCommands.join(', '))})` : ''}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}`}
         </div>
         ${a.description ? `<div class="ac-muted">${escapeHtml(a.description)}</div>` : ''}
         ${a.id === 'dsh' ? `<div class="ac-muted">ⓘ 自动同步 DSH Web/Desktop 的第三方 API 配置；在 DSH 新增接口后点击「刷新」即可加载。</div>` : ''}

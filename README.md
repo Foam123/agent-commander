@@ -2,12 +2,16 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 40 built-in ACP/CLI presets) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
+An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN plugin**. It orchestrates external coding agents (DeepSeek Harness / DSH, Qoder Desktop, Qoder CLI, Claude Code, Codex, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI, OpenCode, Kiro, Junie, Goose, Auggie, Mistral Vibe, Cline, Factory Droid, Amp, Devin, OpenHands, Aider, Continue, Crush, Trae Agent, and more — 43 built-in presets including ACP, CLI, and an internal host subagent) from the host agent as commander, with tiered permissions, Git worktree isolation, multi-node workflow orchestration, and a unified control panel.
 
 ## Key Features
 
 - **ACP & CLI Adapters**: Persistent Agent Client Protocol (ACP) JSON-RPC stdio sessions (with `session/resume` and `session/load` fallback) plus multi-dialect NDJSON (`dsh`, `claude`, `codex`, `gemini`, `opencode`, `generic`) headless CLI execution with tier-mapped CLI permission flags and `fallbackCommands` alias resolution.
-- **Built-in Agent Presets (40 total)**:
+- **Internal Host Subagents (Orchestrator Mode)**: Built-in `antigravity-subagent` preset (protocol `host`) routes tasks back to the Commander host's own built-in subagents via `invoke_subagent`. `dispatch_task({ agentId: "antigravity-subagent", ... })` and workflow nodes with that `agentId` return a `HOST HANDOFF REQUIRED` block (suggested `TypeName`/`Model`/`cwd` + exact prompt); the Commander executes it and reports the real final report via `complete_host_task`. Worktree isolation, diff review, merge, retries, workflows, and pending-handoff waits work identically to external agents, and host tasks consume no external token quota.
+- **Antigravity CLI Presets (`agy`)**: `antigravity-acp` (`agy acp` over native ACP JSON-RPC stdio) and `antigravity-cli` (headless `agy -p` with `--model`, `--effort`, `--mode` / `--dangerously-skip-permissions` permission mapping, disabled by default). Both require a one-time interactive sign-in by running `agy` in a terminal first.
+- **Built-in Agent Presets (43 total)**:
+  - **Internal host subagent**:
+    - `antigravity-subagent` — Runs the task with Antigravity's own built-in subagents (`invoke_subagent`: `self` / `research` / `browser`), Orchestrator-style (`complete_host_task`).
   - **Locally verified on real runtimes**:
     - `dsh` — DeepSeek Harness over persistent ACP (`dsh --profile acp`, default)
     - `dsh-headless` — DeepSeek Harness one-shot CLI fallback (`--profile headless --json`, disabled by default)
@@ -15,6 +19,7 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
     - `qoder-cli` — Qoder CLI / Qoder CN CLI (`qodercli --acp`, fallback `qoderclicn --acp`)
   - **Preset per official specifications (verified with mock subprocess & protocol unit tests; community hardware feedback welcome)**:
     - **ACP presets**:
+      - `antigravity-acp` — Antigravity CLI native ACP (`agy acp`; one-time interactive `agy` sign-in required)
       - `claude-acp` — Claude Code ACP (`claude-code-acp`, fallback alias `claude-agent-acp`)
       - `codex-acp` — OpenAI Codex ACP (`codex-acp`)
       - `gemini-acp` — Google Gemini CLI native ACP (`gemini --acp`; legacy `--experimental-acp`)
@@ -43,7 +48,8 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
       - `continue-cli` — Continue CLI `cn` headless mode (`cn -p --silent`)
       - `crush-cli` — Charm Crush headless CLI (`crush run --session`)
       - `trae-cli` — Trae Agent headless CLI (`trae-cli run`)
-    - **Headless CLI fallback presets (9 total, disabled by default alongside their enabled ACP counterparts)**:
+    - **Headless CLI fallback presets (10 total, disabled by default alongside their enabled ACP counterparts)**:
+      - `antigravity-cli` — Antigravity CLI headless mode (`agy -p --model --effort --mode`, permission flags; one-time interactive `agy` sign-in required)
       - `opencode-cli` — OpenCode headless CLI fallback (`opencode run --format json`, OpenCode NDJSON dialect)
       - `qwen-cli` — Qwen Code headless `stream-json` fallback (`qwen -p --output-format stream-json`)
       - `kimi-cli` — Kimi Code CLI headless `stream-json` fallback (`kimi -p --output-format stream-json`)
@@ -56,7 +62,7 @@ An MCP server/app shipped as an **Antigravity plugin** and a **Qoder / Qoder CN 
   - Plus custom ACP/CLI agent registration via the control panel UI.
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation; pending approvals can be resolved individually or in batches by `approvalIds` or `workflowId`.
 - **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks with configurable dirty policies (`dirtyPolicy`: `ask` / `snapshot-dirty` / `head` / `fail`), asset hydration (`copyFiles`, `symlinkDirs`, `setupCommands`), custom base refs/branches, and cross-task worktree reuse (`reuseFromTaskId`); supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), multi-strategy integration (`merge_task`: `apply` / `merge_commit` / `squash` / `keep_branch`, selective `files`, `commitMessage`, `keepBranch`, `keepWorktree`), lifecycle governance (`manage_worktree`: `list` / `preflight` / `sync` / `prune`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority`, `timeoutMs`, and `worktreeOptions`.
-- **Multi-Task Workflow Orchestration**: Keeps all 12 existing single-task tools 100% backward compatible and adds 4 model-visible workflow tools (16 model-visible tools total):
+- **Multi-Task Workflow Orchestration**: Keeps all 12 existing single-task tools 100% backward compatible, adds `complete_host_task` for host handoffs, and adds 4 model-visible workflow tools (17 model-visible tools total):
   - `dispatch_workflow` — dynamic DAGs (`nodes` with `dependsOn`) or high-level patterns (`pattern`: `dag` / `maker_checker` / `best_of_n` / `map_reduce`). Supports per-node `workspaceMode` (`isolated` / `inherit` / `integrate` / `none`), dependency prompt templates (`{{deps.<nodeId>.output}}`, `{{deps.<nodeId>.diffStat}}`, `{{deps.<nodeId>.changedFiles}}`, `{{deps.<nodeId>.diff}}`, `{{item.*}}`), `onNodeError` (`continue_independent` / `fail_fast` / `pause_for_commander`), workflow `budget` (`maxTotalTokens`, `maxTotalCost`, `maxDurationMs`, `onExceed`: `pause` / `warn`), and per-node `timeoutMs`, `maxRetries`, `fallbackChain`, `priority`, plus human gate nodes.
   - `wait_workflow` — event-driven waiting (`mode`: `any_event` / `all_done`, `waitMs`) that yields immediately on pending approvals, gate pauses, budget pauses, failures, or completion.
   - `manage_workflow` — unified runtime control (`action`: `status`, `add_nodes`, `approve_gate`, `retry_node`, `resume`, `pause`, `cancel`, `select_winner`, `spawn_conflict_resolver`, `prune_worktrees`).
@@ -262,6 +268,7 @@ In the control panel header and tabs:
 - **Single-Task Delegation**: Ask Antigravity to implement, refactor, or test something (for example, `"Delegate a refactoring task to DSH and review its worktree diff"`). Antigravity inspects `list_agents`, dispatches via `dispatch_task`, collects long-running tasks via `wait_task` (default sync wait budget `120000` ms), reviews changes, and merges them.
 - **Parallel Fan-Out**: Ask Antigravity to run independent subtasks concurrently (for example, `"Run two independent implementation subtasks in parallel using DSH"`). Workers launch asynchronously (`waitMs: 0`) in separate Git worktrees, Antigravity collects them in one call via `wait_task({ taskIds, waitMode: "any" | "all" })`, and merges sequentially so any conflicts are handled cleanly.
 - **Multi-Task Workflows**: Ask for coordinated multi-step work (for example, `"Run a maker-checker workflow to fix auth retry logic and verify the tests"`, `"Benchmark three DSH/Qoder implementations of the cache layer and let me pick the winner"`, or `"Run a DAG that implements API and UI in parallel, integrates both, and pauses at a gate"`). Antigravity dispatches with `dispatch_workflow`, waits with `wait_workflow` (yielding on approvals, gates, budget pauses, failures, or completion), drives gates/winner selection/dynamic nodes via `manage_workflow`, and checks and lands changes with `merge_workflow` (`dryRun: true` conflict matrix, then atomic `apply` or `merge_commit` with optional `verifyCommand`).
+- **Internal Host Subagent Handoff (Orchestrator Mode)**: Ask Antigravity to run a task with its own built-in subagents, e.g. `"Run this refactor with antigravity-subagent"` or use `agentId: "antigravity-subagent"` on a workflow node. `dispatch_task` / `wait_workflow` return a `HOST HANDOFF REQUIRED` block; Antigravity executes it with `invoke_subagent` and reports the real subagent report via `complete_host_task`, then reviews the worktree diff and merges as usual (or the workflow advances automatically).
 - **Workflow Recovery & Cleanup**: After a server restart, completed workflow nodes and worktrees are preserved and interrupted workflows pause; Antigravity inspects them with `manage_workflow({ workflowId, action: "status" })` and resumes with `manage_workflow({ workflowId, action: "resume" })`. Leftover worktrees can be previewed and removed with `manage_workflow({ action: "prune_worktrees" })`.
 - **High-Risk Permission Approvals**: When a worker triggers a gated action and enters `waiting_approval`, inspect the operation summary and reason, then click **Allow once** (`允许一次`) / **Deny** (`拒绝`) in the control panel or respond in chat (`resolve_approval`). For parallel workers, approvals can be allowed or denied individually or as a batch (`approvalIds` or `workflowId`).
 - **Diff Review, Same-Session Rework, Merge & Discard**: In the **Workers** tab (`运行看板`) or via chat:
@@ -271,16 +278,17 @@ In the control panel header and tabs:
 
 ## MCP Tools
 
-The server exposes 16 model-visible tools (12 existing single-task tools plus 4 workflow tools); panel-only operations are handled by app-only helper tools.
+The server exposes 17 model-visible tools (12 existing single-task tools plus `complete_host_task` and 4 workflow tools); panel-only operations are handled by app-only helper tools.
 
 | Tool | Description |
 | --- | --- |
 | `list_agents` | Inspect commander status, default settings, active tasks, approvals, and live agent models/reasoning options. |
 | `get_usage_stats` | Read-only usage, cost, speed/TTFT, live RPM/TPM, per-agent quota status, per-model breakdown, and 14-day series (`range`: `today` / `7d` / `30d` / `all`). |
-| `dispatch_task` | Dispatch a task to an external agent (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`) with optional `priority`, `timeoutMs`, and `worktreeOptions` (dirty policy, base ref/branch, reuse, asset hydration, setup commands). |
+| `dispatch_task` | Dispatch a task to an external agent or the host subagent (`agentId="antigravity-subagent"`) (or resume an existing `sessionId`), optionally running asynchronously (`waitMs: 0`) with optional `priority`, `timeoutMs`, and `worktreeOptions` (dirty policy, base ref/branch, reuse, asset hydration, setup commands). |
 | `wait_task` | Wait for a running or resumed task, or batch-wait parallel tasks via `taskIds` with `waitMode` (`any` or `all`). |
 | `get_task_status` | Query status and pending approvals for a specific task or all tracked tasks. |
 | `cancel_task` | Cancel a running task. |
+| `complete_host_task` | Submit a host handoff's result (`taskId`, `status`, `outputText` / `error`, optional `subagentConversationId`, `waitMs`) after running it with the host's own built-in subagent. |
 | `resolve_approval` | Allow once or deny pending approval request(s) via `approvalId`, `approvalIds`, or all pending approvals of a `workflowId`. |
 | `inspect_task_diff` | Review `changedFiles` and unified diff output for a task. |
 | `merge_task` | Merge a completed worktree task into the main workspace (`apply` 3-way patch, `merge_commit`, `squash`, or `keep_branch`, with optional selective `files`, `commitMessage`, `keepBranch`, and `keepWorktree`). |

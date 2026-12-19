@@ -8,6 +8,7 @@ import type {
   DashboardState,
   DashboardStateUnchanged,
   DiffSummary,
+  HostHandoff,
   IsolationMode,
   ManageWorktreeInput,
   ManageWorktreeResult,
@@ -25,6 +26,7 @@ import type {
   WorktreeMergeStrategy,
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
+import { HostBridge, type HostTurnOutcome } from '../adapters/host-bridge.js';
 import { atomicWriteJson, type ConfigStore } from '../config/store.js';
 import {
   inspectWorktreeDiff,
@@ -93,6 +95,19 @@ export interface ClearTaskHistoryResult {
   skippedTaskIds: string[];
 }
 
+export interface CompleteHostTaskInput {
+  taskId: string;
+  status?: 'completed' | 'failed';
+  outputText?: string;
+  error?: string;
+  subagentConversationId?: string;
+  waitMs?: number;
+}
+
+export interface TaskManagerOptions {
+  hostBridge?: HostBridge;
+}
+
 interface LiveApprovalEntry {
   pending: PendingApproval;
   resolve: (decision: 'allow' | 'deny' | 'cancelled') => void;
@@ -125,11 +140,17 @@ const DASHBOARD_PROMPT_TEMPLATE_LIMIT = 2000;
 const DASHBOARD_NODE_OUTPUT_LIMIT = 3000;
 const DASHBOARD_NODE_VERIFY_OUTPUT_LIMIT = 3000;
 const DASHBOARD_GATE_PROMPT_LIMIT = 1600;
+const DASHBOARD_HOST_PROMPT_LIMIT = 2000;
 const DASHBOARD_USAGE_TIME_BUCKET_MS = 15_000;
+const HOST_TASK_SETTLE_WAIT_MS = 30_000;
 
 function capText(value: string | undefined, limit: number): string | undefined {
   if (value === undefined) return undefined;
   return value.length > limit ? value.slice(0, limit) : value;
+}
+
+function isPendingHostHandoffRecord(record: TaskRecord): boolean {
+  return record.status === 'running' && record.hostHandoff?.state === 'pending';
 }
 
 function buildSlimTask(task: TaskRecord): TaskRecord {
@@ -153,6 +174,10 @@ function buildSlimTask(task: TaskRecord): TaskRecord {
       truncated: slim.diffSummary.truncated,
       diffPreview: '',
     };
+  }
+  if (slim.hostHandoff) {
+    slim.hostHandoff.prompt =
+      capText(slim.hostHandoff.prompt, DASHBOARD_HOST_PROMPT_LIMIT) ?? '';
   }
   return slim;
 }
@@ -295,15 +320,22 @@ export class TaskManager {
   private writeQueue: Promise<void> = Promise.resolve();
   private stateRevision = 0;
   private unsubscribeProbeUpdate?: () => void;
+  private readonly hostBridge: HostBridge;
 
   constructor(
     private readonly configStore: ConfigStore,
     private readonly registry: AdapterRegistry,
     usageLedger?: UsageLedger,
+    options?: TaskManagerOptions,
   ) {
     this.tasksPath = path.join(configStore.dataDir, 'tasks.json');
     this.worktreeBaseDir = path.join(configStore.dataDir, 'worktrees');
     this.usageLedger = usageLedger ?? new UsageLedger(configStore.dataDir);
+    const registryBridge =
+      typeof (this.registry as Partial<AdapterRegistry>).getHostBridge === 'function'
+        ? this.registry.getHostBridge()
+        : undefined;
+    this.hostBridge = options?.hostBridge ?? registryBridge ?? new HostBridge();
     this.scheduler = new SchedulerQueue({
       getSettings: () => this.configStore.getSchedulingSettings(),
       getRpmDelayMs: (agentId, now) => {
@@ -361,6 +393,16 @@ export class TaskManager {
               rec.error = rec.error ?? 'Plugin server restarted before task completed.';
               rec.pendingApprovals = [];
               rec.completedAt = rec.completedAt ?? Date.now();
+            }
+            if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
+              rec.hostHandoff = {
+                ...rec.hostHandoff,
+                state: 'cancelled',
+                completedAt: rec.hostHandoff.completedAt ?? rec.completedAt ?? Date.now(),
+                error:
+                  rec.hostHandoff.error ??
+                  'Plugin server restarted before host handoff completed.',
+              };
             }
             this.runtimes.set(rec.taskId, {
               record: rec,
@@ -586,6 +628,7 @@ export class TaskManager {
     this.unsubscribeProbeUpdate?.();
     this.unsubscribeProbeUpdate = undefined;
     this.scheduler.dispose();
+    this.hostBridge.dispose();
   }
 
   attachWorkflowProvider(provider: () => WorkflowRecord[]): void {
@@ -834,6 +877,17 @@ export class TaskManager {
         rec.status = 'failed';
         rec.error = `Task timed out after ${rec.timeoutMs}ms`;
         const timedOutAt = Date.now();
+        if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
+          rec.hostHandoff = {
+            ...rec.hostHandoff,
+            state: 'cancelled',
+            completedAt: timedOutAt,
+            error: rec.hostHandoff.error ?? rec.error,
+          };
+          if (rec.sessionId) {
+            this.hostBridge.cancelBySession(rec.sessionId);
+          }
+        }
         rec.completedAt = rec.completedAt ?? timedOutAt;
         rec.updatedAt = timedOutAt;
         this.touchState();
@@ -864,6 +918,7 @@ export class TaskManager {
           model: rec.model,
           reasoningEffort: rec.reasoningEffort,
           permission: rec.permission,
+          taskId: rec.taskId,
         },
         {
           onSessionCreated: (sid) => {
@@ -871,6 +926,13 @@ export class TaskManager {
             rec.updatedAt = Date.now();
             this.touchState();
             void this.save();
+          },
+          onHostHandoff: (handoff) => {
+            rec.hostHandoff = { ...handoff };
+            rec.updatedAt = Date.now();
+            this.touchState();
+            void this.save();
+            this.notifyWaiters(runtime);
           },
           onText: (chunk) => {
             trackStreamChunk(chunk);
@@ -1030,19 +1092,37 @@ export class TaskManager {
       }
 
       rec.stopReason = result.stopReason;
+      const finishedAt = Date.now();
+      if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
+        rec.hostHandoff = {
+          ...rec.hostHandoff,
+          state: result.stopReason === 'cancelled' ? 'cancelled' : 'completed',
+          completedAt: finishedAt,
+        };
+      }
       if (!timedOut && rec.status !== 'cancelled') {
         rec.status = result.stopReason === 'cancelled' ? 'cancelled' : 'completed';
       }
-      rec.completedAt = Date.now();
-      rec.updatedAt = Date.now();
+      rec.completedAt = finishedAt;
+      rec.updatedAt = finishedAt;
       this.touchState();
     } catch (error) {
+      const failedAt = Date.now();
+      const failureMessage = error instanceof Error ? error.message : String(error);
+      if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
+        rec.hostHandoff = {
+          ...rec.hostHandoff,
+          state: rec.status === 'cancelled' ? 'cancelled' : 'failed',
+          completedAt: failedAt,
+          error: rec.hostHandoff.error ?? failureMessage,
+        };
+      }
       if (!timedOut && rec.status !== 'cancelled') {
         rec.status = 'failed';
-        rec.error = error instanceof Error ? error.message : String(error);
+        rec.error = failureMessage;
       }
-      rec.completedAt = Date.now();
-      rec.updatedAt = Date.now();
+      rec.completedAt = failedAt;
+      rec.updatedAt = failedAt;
       this.touchState();
     } finally {
       if (timeoutHandle !== undefined) {
@@ -1120,7 +1200,8 @@ export class TaskManager {
       runtime.record.status === 'completed' ||
       runtime.record.status === 'failed' ||
       runtime.record.status === 'cancelled' ||
-      runtime.record.status === 'waiting_approval';
+      runtime.record.status === 'waiting_approval' ||
+      isPendingHostHandoffRecord(runtime.record);
 
     if (clamped === 0 || isStoppedOrPaused()) {
       return structuredClone(runtime.record);
@@ -1167,13 +1248,14 @@ export class TaskManager {
     const clamped = clampWaitMs(options?.waitMs, this.configStore.getSettings().defaultWaitMs);
     const isTerminal = (status: TaskRecord['status']): boolean =>
       status === 'completed' || status === 'failed' || status === 'cancelled';
-    const isPaused = (status: TaskRecord['status']): boolean => status === 'waiting_approval';
+    const isPaused = (record: TaskRecord): boolean =>
+      record.status === 'waiting_approval' || isPendingHostHandoffRecord(record);
     const shouldFinish = (): boolean => {
       const list = [...uniqueRuntimes];
       if (waitMode === 'any') {
-        return list.some((rt) => isTerminal(rt.record.status) || isPaused(rt.record.status));
+        return list.some((rt) => isTerminal(rt.record.status) || isPaused(rt.record));
       }
-      if (list.some((rt) => isPaused(rt.record.status))) {
+      if (list.some((rt) => isPaused(rt.record))) {
         return true;
       }
       return list.every((rt) => isTerminal(rt.record.status));
@@ -1302,6 +1384,89 @@ export class TaskManager {
     return results;
   }
 
+  listPendingHostHandoffs(): HostHandoff[] {
+    const out: HostHandoff[] = [];
+    for (const runtime of this.runtimes.values()) {
+      const rec = runtime.record;
+      if (rec.status === 'running' && rec.hostHandoff?.state === 'pending') {
+        out.push(structuredClone(rec.hostHandoff));
+      }
+    }
+    return out.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  async completeHostTask(input: CompleteHostTaskInput): Promise<TaskRecord> {
+    const runtime = this.runtimes.get(input.taskId);
+    if (!runtime) {
+      throw new Error(`Unknown taskId: ${input.taskId}`);
+    }
+    const rec = runtime.record;
+    const protocol =
+      runtime.protocol ??
+      this.configStore
+        .getSettings()
+        .agents.find((agent) => agent.id === rec.agentId)?.protocol;
+    if (protocol !== 'host') {
+      throw new Error(
+        `Task ${input.taskId} does not belong to a host-protocol agent (agent "${rec.agentId}", protocol "${protocol ?? 'unknown'}").`,
+      );
+    }
+    const handoff = rec.hostHandoff;
+    if (!handoff) {
+      throw new Error(`Task ${input.taskId} has no host handoff to complete.`);
+    }
+    if (handoff.state !== 'pending') {
+      throw new Error(
+        `Host handoff ${handoff.handoffId} for task ${input.taskId} is already ${handoff.state}.`,
+      );
+    }
+
+    const status = input.status ?? 'completed';
+    if (status === 'completed' && (!input.outputText || input.outputText.trim().length === 0)) {
+      throw new Error(
+        'outputText is required (non-empty) when completing a host task with status="completed". Pass the subagent\'s actual final report.',
+      );
+    }
+
+    const completedAt = Date.now();
+    const error =
+      status === 'failed' ? input.error?.trim() || 'Host subagent reported failure' : undefined;
+    rec.hostHandoff = {
+      ...handoff,
+      state: status,
+      completedAt,
+      ...(input.subagentConversationId
+        ? { subagentConversationId: input.subagentConversationId }
+        : {}),
+      ...(error !== undefined ? { error } : {}),
+    };
+    rec.updatedAt = completedAt;
+    this.touchState();
+
+    const outcome: HostTurnOutcome =
+      status === 'completed'
+        ? {
+            status: 'completed',
+            outputText: input.outputText,
+            ...(input.subagentConversationId
+              ? { subagentConversationId: input.subagentConversationId }
+              : {}),
+          }
+        : {
+            status: 'failed',
+            ...(input.outputText ? { outputText: input.outputText } : {}),
+            error,
+            ...(input.subagentConversationId
+              ? { subagentConversationId: input.subagentConversationId }
+              : {}),
+          };
+    if (!this.hostBridge.complete(handoff.handoffId, outcome)) {
+      this.hostBridge.complete(rec.taskId, outcome);
+    }
+    await this.save();
+    return await this.waitTask(input.taskId, clampWaitMs(input.waitMs, HOST_TASK_SETTLE_WAIT_MS));
+  }
+
   async cancelTask(taskId: string): Promise<TaskRecord> {
     const runtime = this.runtimes.get(taskId);
     if (!runtime) {
@@ -1324,6 +1489,16 @@ export class TaskManager {
     const cancelledAt = Date.now();
     this.closeApprovalWait(runtime, cancelledAt);
     rec.updatedAt = cancelledAt;
+    if (rec.hostHandoff && rec.hostHandoff.state === 'pending') {
+      rec.hostHandoff = {
+        ...rec.hostHandoff,
+        state: 'cancelled',
+        completedAt: cancelledAt,
+      };
+      if (rec.sessionId) {
+        this.hostBridge.cancelBySession(rec.sessionId);
+      }
+    }
 
     for (const [id, entry] of runtime.approvals.entries()) {
       if (!entry.resolved) {

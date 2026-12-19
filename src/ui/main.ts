@@ -2039,6 +2039,20 @@ document.addEventListener('change', (event) => {
     if (cliBox) {
       cliBox.style.display = el.value === 'cli' ? '' : 'none';
     }
+    const isHost = el.value === 'host';
+    for (const fieldId of ['agent-command-field', 'agent-args-field']) {
+      const field = document.getElementById(fieldId);
+      if (field) field.style.display = isHost ? 'none' : '';
+    }
+    const commandInput = document.querySelector<HTMLInputElement>('#agent-form input[name="command"]');
+    if (commandInput) {
+      commandInput.disabled = isHost;
+      commandInput.required = !isHost;
+    }
+    const argsInput = document.querySelector<HTMLInputElement>('#agent-form input[name="args"]');
+    if (argsInput) {
+      argsInput.disabled = isHost;
+    }
     return;
   }
 
@@ -2177,13 +2191,16 @@ document.addEventListener('submit', (event) => {
   const fd = new FormData(form);
   const id = String(fd.get('id') ?? '').trim();
   const name = String(fd.get('name') ?? '').trim();
-  const protocol = String(fd.get('protocol') ?? 'acp') as 'acp' | 'cli';
-  const command = String(fd.get('command') ?? '').trim();
-  const argsStr = String(fd.get('args') ?? '').trim();
-  const args = argsStr ? argsStr.split(/\s+/) : [];
-  const fallbackRaw = String(fd.get('fallbackCommands') ?? '').trim();
-  const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
+  const protocol = String(fd.get('protocol') ?? 'acp') as 'acp' | 'cli' | 'host';
   const existing = currentState?.settings.agents.find((a) => a.id === id);
+  const command =
+    protocol === 'host'
+      ? existing?.command || 'host'
+      : String(fd.get('command') ?? '').trim();
+  const argsStr = protocol === 'host' ? '' : String(fd.get('args') ?? '').trim();
+  const args = argsStr ? argsStr.split(/\s+/) : [];
+  const fallbackRaw = protocol === 'host' ? '' : String(fd.get('fallbackCommands') ?? '').trim();
+  const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
 
   const payload: Record<string, unknown> = {
     id,

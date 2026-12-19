@@ -518,8 +518,8 @@ describe('AcpAdapter', () => {
 
   it('registers all 10 new ACP presets and claude-acp fallback alias with expected commands and args', () => {
     const byId = new Map(BUILTIN_AGENT_PRESETS.map((p) => [p.id, p]));
-    expect(BUILTIN_AGENT_PRESETS).toHaveLength(40);
-    expect(byId.size).toBe(40);
+    expect(BUILTIN_AGENT_PRESETS).toHaveLength(43);
+    expect(byId.size).toBe(43);
 
     const expectedAcpPresets: Record<string, { command: string; args: string[] }> = {
       'kiro-acp': { command: 'kiro-cli', args: ['acp'] },

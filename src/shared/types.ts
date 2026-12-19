@@ -6,7 +6,27 @@ export type CliNdjsonDialect = 'dsh' | 'claude' | 'codex' | 'gemini' | 'opencode
 
 export type IsolationMode = 'auto' | 'worktree' | 'none';
 
-export type AgentProtocol = 'acp' | 'cli';
+export type AgentProtocol = 'acp' | 'cli' | 'host';
+
+export type HostHandoffState = 'pending' | 'completed' | 'failed' | 'cancelled';
+
+export interface HostHandoff {
+  handoffId: string;
+  taskId: string;
+  agentId: string;
+  sessionId: string;
+  state: HostHandoffState;
+  prompt: string;
+  cwd: string;
+  suggestedSubagent: string;
+  suggestedModel?: string;
+  reasoningEffort?: string;
+  permission: PermissionTier;
+  createdAt: number;
+  completedAt?: number;
+  subagentConversationId?: string;
+  error?: string;
+}
 
 export type TaskStatus =
   | 'queued'
@@ -370,6 +390,7 @@ export interface TaskRecord {
   timeoutMs?: number;
   interruptedByRestart?: boolean;
   deniedByApproval?: boolean;
+  hostHandoff?: HostHandoff;
 }
 
 export interface DashboardState {

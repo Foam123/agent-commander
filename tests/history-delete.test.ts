@@ -41,6 +41,7 @@ const MODEL_VISIBLE_TOOLS = [
   'wait_task',
   'get_task_status',
   'cancel_task',
+  'complete_host_task',
   'resolve_approval',
   'inspect_task_diff',
   'merge_task',
@@ -870,7 +871,7 @@ describe('WorkflowEngine history deletion', () => {
 });
 
 describe('History deletion MCP tools', () => {
-  it('registers four app-only tools and leaves the 16 model-visible tools untouched', async () => {
+  it('registers four app-only tools and leaves the 17 model-visible tools untouched', async () => {
     const { client } = await createMcpHarness();
     const { tools } = await client.listTools();
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
@@ -883,7 +884,7 @@ describe('History deletion MCP tools', () => {
         return !(Array.isArray(visibility) && visibility.includes('app'));
       })
       .map((tool) => tool.name);
-    expect(modelVisible).toHaveLength(16);
+    expect(modelVisible).toHaveLength(17);
     expect([...modelVisible].sort()).toEqual([...MODEL_VISIBLE_TOOLS].sort());
 
     const expectedProps: Record<string, string[]> = {

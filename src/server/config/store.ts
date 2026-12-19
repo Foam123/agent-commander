@@ -38,7 +38,7 @@ export const AgentConfigSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/),
   name: z.string().min(1),
   description: z.string().optional(),
-  protocol: z.enum(['acp', 'cli']),
+  protocol: z.enum(['acp', 'cli', 'host']),
   command: z.string().min(1),
   fallbackCommands: z.array(z.string().min(1)).optional(),
   args: z.array(z.string()).default([]),

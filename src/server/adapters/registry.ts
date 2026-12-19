@@ -2,9 +2,15 @@ import type { AgentConfig, AgentRuntimeInfo } from '../../shared/types.js';
 import type { ConfigStore } from '../config/store.js';
 import { AcpAdapter } from './acp-adapter.js';
 import { CliAdapter } from './cli-adapter.js';
+import { HostAdapter } from './host-adapter.js';
+import { HostBridge } from './host-bridge.js';
 import type { AdapterProbeResult, ExternalAgentAdapter } from './types.js';
 
 export type AdapterFactory = (config: AgentConfig, dataDir: string) => ExternalAgentAdapter;
+
+export interface AdapterRegistryOptions {
+  hostBridge?: HostBridge;
+}
 
 export interface ListRuntimeInfoOptions {
   cwd?: string;
@@ -35,7 +41,14 @@ function unrefTimerIfPossible(timer: ReturnType<typeof setTimeout>): void {
   }
 }
 
-function defaultAdapterFactory(config: AgentConfig, dataDir: string): ExternalAgentAdapter {
+function defaultAdapterFactory(
+  config: AgentConfig,
+  dataDir: string,
+  hostBridge: HostBridge,
+): ExternalAgentAdapter {
+  if (config.protocol === 'host') {
+    return new HostAdapter(config, hostBridge);
+  }
   return config.protocol === 'acp'
     ? new AcpAdapter(config, undefined, dataDir)
     : new CliAdapter(config);
@@ -62,11 +75,21 @@ export class AdapterRegistry {
   private activeProbeSlots = 0;
   private disposed = false;
 
+  private readonly hostBridge: HostBridge;
+
   constructor(
     private readonly configStore: ConfigStore,
     factory?: AdapterFactory,
+    options?: AdapterRegistryOptions,
   ) {
-    this.factory = factory ?? defaultAdapterFactory;
+    this.hostBridge = options?.hostBridge ?? new HostBridge();
+    this.factory =
+      factory ??
+      ((config, dataDir) => defaultAdapterFactory(config, dataDir, this.hostBridge));
+  }
+
+  getHostBridge(): HostBridge {
+    return this.hostBridge;
   }
 
   getProbeRevision(): number {

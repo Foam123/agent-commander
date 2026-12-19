@@ -1,4 +1,5 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { HostBridge } from './adapters/host-bridge.js';
 import { AdapterRegistry } from './adapters/registry.js';
 import { ConfigStore, resolveDefaultDataDir } from './config/store.js';
 import { createCommanderMcpServer } from './mcp/server.js';
@@ -43,9 +44,10 @@ async function main(): Promise<void> {
   const configStore = new ConfigStore(dataDir);
   await configStore.load();
 
-  const registry = new AdapterRegistry(configStore);
+  const hostBridge = new HostBridge();
+  const registry = new AdapterRegistry(configStore, undefined, { hostBridge });
   const usageLedger = new UsageLedger(configStore.dataDir);
-  const taskManager = new TaskManager(configStore, registry, usageLedger);
+  const taskManager = new TaskManager(configStore, registry, usageLedger, { hostBridge });
   await taskManager.load();
   const workflowEngine = new WorkflowEngine(configStore, taskManager);
   await workflowEngine.load();

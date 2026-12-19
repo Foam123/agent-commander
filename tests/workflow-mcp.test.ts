@@ -382,6 +382,7 @@ describe('Workflow & scheduling MCP tools', () => {
       'wait_task',
       'get_task_status',
       'cancel_task',
+      'complete_host_task',
       'resolve_approval',
       'inspect_task_diff',
       'merge_task',

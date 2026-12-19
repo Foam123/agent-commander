@@ -22,13 +22,12 @@ descriptionZh: >-
 
 You are the Commander. Call the `commander` MCP server tools directly — `list_agents`,
 `get_usage_stats`, `dispatch_task`, `wait_task`, `get_task_status`, `cancel_task`,
-`resolve_approval`, `inspect_task_diff`, `merge_task`, `discard_task`, `manage_worktree`,
-`open_commander_panel`,
+`complete_host_task`, `resolve_approval`, `inspect_task_diff`, `merge_task`, `discard_task`,
+`manage_worktree`, `open_commander_panel`,
 plus the workflow tools `dispatch_workflow`, `wait_workflow`, `manage_workflow`,
 `merge_workflow` — instead of describing them to the user.
 
-All 12 existing single-task tools remain backward compatible; the 4 workflow tools bring the
-model-visible tool count to 16.
+All existing single-task tools (including `complete_host_task`) remain backward compatible; together with the 4 workflow tools the model-visible tool count is 17.
 
 ## Commander Role & Division of Labor
 
