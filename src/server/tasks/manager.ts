@@ -27,7 +27,11 @@ import type {
 } from '../../shared/types.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { HostBridge, type HostTurnOutcome } from '../adapters/host-bridge.js';
-import { atomicWriteJson, type ConfigStore } from '../config/store.js';
+import {
+  atomicWriteJson,
+  resolveAgentDefaultModel,
+  type ConfigStore,
+} from '../config/store.js';
 import {
   inspectWorktreeDiff,
   type MergeWorktreeResult,
@@ -686,8 +690,9 @@ export class TaskManager {
     const agentId = input.agentId ?? settings.defaultAgentId;
     const adapter = this.registry.getAdapter(agentId);
     const permission = input.permission ?? settings.defaultPermission;
-    const requestedModel = input.model ?? settings.defaultModel;
-    const requestedReasoning = input.reasoningEffort ?? settings.defaultReasoningEffort;
+    const agentDefaults = resolveAgentDefaultModel(settings, agentId);
+    const requestedModel = input.model ?? agentDefaults.defaultModel;
+    const requestedReasoning = input.reasoningEffort ?? agentDefaults.defaultReasoningEffort;
     const isolation: IsolationMode = input.isolation ?? (settings.autoWorktree ? 'auto' : 'none');
     const waitMs = clampWaitMs(input.waitMs, settings.defaultWaitMs);
 

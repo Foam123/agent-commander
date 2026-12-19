@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { HOST_MODELS } from '../src/shared/host-models.js';
 import type {
   AgentConfig,
   AgentRuntimeInfo,
@@ -15,6 +16,7 @@ import {
   renderAgentsTabView,
   renderBoardToolbar,
   renderHeaderView,
+  renderHostReasoningSelectContent,
   renderSchedulingSettingsCard,
   renderTaskCard,
   renderWorkflowsSection,
@@ -481,5 +483,149 @@ describe('agents tab decluttering', () => {
     expect(html).toContain('data-action="toggle-worktree"');
     expect(html).toContain('自动 Worktree 隔离');
     expect(html).toContain('+ 注册外部 Agent');
+  });
+
+  it('renders per-agent model & reasoning controls on cards and in the edit agent form including Antigravity host models', () => {
+    const hostRuntime = makeAgent({
+      id: 'antigravity-subagent',
+      name: 'Antigravity Subagent (Host)',
+      protocol: 'host',
+      command: 'host',
+      installed: true,
+      connected: true,
+      builtin: true,
+      models: HOST_MODELS,
+      defaultModel: 'Gemini Neon',
+      defaultReasoningEffort: 'XHigh',
+      reasoningOptions: [
+        { value: 'Low', name: 'Low' },
+        { value: 'Medium', name: 'Medium' },
+        { value: 'High', name: 'High' },
+        { value: 'XHigh', name: 'XHigh' },
+      ],
+    });
+    const dshRuntime = makeAgent({
+      id: 'dsh',
+      name: 'DSH',
+      protocol: 'acp',
+      installed: true,
+      connected: true,
+      builtin: true,
+      models: [{ value: 'deepseek-reasoner', name: 'DeepSeek Reasoner', provider: 'DeepSeek' }],
+      defaultModel: 'deepseek-reasoner',
+      reasoningOptions: [
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+      defaultReasoningEffort: 'high',
+    });
+    const cliRuntime = makeAgent({
+      id: 'custom-cli',
+      name: 'Custom CLI',
+      protocol: 'cli',
+      command: 'my-cli',
+      installed: true,
+      connected: false,
+      builtin: false,
+      models: [],
+      reasoningOptions: [],
+    });
+
+    const state = makeState({
+      agents: [hostRuntime, dshRuntime, cliRuntime],
+      settings: {
+        defaultAgentId: 'antigravity-subagent',
+        defaultModel: 'Gemini Neon',
+        defaultReasoningEffort: 'XHigh',
+        agents: [
+          makeAgentConfig({
+            id: 'antigravity-subagent',
+            name: 'Antigravity Subagent (Host)',
+            protocol: 'host',
+            command: 'host',
+            defaultModel: 'Gemini Neon',
+            defaultReasoningEffort: 'XHigh',
+          }),
+          makeAgentConfig({
+            id: 'dsh',
+            name: 'DSH',
+            protocol: 'acp',
+            defaultModel: 'deepseek-reasoner',
+            defaultReasoningEffort: 'high',
+          }),
+          makeAgentConfig({
+            id: 'custom-cli',
+            name: 'Custom CLI',
+            protocol: 'cli',
+            command: 'my-cli',
+            builtin: false,
+          }),
+        ],
+      },
+    });
+
+    const html = renderAgentsTabView(state, { busyAction: false });
+    expect(html).toContain('默认模型 (Host 内置模型)');
+    expect(html).toContain('ac-agent-model-row');
+    expect(html).toContain('data-action="set-agent-model" data-id="antigravity-subagent"');
+    expect(html).toContain('data-action="set-agent-reasoning" data-id="antigravity-subagent"');
+    expect(html).toContain('data-action="set-agent-model" data-id="dsh"');
+    expect(html).toContain('data-action="set-agent-reasoning" data-id="dsh"');
+    // Unprobed CLI agent without defaultModel does not render an empty model row
+    expect(html).not.toContain('data-action="set-agent-model" data-id="custom-cli"');
+
+    for (const modelName of [
+      'Gemini Neon',
+      'Gemini Carbon',
+      'Gemini Helium',
+      'Gemini Hydrogen',
+      'Orchestrator (Neon)',
+      'Orchestrator (Carbon)',
+    ]) {
+      expect(html).toContain(modelName);
+    }
+    expect(html).toContain('<optgroup label="Gemini">');
+    expect(html).toContain('<optgroup label="Orchestrator">');
+    expect(html).toContain('<option value="XHigh" selected>XHigh</option>');
+
+    // Edit form for host agent renders host model/reasoning selects and hides fallbackCommands
+    const hostFormHtml = renderAgentsTabView(state, {
+      busyAction: false,
+      showAgentForm: true,
+      editingAgentId: 'antigravity-subagent',
+    });
+    expect(hostFormHtml).toContain('编辑 Agent: antigravity-subagent');
+    expect(hostFormHtml).toContain('默认模型 (可选)');
+    expect(hostFormHtml).toContain('默认推理强度 (可选)');
+    expect(hostFormHtml).toContain('<select class="ac-select" name="defaultModel" id="agent-form-default-model">');
+    expect(hostFormHtml).toContain(
+      '<select class="ac-select" name="defaultReasoningEffort" id="agent-form-default-reasoning"',
+    );
+    expect(hostFormHtml).toContain('id="agent-fallback-field" style="display:none;"');
+
+    // Edit form for unprobed CLI agent renders free-text inputs for defaultModel and defaultReasoningEffort
+    const cliFormHtml = renderAgentsTabView(state, {
+      busyAction: false,
+      showAgentForm: true,
+      editingAgentId: 'custom-cli',
+    });
+    expect(cliFormHtml).toContain('<input class="ac-input" name="defaultModel" id="agent-form-default-model"');
+    expect(cliFormHtml).toContain(
+      '<input class="ac-input" name="defaultReasoningEffort" id="agent-form-default-reasoning"',
+    );
+
+    // Dynamic host reasoning helper enables 4 levels for Helium, 3 levels for Carbon, disables for Orchestrator/inherit
+    const heliumReasoning = renderHostReasoningSelectContent('Gemini Helium', 'XHigh');
+    expect(heliumReasoning.disabled).toBe(false);
+    expect(heliumReasoning.optionsHtml).toContain('<option value="XHigh" selected>XHigh</option>');
+
+    const carbonReasoning = renderHostReasoningSelectContent('Gemini Carbon', 'XHigh');
+    expect(carbonReasoning.disabled).toBe(false);
+    expect(carbonReasoning.optionsHtml).toContain('High');
+    expect(carbonReasoning.optionsHtml).not.toContain('XHigh');
+
+    const orchReasoning = renderHostReasoningSelectContent('Orchestrator (Neon)', 'High');
+    expect(orchReasoning.disabled).toBe(true);
+    expect(orchReasoning.optionsHtml).toBe('<option value="">跟随模型默认</option>');
   });
 });

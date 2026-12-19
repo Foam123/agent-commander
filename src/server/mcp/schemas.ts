@@ -178,6 +178,8 @@ export const AppSaveAgentInputSchema = z.object({
   args: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).optional(),
   enabled: z.boolean().default(true),
+  defaultModel: z.string().nullable().optional(),
+  defaultReasoningEffort: z.string().nullable().optional(),
   cliOptions: z
     .object({
       promptVia: z.enum(['arg', 'stdin']),

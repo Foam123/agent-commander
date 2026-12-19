@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { HostAdapter } from '../src/server/adapters/host-adapter.js';
+import {
+  HOST_MODELS,
+  HostAdapter,
+  resolveHostModel,
+} from '../src/server/adapters/host-adapter.js';
 import { HostBridge } from '../src/server/adapters/host-bridge.js';
 import type { AdapterTurnCallbacks } from '../src/server/adapters/types.js';
 import type { AgentConfig, HostHandoff } from '../src/shared/types.js';
@@ -105,21 +109,119 @@ describe('HostBridge', () => {
 });
 
 describe('HostAdapter', () => {
-  it('probes as installed and connected with host model tiers', async () => {
+  it('probes as installed and connected with all 7 host models and dynamic reasoning options', async () => {
     const adapter = new HostAdapter(hostConfig(), new HostBridge());
     expect(adapter.isConnected()).toBe(true);
+    expect(adapter.getCachedProbe()).toBeUndefined();
+    expect(adapter.hasFreshProbeCache()).toBe(false);
+
     const probe = await adapter.probe();
     expect(probe.installed).toBe(true);
     expect(probe.connected).toBe(true);
     expect(probe.currentModel).toBe('inherit');
     expect(probe.reasoningOptions).toEqual([]);
+    expect(probe.currentReasoningEffort).toBeUndefined();
+    expect(probe.models).toHaveLength(7);
     expect(probe.models.map((model) => model.value)).toEqual([
       'inherit',
-      'flash_lite',
-      'flash',
-      'pro',
+      'Gemini Neon',
+      'Gemini Carbon',
+      'Gemini Helium',
+      'Gemini Hydrogen',
+      'Orchestrator (Neon)',
+      'Orchestrator (Carbon)',
     ]);
+    expect(probe.models.map((model) => model.provider)).toEqual([
+      'Default',
+      'Gemini',
+      'Gemini',
+      'Gemini',
+      'Gemini',
+      'Orchestrator',
+      'Orchestrator',
+    ]);
+    expect(HOST_MODELS).toHaveLength(7);
     expect(probe.probedAt).toBeTypeOf('number');
+    expect(adapter.getCachedProbe()).toEqual(probe);
+    expect(adapter.hasFreshProbeCache(undefined, probe.probedAt + 1000)).toBe(true);
+    expect(adapter.hasFreshProbeCache('', probe.probedAt + 1000)).toBe(true);
+    expect(adapter.hasFreshProbeCache('Gemini Neon', probe.probedAt + 1000)).toBe(false);
+    expect(adapter.hasFreshProbeCache(undefined, probe.probedAt + 300_000)).toBe(false);
+
+    const neonProbe = await adapter.probe(undefined, false, 'Gemini Neon');
+    expect(neonProbe.currentModel).toBe('Gemini Neon');
+    expect(neonProbe.reasoningOptions.map((r) => r.value)).toEqual([
+      'Low',
+      'Medium',
+      'High',
+      'XHigh',
+    ]);
+    expect(neonProbe.currentReasoningEffort).toBe('High');
+    expect(adapter.hasFreshProbeCache('Gemini Neon', neonProbe.probedAt + 1000)).toBe(true);
+    expect(adapter.hasFreshProbeCache('Gemini Carbon', neonProbe.probedAt + 1000)).toBe(false);
+
+    const carbonProbe = await adapter.probe(undefined, false, 'Gemini Carbon');
+    expect(carbonProbe.currentModel).toBe('Gemini Carbon');
+    expect(carbonProbe.reasoningOptions.map((r) => r.value)).toEqual(['Low', 'Medium', 'High']);
+    expect(carbonProbe.currentReasoningEffort).toBe('Medium');
+
+    const heliumProbe = await adapter.probe(undefined, false, 'Gemini Helium');
+    expect(heliumProbe.reasoningOptions.map((r) => r.value)).toEqual([
+      'Low',
+      'Medium',
+      'High',
+      'XHigh',
+    ]);
+
+    const hydrogenProbe = await adapter.probe(undefined, false, 'Gemini Hydrogen');
+    expect(hydrogenProbe.reasoningOptions.map((r) => r.value)).toEqual([
+      'Low',
+      'Medium',
+      'High',
+      'XHigh',
+    ]);
+
+    const orchProbe = await adapter.probe(undefined, false, 'Orchestrator (Neon)');
+    expect(orchProbe.currentModel).toBe('Orchestrator (Neon)');
+    expect(orchProbe.reasoningOptions).toEqual([]);
+    expect(orchProbe.currentReasoningEffort).toBeUndefined();
+  });
+
+  it('resolves host model and reasoning effort to exact invoke_subagent Model enum values', async () => {
+    expect(resolveHostModel()).toBe('inherit');
+    expect(resolveHostModel('')).toBe('inherit');
+    expect(resolveHostModel('inherit', 'High')).toBe('inherit');
+    expect(resolveHostModel('Gemini Neon')).toBe('Gemini Neon (High)');
+    expect(resolveHostModel('Gemini Neon', 'Low')).toBe('Gemini Neon (Low)');
+    expect(resolveHostModel('Gemini Helium', 'xhigh')).toBe('Gemini Helium (XHigh)');
+    expect(resolveHostModel('Gemini Hydrogen', 'Medium')).toBe('Gemini Hydrogen (Medium)');
+    expect(resolveHostModel('Gemini Carbon')).toBe('Gemini Carbon (Medium)');
+    expect(resolveHostModel('Gemini Carbon', 'XHigh')).toBe('Gemini Carbon (High)');
+    expect(resolveHostModel('Gemini Carbon (XHigh)')).toBe('Gemini Carbon (High)');
+    expect(resolveHostModel('Gemini Neon (Low)', 'XHigh')).toBe('Gemini Neon (XHigh)');
+    expect(resolveHostModel('Gemini Neon (Low)')).toBe('Gemini Neon (Low)');
+    expect(resolveHostModel('Orchestrator (Neon)', 'High')).toBe('Orchestrator (Neon)');
+    expect(resolveHostModel('Orchestrator (Carbon)', 'Low')).toBe('Orchestrator (Carbon)');
+    expect(resolveHostModel('pro', 'high')).toBe('pro');
+    expect(resolveHostModel(' flash ')).toBe('flash');
+
+    const bridge = new HostBridge();
+    const adapter = new HostAdapter(hostConfig(), bridge);
+    let handoff: HostHandoff | undefined;
+    const turn = adapter.runTurn(
+      {
+        cwd: '/repo/work',
+        prompt: 'Use Helium XHigh',
+        taskId: 'tsk_helium',
+        model: 'Gemini Helium',
+        reasoningEffort: 'XHigh',
+      },
+      callbacks({ onHostHandoff: (value) => (handoff = value) }),
+    );
+    expect(handoff?.suggestedModel).toBe('Gemini Helium (XHigh)');
+    expect(handoff?.reasoningEffort).toBe('XHigh');
+    bridge.complete(handoff!.handoffId, { status: 'completed', outputText: 'ok' });
+    await expect(turn).resolves.toMatchObject({ stopReason: 'end_turn', outputText: 'ok' });
   });
 
   it('emits a handoff synchronously and resolves a completed turn with the host report', async () => {

@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentConfig, HostHandoff, ModelOption, PermissionTier } from '../../shared/types.js';
+import {
+  HOST_MODELS,
+  hostReasoningStateForModel,
+  resolveHostModel,
+} from '../../shared/host-models.js';
+import type { AgentConfig, HostHandoff, PermissionTier } from '../../shared/types.js';
 import { HostBridge } from './host-bridge.js';
 import type {
   AdapterProbeResult,
@@ -9,12 +14,9 @@ import type {
   ExternalAgentAdapter,
 } from './types.js';
 
-const HOST_MODELS: ModelOption[] = [
-  { value: 'inherit', name: 'Inherit (host default)' },
-  { value: 'flash_lite', name: 'Flash Lite' },
-  { value: 'flash', name: 'Flash' },
-  { value: 'pro', name: 'Pro' },
-];
+export { HOST_MODELS, resolveHostModel } from '../../shared/host-models.js';
+
+const HOST_PROBE_CACHE_TTL_MS = 300_000;
 
 function toPermissionTier(permission: AdapterTurnRequest['permission']): PermissionTier {
   if (permission === 'read-only') return 'read-only';
@@ -30,6 +32,8 @@ export class HostAdapter implements ExternalAgentAdapter {
   readonly config: AgentConfig;
   private readonly bridge: HostBridge;
   private readonly activeSessions = new Set<string>();
+  private cachedProbe: AdapterProbeResult | undefined;
+  private lastProbedPreferredModel: string | undefined;
 
   constructor(config: AgentConfig, bridge: HostBridge) {
     this.config = config;
@@ -40,15 +44,42 @@ export class HostAdapter implements ExternalAgentAdapter {
     return true;
   }
 
-  async probe(): Promise<AdapterProbeResult> {
-    return {
+  hasFreshProbeCache(preferredModel?: string, now = Date.now()): boolean {
+    if (!this.cachedProbe) return false;
+    const normalizedPreferred = preferredModel?.trim() || undefined;
+    if (normalizedPreferred !== this.lastProbedPreferredModel) return false;
+    return now - this.cachedProbe.probedAt < HOST_PROBE_CACHE_TTL_MS;
+  }
+
+  getCachedProbe(): AdapterProbeResult | undefined {
+    return this.cachedProbe;
+  }
+
+  async probe(_cwd?: string, force = false, preferredModel?: string): Promise<AdapterProbeResult> {
+    const now = Date.now();
+    const normalizedPreferred = preferredModel?.trim() || undefined;
+    if (!force && this.hasFreshProbeCache(normalizedPreferred, now) && this.cachedProbe) {
+      return {
+        ...this.cachedProbe,
+        connected: this.isConnected(),
+      };
+    }
+
+    const reasoning = hostReasoningStateForModel(normalizedPreferred);
+    const result: AdapterProbeResult = {
       installed: true,
       connected: true,
       models: HOST_MODELS.map((model) => ({ ...model })),
-      currentModel: 'inherit',
-      reasoningOptions: [],
-      probedAt: Date.now(),
+      currentModel: normalizedPreferred || 'inherit',
+      reasoningOptions: reasoning.options,
+      ...(reasoning.current !== undefined
+        ? { currentReasoningEffort: reasoning.current }
+        : {}),
+      probedAt: now,
     };
+    this.lastProbedPreferredModel = normalizedPreferred;
+    this.cachedProbe = result;
+    return result;
   }
 
   async runTurn(
@@ -67,7 +98,7 @@ export class HostAdapter implements ExternalAgentAdapter {
       prompt: buildHostPrompt(request.prompt, request.cwd),
       cwd: request.cwd,
       suggestedSubagent: permission === 'read-only' ? 'research' : 'self',
-      suggestedModel: request.model ?? 'inherit',
+      suggestedModel: resolveHostModel(request.model, request.reasoningEffort),
       ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}),
       permission,
       createdAt: Date.now(),

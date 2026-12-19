@@ -41,6 +41,16 @@ function unrefTimerIfPossible(timer: ReturnType<typeof setTimeout>): void {
   }
 }
 
+function adapterConfigsMatch(a: AgentConfig, b: AgentConfig): boolean {
+  const aComparable: Record<string, unknown> = { ...a };
+  const bComparable: Record<string, unknown> = { ...b };
+  delete aComparable.defaultModel;
+  delete aComparable.defaultReasoningEffort;
+  delete bComparable.defaultModel;
+  delete bComparable.defaultReasoningEffort;
+  return JSON.stringify(aComparable) === JSON.stringify(bComparable);
+}
+
 function defaultAdapterFactory(
   config: AgentConfig,
   dataDir: string,
@@ -61,6 +71,7 @@ type RuntimeInfoPlan =
 export class AdapterRegistry {
   private readonly adapters = new Map<string, ExternalAgentAdapter>();
   private readonly lastProbes = new Map<string, AdapterProbeResult>();
+  private readonly lastProbePreferredModels = new Map<string, string | undefined>();
   private readonly factory: AdapterFactory;
   private probeRevision = 0;
   private readonly probeListeners = new Set<() => void>();
@@ -119,12 +130,13 @@ export class AdapterRegistry {
     }
 
     const existing = this.adapters.get(targetId);
-    if (existing && JSON.stringify(existing.config) === JSON.stringify(config)) {
+    if (existing && adapterConfigsMatch(existing.config, config)) {
       return existing;
     }
 
     if (existing) {
       this.lastProbes.delete(targetId);
+      this.lastProbePreferredModels.delete(targetId);
       this.inFlightProbes.delete(targetId);
       this.inFlightProbeInfo.delete(targetId);
       this.probingAgentIds.delete(targetId);
@@ -142,13 +154,8 @@ export class AdapterRegistry {
 
     for (const [id, adapter] of [...this.adapters.entries()]) {
       const cfg = settings.agents.find((a) => a.id === id);
-      const configChanged = !cfg || JSON.stringify(adapter.config) !== JSON.stringify(cfg);
-      if (
-        !validIds.has(id) ||
-        !cfg ||
-        !cfg.enabled ||
-        JSON.stringify(adapter.config) !== JSON.stringify(cfg)
-      ) {
+      const configChanged = !cfg || !adapterConfigsMatch(adapter.config, cfg);
+      if (!validIds.has(id) || !cfg || !cfg.enabled || configChanged) {
         this.adapters.delete(id);
         if (configChanged) {
           removedOrChanged.add(id);
@@ -164,6 +171,7 @@ export class AdapterRegistry {
       const cfg = settings.agents.find((a) => a.id === id);
       if (!cfg || removedOrChanged.has(id)) {
         this.lastProbes.delete(id);
+        this.lastProbePreferredModels.delete(id);
       }
     }
 
@@ -190,7 +198,7 @@ export class AdapterRegistry {
       }
 
       let adapter = this.adapters.get(cfg.id);
-      if (!adapter || JSON.stringify(adapter.config) !== JSON.stringify(cfg)) {
+      if (!adapter || !adapterConfigsMatch(adapter.config, cfg)) {
         if (adapter) {
           await adapter.dispose().catch(() => undefined);
           this.inFlightProbes.delete(cfg.id);
@@ -198,12 +206,14 @@ export class AdapterRegistry {
           this.probingAgentIds.delete(cfg.id);
         }
         this.lastProbes.delete(cfg.id);
+        this.lastProbePreferredModels.delete(cfg.id);
         adapter = this.factory(cfg, this.configStore.dataDir);
         this.adapters.set(cfg.id, adapter);
       }
 
       const preferredModel =
-        cfg.id === settings.defaultAgentId ? settings.defaultModel : undefined;
+        cfg.defaultModel ??
+        (cfg.id === settings.defaultAgentId ? settings.defaultModel : undefined);
       const forceForAgent = forceProbe && (!targetIds || targetIds.has(cfg.id));
       const cached = forceForAgent
         ? adapter.getCachedProbe?.() ?? this.lastProbes.get(cfg.id)
@@ -237,10 +247,9 @@ export class AdapterRegistry {
       const existingInfo = this.inFlightProbeInfo.get(cfg.id);
       const canReuseExisting =
         Boolean(existingInFlight) &&
-        (!forceForAgent ||
-          (existingInfo?.force === true &&
-            existingInfo.preferredModel === preferredModel &&
-            existingInfo.adapter === adapter));
+        existingInfo?.preferredModel === preferredModel &&
+        existingInfo?.adapter === adapter &&
+        (!forceForAgent || existingInfo.force === true);
       if (canReuseExisting && existingInFlight) {
         probePromise = existingInFlight;
       } else {
@@ -287,6 +296,7 @@ export class AdapterRegistry {
     this.inFlightProbeInfo.clear();
     this.probingAgentIds.clear();
     this.lastProbes.clear();
+    this.lastProbePreferredModels.clear();
     this.probeListeners.clear();
 
     const all = [...this.adapters.values()];
@@ -307,7 +317,14 @@ export class AdapterRegistry {
       return adapter.getCachedProbe?.() ?? this.lastProbes.get(agentId);
     }
     const cached = this.lastProbes.get(agentId);
-    return isProbeResultFresh(cached, now) ? cached : undefined;
+    if (!cached || !isProbeResultFresh(cached, now)) return undefined;
+    if (
+      this.lastProbePreferredModels.has(agentId) &&
+      this.lastProbePreferredModels.get(agentId) !== preferredModel
+    ) {
+      return undefined;
+    }
+    return cached;
   }
 
   private buildRuntimeInfo(
@@ -336,6 +353,10 @@ export class AdapterRegistry {
       lastProbeAt: probe?.probedAt,
       probeError: probe?.error,
       ...(probing ? { probing: true } : {}),
+      ...(cfg.defaultModel !== undefined ? { defaultModel: cfg.defaultModel } : {}),
+      ...(cfg.defaultReasoningEffort !== undefined
+        ? { defaultReasoningEffort: cfg.defaultReasoningEffort }
+        : {}),
     };
   }
 
@@ -358,6 +379,7 @@ export class AdapterRegistry {
         this.probingAgentIds.delete(agentId);
         if (!this.disposed && this.adapters.get(agentId) === adapter) {
           this.lastProbes.set(agentId, probe);
+          this.lastProbePreferredModels.set(agentId, preferredModel);
         }
       }
       if (!this.disposed) {

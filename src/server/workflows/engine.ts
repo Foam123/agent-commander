@@ -24,7 +24,11 @@ import type {
   WorkflowStatus,
   WorktreeInfo,
 } from '../../shared/types.js';
-import { atomicWriteJson, type ConfigStore } from '../config/store.js';
+import {
+  atomicWriteJson,
+  resolveAgentDefaultModel,
+  type ConfigStore,
+} from '../config/store.js';
 import {
   detectGitContext,
   normalizePathForCompare,
@@ -1244,8 +1248,9 @@ export class WorkflowEngine {
     settings: ReturnType<ConfigStore['getSettings']>,
   ): FallbackTarget {
     const agentId = node.agentId ?? settings.defaultAgentId;
-    const model = node.model ?? settings.defaultModel;
-    const reasoningEffort = node.reasoningEffort ?? settings.defaultReasoningEffort;
+    const agentDefaults = resolveAgentDefaultModel(settings, agentId);
+    const model = node.model ?? agentDefaults.defaultModel;
+    const reasoningEffort = node.reasoningEffort ?? agentDefaults.defaultReasoningEffort;
     return {
       agentId,
       ...(model !== undefined ? { model } : {}),

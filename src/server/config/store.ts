@@ -46,6 +46,8 @@ export const AgentConfigSchema = z.object({
   enabled: z.boolean().default(true),
   builtin: z.boolean().optional(),
   cliOptions: CliAdapterOptionsSchema.optional(),
+  defaultModel: z.string().optional(),
+  defaultReasoningEffort: z.string().optional(),
 });
 
 const nonNegativeFiniteNumber = z.number().finite().min(0);
@@ -261,6 +263,80 @@ export function createDefaultSettings(): CommanderSettings {
   };
 }
 
+function normalizeOptionalModelField(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function hasModelText(value: string | undefined): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function resolveAgentDefaultModel(
+  settings: CommanderSettings,
+  agentId: string,
+): { defaultModel?: string; defaultReasoningEffort?: string } {
+  const agent = settings.agents.find((a) => a.id === agentId);
+  const isDefaultAgent = agentId === settings.defaultAgentId;
+  const defaultModel = hasModelText(agent?.defaultModel)
+    ? agent.defaultModel.trim()
+    : isDefaultAgent && hasModelText(settings.defaultModel)
+      ? settings.defaultModel.trim()
+      : undefined;
+  const defaultReasoningEffort = hasModelText(agent?.defaultReasoningEffort)
+    ? agent.defaultReasoningEffort.trim()
+    : isDefaultAgent && hasModelText(settings.defaultReasoningEffort)
+      ? settings.defaultReasoningEffort.trim()
+      : undefined;
+  return {
+    ...(defaultModel !== undefined ? { defaultModel } : {}),
+    ...(defaultReasoningEffort !== undefined ? { defaultReasoningEffort } : {}),
+  };
+}
+
+function normalizeAgentModelFields(agent: AgentConfig): void {
+  const defaultModel = normalizeOptionalModelField(agent.defaultModel);
+  if (defaultModel !== undefined) agent.defaultModel = defaultModel;
+  else delete agent.defaultModel;
+
+  const defaultReasoningEffort = normalizeOptionalModelField(agent.defaultReasoningEffort);
+  if (defaultReasoningEffort !== undefined) agent.defaultReasoningEffort = defaultReasoningEffort;
+  else delete agent.defaultReasoningEffort;
+}
+
+function reconcileDefaultModelFields(settings: CommanderSettings): void {
+  for (const agent of settings.agents) {
+    normalizeAgentModelFields(agent);
+  }
+  const defaultAgent = settings.agents.find((a) => a.id === settings.defaultAgentId);
+  if (!defaultAgent) {
+    delete settings.defaultModel;
+    delete settings.defaultReasoningEffort;
+    return;
+  }
+
+  const legacyModel = normalizeOptionalModelField(settings.defaultModel);
+  const legacyReasoning = normalizeOptionalModelField(settings.defaultReasoningEffort);
+  if (defaultAgent.defaultModel === undefined && legacyModel !== undefined) {
+    defaultAgent.defaultModel = legacyModel;
+  }
+  if (defaultAgent.defaultReasoningEffort === undefined && legacyReasoning !== undefined) {
+    defaultAgent.defaultReasoningEffort = legacyReasoning;
+  }
+
+  if (defaultAgent.defaultModel !== undefined) {
+    settings.defaultModel = defaultAgent.defaultModel;
+  } else {
+    delete settings.defaultModel;
+  }
+  if (defaultAgent.defaultReasoningEffort !== undefined) {
+    settings.defaultReasoningEffort = defaultAgent.defaultReasoningEffort;
+  } else {
+    delete settings.defaultReasoningEffort;
+  }
+}
+
 function mergeAgentsWithBuiltins(savedAgents: AgentConfig[]): AgentConfig[] {
   const byId = new Map<string, AgentConfig>();
   for (const preset of BUILTIN_AGENT_PRESETS) {
@@ -400,6 +476,7 @@ export class ConfigStore {
         defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
         agents: mergedAgents,
       };
+      reconcileDefaultModelFields(this.settings);
     } catch (error) {
       process.stderr.write(
         `[agent-commander] Failed to load config.json, using defaults: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -434,6 +511,9 @@ export class ConfigStore {
             mergeSchedulingSettings(this.settings.scheduling ?? DEFAULT_SCHEDULING_SETTINGS, patch.scheduling),
           )
         : this.settings.scheduling;
+    const nextAgents = this.settings.agents.map((agent) => cloneAgentConfig(agent));
+    const previousDefaultAgentId = this.settings.defaultAgentId;
+    const nextDefaultAgentId = patch.defaultAgentId ?? previousDefaultAgentId;
     const next: CommanderSettings = {
       ...this.settings,
       ...(scheduling !== undefined ? { scheduling } : {}),
@@ -444,18 +524,57 @@ export class ConfigStore {
       ...(patch.defaultWaitMs !== undefined
         ? { defaultWaitMs: Math.max(0, Math.min(150000, Math.round(patch.defaultWaitMs))) }
         : {}),
+      agents: nextAgents,
     };
 
-    if (patch.defaultModel === null || patch.defaultModel === '') {
-      delete next.defaultModel;
-    } else if (patch.defaultModel !== undefined) {
-      next.defaultModel = patch.defaultModel;
+    if (!nextAgents.some((a) => a.id === nextDefaultAgentId)) {
+      throw new Error(`Unknown defaultAgentId: ${nextDefaultAgentId}`);
     }
 
-    if (patch.defaultReasoningEffort === null || patch.defaultReasoningEffort === '') {
-      delete next.defaultReasoningEffort;
-    } else if (patch.defaultReasoningEffort !== undefined) {
-      next.defaultReasoningEffort = patch.defaultReasoningEffort;
+    if (nextDefaultAgentId !== previousDefaultAgentId) {
+      const selectedAgent = nextAgents.find((a) => a.id === nextDefaultAgentId);
+      if (patch.defaultModel === undefined) {
+        if (hasModelText(selectedAgent?.defaultModel)) {
+          next.defaultModel = selectedAgent.defaultModel.trim();
+        } else {
+          delete next.defaultModel;
+        }
+      }
+      if (patch.defaultReasoningEffort === undefined) {
+        if (hasModelText(selectedAgent?.defaultReasoningEffort)) {
+          next.defaultReasoningEffort = selectedAgent.defaultReasoningEffort.trim();
+        } else {
+          delete next.defaultReasoningEffort;
+        }
+      }
+    }
+
+    const activeDefaultAgent = nextAgents.find((a) => a.id === nextDefaultAgentId);
+
+    if (patch.defaultModel !== undefined) {
+      const defaultModel =
+        patch.defaultModel === null ? undefined : normalizeOptionalModelField(patch.defaultModel);
+      if (defaultModel !== undefined) {
+        next.defaultModel = defaultModel;
+        if (activeDefaultAgent) activeDefaultAgent.defaultModel = defaultModel;
+      } else {
+        delete next.defaultModel;
+        if (activeDefaultAgent) delete activeDefaultAgent.defaultModel;
+      }
+    }
+
+    if (patch.defaultReasoningEffort !== undefined) {
+      const defaultReasoningEffort =
+        patch.defaultReasoningEffort === null
+          ? undefined
+          : normalizeOptionalModelField(patch.defaultReasoningEffort);
+      if (defaultReasoningEffort !== undefined) {
+        next.defaultReasoningEffort = defaultReasoningEffort;
+        if (activeDefaultAgent) activeDefaultAgent.defaultReasoningEffort = defaultReasoningEffort;
+      } else {
+        delete next.defaultReasoningEffort;
+        if (activeDefaultAgent) delete activeDefaultAgent.defaultReasoningEffort;
+      }
     }
 
     if (patch.worktreeDefaults === null) {
@@ -466,10 +585,6 @@ export class ConfigStore {
         ...patch.worktreeDefaults,
       });
       next.worktreeDefaults = mergedDefaults;
-    }
-
-    if (!next.agents.some((a) => a.id === next.defaultAgentId)) {
-      throw new Error(`Unknown defaultAgentId: ${next.defaultAgentId}`);
     }
 
     this.settings = next;
@@ -486,9 +601,10 @@ export class ConfigStore {
     const parsed = AgentConfigSchema.parse(input);
     const isBuiltin = BUILTIN_AGENT_PRESETS.some((p) => p.id === parsed.id);
     const normalized: AgentConfig = {
-      ...parsed,
+      ...cloneAgentConfig(parsed),
       builtin: isBuiltin,
     };
+    normalizeAgentModelFields(normalized);
 
     const existingIdx = this.settings.agents.findIndex((a) => a.id === normalized.id);
     const agents = [...this.settings.agents];
@@ -498,10 +614,23 @@ export class ConfigStore {
       agents.push(normalized);
     }
 
-    this.settings = {
+    const next: CommanderSettings = {
       ...this.settings,
       agents,
     };
+    if (normalized.id === this.settings.defaultAgentId) {
+      if (normalized.defaultModel !== undefined) {
+        next.defaultModel = normalized.defaultModel;
+      } else {
+        delete next.defaultModel;
+      }
+      if (normalized.defaultReasoningEffort !== undefined) {
+        next.defaultReasoningEffort = normalized.defaultReasoningEffort;
+      } else {
+        delete next.defaultReasoningEffort;
+      }
+    }
+    this.settings = next;
     this.revision += 1;
     await this.save();
     return this.getSettings();
@@ -525,6 +654,19 @@ export class ConfigStore {
       defaultAgentId,
       agents,
     };
+    if (this.settings.defaultAgentId === agentId) {
+      const fallbackAgent = agents.find((a) => a.id === defaultAgentId);
+      if (hasModelText(fallbackAgent?.defaultModel)) {
+        next.defaultModel = fallbackAgent.defaultModel.trim();
+      } else {
+        delete next.defaultModel;
+      }
+      if (hasModelText(fallbackAgent?.defaultReasoningEffort)) {
+        next.defaultReasoningEffort = fallbackAgent.defaultReasoningEffort.trim();
+      } else {
+        delete next.defaultReasoningEffort;
+      }
+    }
     if (next.quotas) {
       const remaining = { ...next.quotas };
       delete remaining[agentId];

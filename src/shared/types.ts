@@ -58,6 +58,8 @@ export interface AgentConfig {
   enabled: boolean;
   builtin?: boolean;
   cliOptions?: CliAdapterOptions;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
 }
 
 export interface ModelOption {
@@ -100,6 +102,8 @@ export interface AgentRuntimeInfo {
   probeError?: string;
   probing?: boolean;
   quotaStatus?: AgentQuotaStatus;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
 }
 
 export interface CommanderSettings {

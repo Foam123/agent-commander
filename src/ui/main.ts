@@ -27,6 +27,7 @@ import {
   renderBatchApprovalBar,
   renderBoardToolbar,
   renderHeaderView,
+  renderHostReasoningSelectContent,
   renderTaskCard as renderTaskCardView,
   renderWorkflowCards,
   taskHasActiveWorktree,
@@ -2040,7 +2041,7 @@ document.addEventListener('change', (event) => {
       cliBox.style.display = el.value === 'cli' ? '' : 'none';
     }
     const isHost = el.value === 'host';
-    for (const fieldId of ['agent-command-field', 'agent-args-field']) {
+    for (const fieldId of ['agent-command-field', 'agent-args-field', 'agent-fallback-field']) {
       const field = document.getElementById(fieldId);
       if (field) field.style.display = isHost ? 'none' : '';
     }
@@ -2053,6 +2054,25 @@ document.addEventListener('change', (event) => {
     if (argsInput) {
       argsInput.disabled = isHost;
     }
+    const fallbackInput = document.querySelector<HTMLInputElement>(
+      '#agent-form input[name="fallbackCommands"]',
+    );
+    if (fallbackInput) {
+      fallbackInput.disabled = isHost;
+    }
+    return;
+  }
+
+  if (el.id === 'agent-form-default-model') {
+    const protocolEl = document.getElementById('agent-form-protocol') as HTMLSelectElement | null;
+    if (protocolEl?.value === 'host') {
+      const reasoningEl = document.getElementById('agent-form-default-reasoning');
+      if (reasoningEl instanceof HTMLSelectElement) {
+        const content = renderHostReasoningSelectContent(el.value, reasoningEl.value);
+        reasoningEl.innerHTML = content.optionsHtml;
+        reasoningEl.disabled = content.disabled;
+      }
+    }
     return;
   }
 
@@ -2060,8 +2080,25 @@ document.addEventListener('change', (event) => {
     void runAction(async () => {
       const sc = await callServer('app_update_settings', {
         defaultAgentId: el.value,
-        defaultModel: null,
-        defaultReasoningEffort: null,
+        ...usageQueryArgs(),
+      });
+      if (sc) applyPayload(sc);
+    });
+    return;
+  }
+
+  if (el.dataset.action === 'set-agent-model' || el.dataset.action === 'set-agent-reasoning') {
+    const agentId = el.dataset.id ?? '';
+    const agent = currentState?.settings.agents.find((a) => a.id === agentId);
+    if (!agent) return;
+    const isModelChange = el.dataset.action === 'set-agent-model';
+    const patch = isModelChange
+      ? { defaultModel: el.value || null, defaultReasoningEffort: null }
+      : { defaultReasoningEffort: el.value || null };
+    void runAction(async () => {
+      const sc = await callServer('app_save_agent', {
+        ...agent,
+        ...patch,
         ...usageQueryArgs(),
       });
       if (sc) applyPayload(sc);
@@ -2201,6 +2238,8 @@ document.addEventListener('submit', (event) => {
   const args = argsStr ? argsStr.split(/\s+/) : [];
   const fallbackRaw = protocol === 'host' ? '' : String(fd.get('fallbackCommands') ?? '').trim();
   const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
+  const defaultModel = String(fd.get('defaultModel') ?? '').trim();
+  const defaultReasoningEffort = String(fd.get('defaultReasoningEffort') ?? '').trim();
 
   const payload: Record<string, unknown> = {
     id,
@@ -2210,6 +2249,8 @@ document.addEventListener('submit', (event) => {
     ...(fallbackCommands.length > 0 ? { fallbackCommands } : {}),
     args,
     enabled: existing?.enabled ?? true,
+    defaultModel: defaultModel || null,
+    defaultReasoningEffort: defaultReasoningEffort || null,
     ...(existing?.description ? { description: existing.description } : {}),
     ...(existing?.env ? { env: existing.env } : {}),
   };

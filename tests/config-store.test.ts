@@ -9,6 +9,7 @@ import {
   DEFAULT_SCHEDULING_SETTINGS,
   FallbackTargetSchema,
   PricingConfigSchema,
+  resolveAgentDefaultModel,
   SchedulingSettingsSchema,
 } from '../src/server/config/store.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
@@ -412,5 +413,125 @@ describe('ConfigStore builtin preset merge', () => {
         protocol: 'bogus',
       }),
     ).toThrow();
+  });
+});
+
+describe('ConfigStore per-agent default model & reasoning', () => {
+  it('persists per-agent defaultModel/defaultReasoningEffort, syncs with defaultAgentId, and preserves across switches', async () => {
+    const dir = await makeTempDir();
+    const store = new ConfigStore(dir);
+    await store.load();
+
+    // Update top-level defaultModel/defaultReasoningEffort while defaultAgentId is dsh
+    const afterDshUpdate = await store.updateSettings({
+      defaultModel: 'deepseek-reasoner',
+      defaultReasoningEffort: 'high',
+    });
+    expect(afterDshUpdate.defaultAgentId).toBe('dsh');
+    expect(afterDshUpdate.defaultModel).toBe('deepseek-reasoner');
+    expect(afterDshUpdate.defaultReasoningEffort).toBe('high');
+    expect(afterDshUpdate.agents.find((a) => a.id === 'dsh')?.defaultModel).toBe(
+      'deepseek-reasoner',
+    );
+    expect(afterDshUpdate.agents.find((a) => a.id === 'dsh')?.defaultReasoningEffort).toBe('high');
+
+    // Configure antigravity-subagent's own defaults via saveAgent without altering dsh
+    const hostCfg = store.getAgent('antigravity-subagent')!;
+    const afterHostSave = await store.saveAgent({
+      ...hostCfg,
+      defaultModel: 'Gemini Neon',
+      defaultReasoningEffort: 'XHigh',
+    });
+    expect(afterHostSave.defaultAgentId).toBe('dsh');
+    expect(afterHostSave.defaultModel).toBe('deepseek-reasoner');
+    expect(afterHostSave.defaultReasoningEffort).toBe('high');
+    expect(afterHostSave.agents.find((a) => a.id === 'antigravity-subagent')?.defaultModel).toBe(
+      'Gemini Neon',
+    );
+    expect(
+      afterHostSave.agents.find((a) => a.id === 'antigravity-subagent')?.defaultReasoningEffort,
+    ).toBe('XHigh');
+
+    // Switch defaultAgentId to antigravity-subagent -> top-level mirrors host defaults, dsh keeps its own
+    const switchedToHost = await store.updateSettings({
+      defaultAgentId: 'antigravity-subagent',
+    });
+    expect(switchedToHost.defaultAgentId).toBe('antigravity-subagent');
+    expect(switchedToHost.defaultModel).toBe('Gemini Neon');
+    expect(switchedToHost.defaultReasoningEffort).toBe('XHigh');
+    expect(switchedToHost.agents.find((a) => a.id === 'dsh')?.defaultModel).toBe(
+      'deepseek-reasoner',
+    );
+    expect(switchedToHost.agents.find((a) => a.id === 'dsh')?.defaultReasoningEffort).toBe('high');
+
+    // Switch to an unconfigured agent (qoder-cli) -> top-level clears, neither dsh nor host loses theirs
+    const switchedToQoder = await store.updateSettings({
+      defaultAgentId: 'qoder-cli',
+    });
+    expect(switchedToQoder.defaultModel).toBeUndefined();
+    expect(switchedToQoder.defaultReasoningEffort).toBeUndefined();
+    expect(resolveAgentDefaultModel(switchedToQoder, 'qoder-cli')).toEqual({});
+    expect(resolveAgentDefaultModel(switchedToQoder, 'dsh')).toEqual({
+      defaultModel: 'deepseek-reasoner',
+      defaultReasoningEffort: 'high',
+    });
+    expect(resolveAgentDefaultModel(switchedToQoder, 'antigravity-subagent')).toEqual({
+      defaultModel: 'Gemini Neon',
+      defaultReasoningEffort: 'XHigh',
+    });
+
+    // Switch back to dsh -> restores dsh's defaults cleanly
+    const switchedBackToDsh = await store.updateSettings({ defaultAgentId: 'dsh' });
+    expect(switchedBackToDsh.defaultModel).toBe('deepseek-reasoner');
+    expect(switchedBackToDsh.defaultReasoningEffort).toBe('high');
+
+    // Reload from disk and confirm everything persisted
+    const reloaded = new ConfigStore(dir);
+    const loaded = await reloaded.load();
+    expect(loaded.defaultAgentId).toBe('dsh');
+    expect(loaded.defaultModel).toBe('deepseek-reasoner');
+    expect(loaded.defaultReasoningEffort).toBe('high');
+    expect(loaded.agents.find((a) => a.id === 'antigravity-subagent')?.defaultModel).toBe(
+      'Gemini Neon',
+    );
+    expect(
+      loaded.agents.find((a) => a.id === 'antigravity-subagent')?.defaultReasoningEffort,
+    ).toBe('XHigh');
+
+    // Updating the active default agent via saveAgent syncs top-level defaultModel/defaultReasoningEffort
+    const dshCfg = reloaded.getAgent('dsh')!;
+    const afterClearDsh = await reloaded.saveAgent({
+      ...dshCfg,
+      defaultModel: undefined,
+      defaultReasoningEffort: undefined,
+    });
+    expect(afterClearDsh.defaultModel).toBeUndefined();
+    expect(afterClearDsh.defaultReasoningEffort).toBeUndefined();
+    expect(afterClearDsh.agents.find((a) => a.id === 'dsh')?.defaultModel).toBeUndefined();
+  });
+
+  it('migrates legacy top-level defaultModel onto the default agent on load without leaking to others', async () => {
+    const dir = await makeTempDir();
+    await writeFile(
+      path.join(dir, 'config.json'),
+      JSON.stringify({
+        commanderEnabled: true,
+        defaultPermission: 'workspace-write',
+        defaultAgentId: 'dsh',
+        defaultModel: 'legacy-model',
+        defaultReasoningEffort: 'medium',
+        autoWorktree: true,
+        defaultWaitMs: 120000,
+        agents: [],
+      }),
+      'utf8',
+    );
+    const store = new ConfigStore(dir);
+    const loaded = await store.load();
+    expect(loaded.defaultModel).toBe('legacy-model');
+    expect(loaded.defaultReasoningEffort).toBe('medium');
+    expect(loaded.agents.find((a) => a.id === 'dsh')?.defaultModel).toBe('legacy-model');
+    expect(loaded.agents.find((a) => a.id === 'dsh')?.defaultReasoningEffort).toBe('medium');
+    expect(resolveAgentDefaultModel(loaded, 'antigravity-subagent')).toEqual({});
   });
 });

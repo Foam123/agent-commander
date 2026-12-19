@@ -934,7 +934,28 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      await configStore.saveAgent(args);
+      const normalizedDefaultModel =
+        typeof args.defaultModel === 'string' && args.defaultModel.trim()
+          ? args.defaultModel.trim()
+          : undefined;
+      const normalizedDefaultReasoning =
+        typeof args.defaultReasoningEffort === 'string' && args.defaultReasoningEffort.trim()
+          ? args.defaultReasoningEffort.trim()
+          : undefined;
+      const {
+        usageRange: _usageRange,
+        includeUsage: _includeUsage,
+        defaultModel: _defaultModel,
+        defaultReasoningEffort: _defaultReasoningEffort,
+        ...agentInput
+      } = args;
+      await configStore.saveAgent({
+        ...agentInput,
+        ...(normalizedDefaultModel !== undefined ? { defaultModel: normalizedDefaultModel } : {}),
+        ...(normalizedDefaultReasoning !== undefined
+          ? { defaultReasoningEffort: normalizedDefaultReasoning }
+          : {}),
+      });
       await registry.syncFromConfig();
       const state = await taskManager.getDashboardState({
         forceProbe: args.enabled !== false,

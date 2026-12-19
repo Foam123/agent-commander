@@ -73,7 +73,11 @@ class MockAdapter implements ExternalAgentAdapter {
   constructor(
     public readonly config: AgentConfig,
     private readonly handlers: {
-      probe?: () => Promise<AdapterProbeResult>;
+      probe?: (
+        cwd?: string,
+        force?: boolean,
+        preferredModel?: string,
+      ) => Promise<AdapterProbeResult>;
       runTurn?: (req: AdapterTurnRequest, cb: AdapterTurnCallbacks) => Promise<AdapterTurnResult>;
     } = {},
   ) {}
@@ -82,9 +86,13 @@ class MockAdapter implements ExternalAgentAdapter {
     return !this.disposed;
   }
 
-  async probe(): Promise<AdapterProbeResult> {
+  async probe(
+    cwd?: string,
+    force?: boolean,
+    preferredModel?: string,
+  ): Promise<AdapterProbeResult> {
     if (this.handlers.probe) {
-      return await this.handlers.probe();
+      return await this.handlers.probe(cwd, force, preferredModel);
     }
     return {
       installed: true,
@@ -1691,6 +1699,251 @@ console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 200,
     expect(gemini?.cliOptions?.ndjsonDialect).toBe('gemini');
     expect(gemini?.cliOptions?.outputFormat).toBe('ndjson');
     expect(catalog.agents.find((a) => a.id === 'cursor-acp')?.fallbackCommands).toEqual(['agent']);
+  });
+
+  it('preserves per-agent defaults and migrates legacy top-level defaults onto defaultAgentId', async () => {
+    await mkdir(commanderDir, { recursive: true });
+    const configPath = path.join(commanderDir, 'config.json');
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        defaultAgentId: 'claude-acp',
+        defaultModel: '  legacy-model  ',
+        defaultReasoningEffort: ' high ',
+        agents: [
+          {
+            id: 'claude-acp',
+            name: 'Claude',
+            protocol: 'acp',
+            command: 'claude-code-acp',
+            defaultModel: 'claude-sonnet',
+            defaultReasoningEffort: 'low',
+          },
+          {
+            id: 'codex-acp',
+            name: 'Codex',
+            protocol: 'acp',
+            command: 'codex-acp',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const preserved = loadReadOnlyAgentConfigs({ agentCommanderDataDir: commanderDir });
+    const claude = preserved.agents.find((a) => a.id === 'claude-acp');
+    expect(claude?.defaultModel).toBe('claude-sonnet');
+    expect(claude?.defaultReasoningEffort).toBe('low');
+    expect(preserved.agents.find((a) => a.id === 'codex-acp')?.defaultModel).toBeUndefined();
+
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        defaultAgentId: 'codex-acp',
+        defaultModel: '  legacy-model  ',
+        defaultReasoningEffort: ' high ',
+        agents: [
+          {
+            id: 'codex-acp',
+            name: 'Codex',
+            protocol: 'acp',
+            command: 'codex-acp',
+          },
+          {
+            id: 'claude-acp',
+            name: 'Claude',
+            protocol: 'acp',
+            command: 'claude-code-acp',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const migrated = loadReadOnlyAgentConfigs({ agentCommanderDataDir: commanderDir });
+    const codex = migrated.agents.find((a) => a.id === 'codex-acp');
+    expect(codex?.defaultModel).toBe('legacy-model');
+    expect(codex?.defaultReasoningEffort).toBe('high');
+    const otherClaude = migrated.agents.find((a) => a.id === 'claude-acp');
+    expect(otherClaude?.defaultModel).toBeUndefined();
+    expect(otherClaude?.defaultReasoningEffort).toBeUndefined();
+
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        defaultAgentId: 'codex-acp',
+        defaultModel: '   ',
+        defaultReasoningEffort: '',
+        agents: [],
+      }),
+      'utf8',
+    );
+    const blankLegacy = loadReadOnlyAgentConfigs({ agentCommanderDataDir: commanderDir });
+    const blankCodex = blankLegacy.agents.find((a) => a.id === 'codex-acp');
+    expect(blankCodex?.defaultModel).toBeUndefined();
+    expect(blankCodex?.defaultReasoningEffort).toBeUndefined();
+  });
+
+  it('falls back to per-agent defaults for default model slugs and only inherits default effort for the agent default model', async () => {
+    const seen: Array<{ model?: string; reasoningEffort?: string }> = [];
+    const agent: AgentConfig = {
+      ...makeAgent('custom-acp', 'Custom ACP'),
+      defaultModel: 'gpt-5',
+      defaultReasoningEffort: 'high',
+    };
+    const deps = {
+      dataDir,
+      loadCatalog: () => ({ agents: [agent], defaultAgentId: 'custom-acp' }),
+      detectCommandFn: async () => ({ installed: true }),
+      emit: () => {},
+      createAdapter: (cfg: AgentConfig) =>
+        new MockAdapter(cfg, {
+          runTurn: async (req, cb) => {
+            seen.push({ model: req.model, reasoningEffort: req.reasoningEffort });
+            cb.onText?.('ok');
+            return {
+              sessionId: req.sessionId ?? 'raw-defaults-1',
+              stopReason: 'end_turn',
+              outputText: 'ok',
+            };
+          },
+        }),
+    };
+
+    const defaultSlug = await runExecAction(
+      { action: 'run', prompt: 'p1', cwd: workspaceDir, ephemeral: true, model: 'custom-acp/default' },
+      deps,
+    );
+    expect(defaultSlug.ok).toBe(true);
+    expect(seen[0]).toEqual({ model: 'gpt-5', reasoningEffort: 'high' });
+
+    const explicitOtherModel = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'p2',
+        cwd: workspaceDir,
+        ephemeral: true,
+        model: 'custom-acp/other-model',
+      },
+      deps,
+    );
+    expect(explicitOtherModel.ok).toBe(true);
+    expect(seen[1]).toEqual({ model: 'other-model', reasoningEffort: undefined });
+
+    const explicitOtherWithEffort = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'p3',
+        cwd: workspaceDir,
+        ephemeral: true,
+        model: 'custom-acp/other-model',
+        reasoningEffort: ' low ',
+      },
+      deps,
+    );
+    expect(explicitOtherWithEffort.ok).toBe(true);
+    expect(seen[2]).toEqual({ model: 'other-model', reasoningEffort: 'low' });
+
+    const explicitSameModel = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'p4',
+        cwd: workspaceDir,
+        ephemeral: true,
+        model: 'custom-acp/gpt-5',
+      },
+      deps,
+    );
+    expect(explicitSameModel.ok).toBe(true);
+    expect(seen[3]).toEqual({ model: 'gpt-5', reasoningEffort: 'high' });
+
+    const explicitReasoningOverride = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'p5',
+        cwd: workspaceDir,
+        ephemeral: true,
+        model: 'custom-acp/default',
+        reasoningEffort: ' medium ',
+      },
+      deps,
+    );
+    expect(explicitReasoningOverride.ok).toBe(true);
+    expect(seen[4]).toEqual({ model: 'gpt-5', reasoningEffort: 'medium' });
+  });
+
+  it('passes config.defaultModel to adapter.probe and reports config.defaultReasoningEffort as defaultEffort when supported', async () => {
+    const probeArgs: Array<{
+      cwd?: string;
+      force?: boolean;
+      preferredModel?: string;
+    }> = [];
+    const agent: AgentConfig = {
+      ...makeAgent('claude-acp', 'Claude Code (ACP)'),
+      defaultModel: 'claude-sonnet-4',
+      defaultReasoningEffort: 'high',
+    };
+    const res = await runProbeAction(
+      { action: 'probe' },
+      {
+        dataDir,
+        loadCatalog: () => ({ agents: [agent], defaultAgentId: 'claude-acp' }),
+        detectCommandFn: async () => ({ installed: true }),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            probe: async (cwd, force, preferredModel) => {
+              probeArgs.push({ cwd, force, preferredModel });
+              return {
+                installed: true,
+                connected: true,
+                models: [{ value: 'claude-sonnet-4', name: 'Sonnet 4' }],
+                currentModel: 'claude-sonnet-4',
+                reasoningOptions: [
+                  { value: 'low', name: 'Low' },
+                  { value: 'medium', name: 'Medium' },
+                  { value: 'high', name: 'High' },
+                ],
+                currentReasoningEffort: 'low',
+                probedAt: Date.now(),
+              };
+            },
+          }),
+      },
+    );
+
+    expect(res.available).toBe(true);
+    expect(probeArgs).toEqual([{ cwd: undefined, force: true, preferredModel: 'claude-sonnet-4' }]);
+    expect(res.models?.find((m) => m.model === 'claude-acp/default')?.defaultEffort).toBe('high');
+
+    const unsupportedDir = path.join(tempDir, 'probe-unsupported-effort');
+    const unsupported = await runProbeAction(
+      { action: 'probe' },
+      {
+        dataDir: unsupportedDir,
+        loadCatalog: () => ({
+          agents: [{ ...agent, defaultReasoningEffort: 'max' }],
+          defaultAgentId: 'claude-acp',
+        }),
+        detectCommandFn: async () => ({ installed: true }),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            probe: async () => ({
+              installed: true,
+              connected: true,
+              models: [],
+              reasoningOptions: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+              currentReasoningEffort: 'low',
+              probedAt: Date.now(),
+            }),
+          }),
+      },
+    );
+    expect(
+      unsupported.models?.find((m) => m.model === 'claude-acp/default')?.defaultEffort,
+    ).toBeUndefined();
   });
 
   it('prefers Antigravity plugin_data config.json over the legacy standalone path', async () => {

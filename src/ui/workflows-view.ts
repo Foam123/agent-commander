@@ -1,3 +1,8 @@
+import {
+  HOST_MODELS,
+  hostReasoningOptionsForModel,
+  parseHostGeminiModel,
+} from '../shared/host-models.js';
 import type {
   AgentConfig,
   AgentRuntimeInfo,
@@ -1542,9 +1547,44 @@ export function renderHeaderView(state: DashboardState, busyAction: boolean): st
   `;
 }
 
-function renderAgentForm(options: {
+function renderReasoningOptionsHtml(
+  options: ReadonlyArray<{ value: string; name: string }>,
+  selected?: string,
+): string {
+  const fallback =
+    selected && !options.some((option) => option.value === selected)
+      ? `<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)} (当前配置)</option>`
+      : '';
+  return `<option value="">跟随模型默认</option>${fallback}${options
+    .map(
+      (option) =>
+        `<option value="${escapeHtml(option.value)}" ${selected === option.value ? 'selected' : ''}>${escapeHtml(option.name)}</option>`,
+    )
+    .join('')}`;
+}
+
+export function renderHostReasoningSelectContent(
+  model: string,
+  currentEffort?: string,
+): { optionsHtml: string; disabled: boolean } {
+  if (!parseHostGeminiModel(model)) {
+    return { optionsHtml: '<option value="">跟随模型默认</option>', disabled: true };
+  }
+  const options = hostReasoningOptionsForModel(model);
+  const attempted = currentEffort?.trim().toLowerCase();
+  const matched = attempted
+    ? options.find((option) => option.value.toLowerCase() === attempted)
+    : undefined;
+  return {
+    optionsHtml: renderReasoningOptionsHtml(options, matched?.value),
+    disabled: false,
+  };
+}
+
+export function renderAgentForm(options: {
   show: boolean;
   editing?: AgentConfig | undefined;
+  runtimeInfo?: AgentRuntimeInfo | undefined;
   busyAction: boolean;
 }): string {
   if (!options.show) return '';
@@ -1558,6 +1598,25 @@ function renderAgentForm(options: {
   const promptVia = editing?.cliOptions?.promptVia ?? 'arg';
   const outputFormat = editing?.cliOptions?.outputFormat ?? 'text';
   const ndjsonDialect = editing?.cliOptions?.ndjsonDialect ?? 'dsh';
+  const defaultModel = editing?.defaultModel ?? '';
+  const defaultReasoningEffort = editing?.defaultReasoningEffort ?? '';
+  const runtimeModels = options.runtimeInfo?.models ?? [];
+  const runtimeReasoningOptions = options.runtimeInfo?.reasoningOptions ?? [];
+  const modelOptions = protocol === 'host'
+    ? runtimeModels.length > 0
+      ? runtimeModels
+      : HOST_MODELS
+    : runtimeModels;
+  const useModelSelect = protocol === 'host' || runtimeModels.length > 0;
+  const useReasoningSelect =
+    protocol === 'host' || runtimeReasoningOptions.length > 0;
+  const modelFallbackOption =
+    defaultModel && !modelOptions.some((model) => model.value === defaultModel)
+      ? `<option value="${escapeHtml(defaultModel)}" selected>${escapeHtml(defaultModel)} (当前配置)</option>`
+      : '';
+  const hostReasoningSelect = protocol === 'host'
+    ? renderHostReasoningSelectContent(defaultModel, defaultReasoningEffort)
+    : undefined;
 
   return `
     <div class="ac-card" style="border-color: var(--ac-accent);">
@@ -1592,9 +1651,37 @@ function renderAgentForm(options: {
           <label class="ac-label">固定启动参数 (空格分隔)</label>
           <input class="ac-input" name="args" ${protocol === 'host' ? 'disabled' : ''} value="${escapeHtml(editing?.args?.join(' ') ?? '')}" placeholder="例如 --profile acp" />
         </div>
-        <div class="ac-field">
+        <div class="ac-field" id="agent-fallback-field" style="${protocol === 'host' ? 'display:none;' : ''}">
           <label class="ac-label">备选命令别名 (逗号或空格分隔，可选)</label>
-          <input class="ac-input" name="fallbackCommands" value="${escapeHtml(fallbackCommands)}" placeholder="例如 agent 或 qoderclicn" />
+          <input class="ac-input" name="fallbackCommands" ${protocol === 'host' ? 'disabled' : ''} value="${escapeHtml(fallbackCommands)}" placeholder="例如 agent 或 qoderclicn" />
+        </div>
+        <div class="ac-grid">
+          <div class="ac-field">
+            <label class="ac-label">默认模型 (可选)</label>
+            ${
+              useModelSelect
+                ? `<select class="ac-select" name="defaultModel" id="agent-form-default-model">
+                    <option value="">跟随 Agent 默认</option>
+                    ${modelFallbackOption}
+                    ${renderGroupedModelOptions(modelOptions, defaultModel)}
+                  </select>`
+                : `<input class="ac-input" name="defaultModel" id="agent-form-default-model" value="${escapeHtml(defaultModel)}" placeholder="留空跟随 Agent 默认" />`
+            }
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">默认推理强度 (可选)</label>
+            ${
+              useReasoningSelect
+                ? `<select class="ac-select" name="defaultReasoningEffort" id="agent-form-default-reasoning" ${hostReasoningSelect?.disabled ? 'disabled' : ''}>
+                    ${
+                      hostReasoningSelect
+                        ? hostReasoningSelect.optionsHtml
+                        : renderReasoningOptionsHtml(runtimeReasoningOptions, defaultReasoningEffort)
+                    }
+                  </select>`
+                : `<input class="ac-input" name="defaultReasoningEffort" id="agent-form-default-reasoning" value="${escapeHtml(defaultReasoningEffort)}" placeholder="留空跟随模型默认" />`
+            }
+          </div>
         </div>
         <div id="cli-extra-fields" class="ac-grid" style="${protocol === 'cli' ? '' : 'display:none;'}">
           <div class="ac-field">
@@ -1682,10 +1769,26 @@ export function renderAgentsTabView(
   const defaultAgent = agents.find((a) => a.id === settings.defaultAgentId);
   const models = defaultAgent?.models ?? [];
   const reasoningOpts = defaultAgent?.reasoningOptions ?? [];
+  const effectiveDefaultModel = defaultAgent?.defaultModel ?? settings.defaultModel;
+  const effectiveDefaultReasoning =
+    defaultAgent?.defaultReasoningEffort ?? settings.defaultReasoningEffort;
+  const defaultModelLabel =
+    defaultAgent?.protocol === 'host'
+      ? '默认模型 (Host 内置模型)'
+      : defaultAgent?.protocol === 'cli'
+        ? '默认模型 (CLI 覆盖)'
+        : '默认模型 (由 ACP 实时读取)';
   const probingDefaultAgent = Boolean(defaultAgent?.probing && models.length === 0);
   const editingAgent = options.editingAgentId
     ? settings.agents.find((a) => a.id === options.editingAgentId)
     : undefined;
+  const editingAgentRuntime = editingAgent
+    ? agents.find((a) => a.id === editingAgent.id)
+    : undefined;
+  const defaultModelFallbackOption =
+    effectiveDefaultModel && !models.some((m) => m.value === effectiveDefaultModel)
+      ? `<option value="${escapeHtml(effectiveDefaultModel)}" selected>${escapeHtml(effectiveDefaultModel)} (当前配置)</option>`
+      : '';
 
   const visibleAgents = agents.filter((a) => a.installed || !a.builtin);
   const uninstalledBuiltins = agents.filter((a) => a.builtin && !a.installed);
@@ -1704,6 +1807,44 @@ export function renderAgentsTabView(
           ? 'ACP 已连接'
           : '已就绪';
     const providers = [...new Set(a.models.map((m) => m.provider).filter(Boolean))] as string[];
+    const showModelRow = a.models.length > 0 || Boolean(a.defaultModel);
+    const agentReasoningDisabled =
+      disabled || (a.reasoningOptions.length === 0 && !a.defaultReasoningEffort) ? 'disabled' : '';
+    const agentModelFallbackOption =
+      a.defaultModel && !a.models.some((m) => m.value === a.defaultModel)
+        ? `<option value="${escapeHtml(a.defaultModel)}" selected>${escapeHtml(a.defaultModel)} (当前配置)</option>`
+        : '';
+    const agentReasoningFallbackOption =
+      a.defaultReasoningEffort &&
+      !a.reasoningOptions.some((r) => r.value === a.defaultReasoningEffort)
+        ? `<option value="${escapeHtml(a.defaultReasoningEffort)}" selected>${escapeHtml(a.defaultReasoningEffort)} (当前配置)</option>`
+        : '';
+    const agentModelRow = showModelRow
+      ? `
+        <div class="ac-agent-model-row">
+          <div class="ac-field">
+            <label class="ac-label">默认模型</label>
+            <select class="ac-select" data-action="set-agent-model" data-id="${escapeHtml(a.id)}" ${disabled}>
+              <option value="">跟随 Agent 默认</option>
+              ${agentModelFallbackOption}
+              ${renderGroupedModelOptions(a.models, a.defaultModel)}
+            </select>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label">默认推理强度</label>
+            <select class="ac-select" data-action="set-agent-reasoning" data-id="${escapeHtml(a.id)}" ${agentReasoningDisabled}>
+              <option value="">跟随模型默认</option>
+              ${agentReasoningFallbackOption}
+              ${a.reasoningOptions
+                .map(
+                  (r) =>
+                    `<option value="${escapeHtml(r.value)}" ${a.defaultReasoningEffort === r.value ? 'selected' : ''}>${escapeHtml(r.name)}</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>`
+      : '';
     return `
       <div class="ac-card ac-agent-card" data-key="agent:${escapeHtml(a.id)}">
         <div class="ac-card-row ac-agent-head">
@@ -1729,6 +1870,7 @@ export function renderAgentsTabView(
         <div class="ac-muted ac-mono ac-agent-cmd">
           ${a.protocol === 'host' ? 'host: 由指挥官内置子代理执行 (invoke_subagent) + complete_host_task 回报' : `cmd: ${escapeHtml(a.command)} ${escapeHtml(a.args.join(' '))}${a.fallbackCommands?.length ? ` (aliases: ${escapeHtml(a.fallbackCommands.join(', '))})` : ''}${a.resolvedExecutable ? ` -> ${escapeHtml(a.resolvedExecutable)}` : ''}`}
         </div>
+        ${agentModelRow}
         ${a.description ? `<div class="ac-muted">${escapeHtml(a.description)}</div>` : ''}
         ${a.id === 'dsh' ? `<div class="ac-muted">ⓘ 自动同步 DSH Web/Desktop 的第三方 API 配置；在 DSH 新增接口后点击「刷新」即可加载。</div>` : ''}
         ${a.id === 'qoder-desktop' ? `<div class="ac-muted">ⓘ 自动发现本机 Qoder / Qoder CN 桌面端内置 ACP 运行时；首次使用需完成 Qoder CLI 登录或配置 QODER_PERSONAL_ACCESS_TOKEN。</div>` : ''}
@@ -1773,22 +1915,17 @@ export function renderAgentsTabView(
             </select>
           </div>
           <div class="ac-field">
-            <label class="ac-label">默认模型 (由 ACP 实时读取)</label>
-            <select class="ac-select" id="select-default-model" ${busyAction || models.length === 0 ? 'disabled' : ''}>
-              ${probingDefaultAgent ? '<option value="">正在探测可用模型…</option>' : '<option value="">跟随目标 Agent 默认模型</option>'}
-              ${renderGroupedModelOptions(models, settings.defaultModel)}
+            <label class="ac-label">${defaultModelLabel}</label>
+            <select class="ac-select" id="select-default-model" ${busyAction || (models.length === 0 && !effectiveDefaultModel) ? 'disabled' : ''}>
+              ${probingDefaultAgent && !effectiveDefaultModel ? '<option value="">正在探测可用模型…</option>' : '<option value="">跟随目标 Agent 默认模型</option>'}
+              ${probingDefaultAgent && !effectiveDefaultModel ? '' : defaultModelFallbackOption}
+              ${renderGroupedModelOptions(models, effectiveDefaultModel)}
             </select>
           </div>
           <div class="ac-field">
             <label class="ac-label">默认推理强度</label>
-            <select class="ac-select" id="select-default-reasoning" ${busyAction || reasoningOpts.length === 0 ? 'disabled' : ''}>
-              <option value="">跟随模型默认</option>
-              ${reasoningOpts
-                .map(
-                  (r) =>
-                    `<option value="${escapeHtml(r.value)}" ${settings.defaultReasoningEffort === r.value ? 'selected' : ''}>${escapeHtml(r.name)}</option>`,
-                )
-                .join('')}
+            <select class="ac-select" id="select-default-reasoning" ${busyAction || (reasoningOpts.length === 0 && !effectiveDefaultReasoning) ? 'disabled' : ''}>
+              ${renderReasoningOptionsHtml(reasoningOpts, effectiveDefaultReasoning)}
             </select>
           </div>
         </div>
@@ -1799,6 +1936,7 @@ export function renderAgentsTabView(
       ${renderAgentForm({
         show: Boolean(options.showAgentForm),
         editing: editingAgent,
+        runtimeInfo: editingAgentRuntime,
         busyAction,
       })}
 

@@ -202,6 +202,8 @@ export function loadReadOnlyAgentConfigs(options?: {
   try {
     const raw = JSON.parse(readFileSync(targetFile, 'utf8')) as {
       defaultAgentId?: unknown;
+      defaultModel?: unknown;
+      defaultReasoningEffort?: unknown;
       agents?: unknown;
       quotas?: unknown;
     };
@@ -219,6 +221,32 @@ export function loadReadOnlyAgentConfigs(options?: {
       typeof raw?.defaultAgentId === 'string' && merged.some((a) => a.id === raw.defaultAgentId)
         ? raw.defaultAgentId
         : 'dsh';
+    const legacyDefaultModel =
+      typeof raw?.defaultModel === 'string' && raw.defaultModel.trim()
+        ? raw.defaultModel.trim()
+        : undefined;
+    const legacyDefaultReasoningEffort =
+      typeof raw?.defaultReasoningEffort === 'string' && raw.defaultReasoningEffort.trim()
+        ? raw.defaultReasoningEffort.trim()
+        : undefined;
+    const defaultAgent = merged.find((a) => a.id === defaultAgentId);
+    if (defaultAgent) {
+      if (
+        legacyDefaultModel !== undefined &&
+        !(typeof defaultAgent.defaultModel === 'string' && defaultAgent.defaultModel.trim())
+      ) {
+        defaultAgent.defaultModel = legacyDefaultModel;
+      }
+      if (
+        legacyDefaultReasoningEffort !== undefined &&
+        !(
+          typeof defaultAgent.defaultReasoningEffort === 'string' &&
+          defaultAgent.defaultReasoningEffort.trim()
+        )
+      ) {
+        defaultAgent.defaultReasoningEffort = legacyDefaultReasoningEffort;
+      }
+    }
     const quotas = parseReadOnlyQuotas(raw?.quotas);
     return { agents: merged, defaultAgentId, quotas };
   } catch {

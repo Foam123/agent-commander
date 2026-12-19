@@ -45,6 +45,11 @@ async function initRepo(): Promise<string> {
 class FakeAdapter implements ExternalAgentAdapter {
   readonly config: AgentConfig;
   private counter = 0;
+  readonly turnRequests: AdapterTurnRequest[] = [];
+  readonly probePreferredModels: Array<string | undefined> = [];
+  private cachedProbe: AdapterProbeResult | undefined;
+  private lastPreferredModel: string | undefined;
+  disposed = false;
 
   constructor(config: AgentConfig) {
     this.config = config;
@@ -54,21 +59,42 @@ class FakeAdapter implements ExternalAgentAdapter {
     return true;
   }
 
-  async probe(): Promise<AdapterProbeResult> {
-    return {
+  hasFreshProbeCache(preferredModel?: string): boolean {
+    return Boolean(this.cachedProbe && preferredModel === this.lastPreferredModel);
+  }
+
+  getCachedProbe(): AdapterProbeResult | undefined {
+    return this.cachedProbe;
+  }
+
+  async probe(_cwd?: string, _force?: boolean, preferredModel?: string): Promise<AdapterProbeResult> {
+    this.probePreferredModels.push(preferredModel);
+    this.lastPreferredModel = preferredModel;
+    this.cachedProbe = {
       installed: true,
       connected: true,
-      models: [{ value: 'model-a', name: 'Model A' }],
-      currentModel: 'model-a',
-      reasoningOptions: [],
+      models: [
+        { value: 'model-a', name: 'Model A' },
+        { value: 'model-b', name: 'Model B' },
+      ],
+      currentModel: preferredModel ?? 'model-a',
+      reasoningOptions:
+        preferredModel === 'model-b'
+          ? [
+              { value: 'low', name: 'Low' },
+              { value: 'high', name: 'High' },
+            ]
+          : [],
       probedAt: Date.now(),
     };
+    return this.cachedProbe;
   }
 
   async runTurn(
     request: AdapterTurnRequest,
     callbacks: AdapterTurnCallbacks,
   ): Promise<AdapterTurnResult> {
+    this.turnRequests.push(request);
     this.counter += 1;
     const sessionId = request.sessionId ?? `ses_${this.counter}`;
     callbacks.onSessionCreated?.(sessionId);
@@ -125,7 +151,9 @@ class FakeAdapter implements ExternalAgentAdapter {
 
   async cancel(): Promise<void> {}
   async closeSession(): Promise<void> {}
-  async dispose(): Promise<void> {}
+  async dispose(): Promise<void> {
+    this.disposed = true;
+  }
 }
 
 afterEach(async () => {
@@ -241,5 +269,136 @@ describe('TaskManager', () => {
     const reloaded = new ConfigStore(dataDir);
     const loadedSettings = await reloaded.load();
     expect(loadedSettings.defaultPermission).toBe('full-access');
+  });
+
+  it('keeps warm adapter instances when only defaultModel changes while re-probing with new preferredModel', async () => {
+    const dataDir = await makeTempDir('ac-tm-warm-');
+    const store = new ConfigStore(dataDir);
+    await store.load();
+    const createdByAgent = new Map<string, FakeAdapter[]>();
+    const registry = new AdapterRegistry(store, (cfg) => {
+      const adapter = new FakeAdapter(cfg);
+      const list = createdByAgent.get(cfg.id) ?? [];
+      list.push(adapter);
+      createdByAgent.set(cfg.id, list);
+      return adapter;
+    });
+
+    const firstList = await registry.listRuntimeInfo({ agentIds: ['dsh'] });
+    const dshFirst = firstList.find((a) => a.id === 'dsh')!;
+    expect(dshFirst.currentModel).toBe('model-a');
+    expect(dshFirst.reasoningOptions).toEqual([]);
+    expect(createdByAgent.get('dsh')).toHaveLength(1);
+    const warmInstance = createdByAgent.get('dsh')![0]!;
+    expect(warmInstance.probePreferredModels).toEqual([undefined]);
+
+    // Update only defaultModel/defaultReasoningEffort on dsh and syncFromConfig
+    const dshCfg = store.getAgent('dsh')!;
+    await store.saveAgent({
+      ...dshCfg,
+      defaultModel: 'model-b',
+      defaultReasoningEffort: 'high',
+    });
+    await registry.syncFromConfig();
+
+    expect(warmInstance.disposed).toBe(false);
+    expect(registry.getAdapter('dsh')).toBe(warmInstance);
+
+    // Listing runtime info must reuse the warm adapter instance but re-probe with preferredModel='model-b'
+    const secondList = await registry.listRuntimeInfo();
+    const dshSecond = secondList.find((a) => a.id === 'dsh')!;
+    expect(createdByAgent.get('dsh')).toHaveLength(1);
+    expect(warmInstance.disposed).toBe(false);
+    expect(warmInstance.probePreferredModels).toEqual([undefined, 'model-b']);
+    expect(dshSecond.defaultModel).toBe('model-b');
+    expect(dshSecond.defaultReasoningEffort).toBe('high');
+    expect(dshSecond.currentModel).toBe('model-b');
+    expect(dshSecond.reasoningOptions.map((r) => r.value)).toEqual(['low', 'high']);
+
+    await registry.dispose();
+  });
+
+  it('resolves each target agent defaultModel/defaultReasoningEffort without leaking another agent defaults', async () => {
+    const dataDir = await makeTempDir('ac-tm-routing-');
+    const repoDir = await initRepo();
+    const store = new ConfigStore(dataDir);
+    await store.load();
+    await store.updateSettings({
+      autoWorktree: false,
+      defaultAgentId: 'dsh',
+      defaultModel: 'dsh-default-model',
+      defaultReasoningEffort: 'high',
+    });
+
+    const qoderCfg = store.getAgent('qoder-cli')!;
+    await store.saveAgent({
+      ...qoderCfg,
+      enabled: true,
+      defaultModel: 'qoder-custom-model',
+      defaultReasoningEffort: 'medium',
+    });
+
+    const claudeCfg = store.getAgent('claude-acp')!;
+    await store.saveAgent({
+      ...claudeCfg,
+      enabled: true,
+    });
+
+    const adapters = new Map<string, FakeAdapter>();
+    const registry = new AdapterRegistry(store, (cfg) => {
+      const adapter = new FakeAdapter(cfg);
+      adapters.set(cfg.id, adapter);
+      return adapter;
+    });
+    const manager = new TaskManager(store, registry);
+    await manager.load();
+
+    // 1. Default agent (dsh) uses its own default model and reasoning
+    const dshTask = await manager.dispatchTask({
+      prompt: 'RUN_DSH',
+      cwd: repoDir,
+      waitMs: 5000,
+    });
+    expect(dshTask.status).toBe('completed');
+    expect(adapters.get('dsh')?.turnRequests[0]?.model).toBe('dsh-default-model');
+    expect(adapters.get('dsh')?.turnRequests[0]?.reasoningEffort).toBe('high');
+
+    // 2. Explicitly targeted qoder-cli uses qoder-cli's own defaults
+    const qoderTask = await manager.dispatchTask({
+      prompt: 'RUN_QODER',
+      cwd: repoDir,
+      agentId: 'qoder-cli',
+      waitMs: 5000,
+    });
+    expect(qoderTask.status).toBe('completed');
+    expect(adapters.get('qoder-cli')?.turnRequests[0]?.model).toBe('qoder-custom-model');
+    expect(adapters.get('qoder-cli')?.turnRequests[0]?.reasoningEffort).toBe('medium');
+
+    // 3. Explicitly targeted claude-acp (no defaultModel configured) must NOT inherit dsh's defaultModel
+    const claudeTask = await manager.dispatchTask({
+      prompt: 'RUN_CLAUDE',
+      cwd: repoDir,
+      agentId: 'claude-acp',
+      waitMs: 5000,
+    });
+    expect(claudeTask.status).toBe('completed');
+    expect(adapters.get('claude-acp')?.turnRequests[0]?.model).toBeUndefined();
+    expect(adapters.get('claude-acp')?.turnRequests[0]?.reasoningEffort).toBeUndefined();
+
+    // 4. Explicit per-task override wins over agent default
+    const overrideTask = await manager.dispatchTask({
+      prompt: 'RUN_OVERRIDE',
+      cwd: repoDir,
+      agentId: 'qoder-cli',
+      model: 'explicit-model',
+      reasoningEffort: 'low',
+      waitMs: 5000,
+    });
+    expect(overrideTask.status).toBe('completed');
+    expect(adapters.get('qoder-cli')?.turnRequests[1]?.model).toBe('explicit-model');
+    expect(adapters.get('qoder-cli')?.turnRequests[1]?.reasoningEffort).toBe('low');
+
+    manager.dispose();
+    await registry.dispose();
   });
 });

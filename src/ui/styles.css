@@ -1796,6 +1796,25 @@ body {
   overflow-wrap: anywhere;
 }
 
+.ac-agent-model-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.35fr) minmax(140px, 1fr);
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ac-border-secondary);
+}
+
+.ac-agent-model-row .ac-field {
+  gap: 3px;
+  min-width: 0;
+}
+
+.ac-agent-model-row .ac-select {
+  padding: 4px 7px;
+  font-size: 12px;
+}
+
 .ac-collapsed-group {
   gap: 8px;
   padding: 8px 10px;
@@ -1905,6 +1924,10 @@ body {
   }
 
   .ac-sched-agent-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ac-agent-model-row {
     grid-template-columns: 1fr;
   }
 

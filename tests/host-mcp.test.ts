@@ -323,7 +323,7 @@ describe('Host subagent MCP tools', () => {
 
     const agentsResult = await callTool('list_agents', {});
     expect(agentsResult.text).toContain(
-      '- antigravity-subagent (host): installed=true enabled=true models=4',
+      '- antigravity-subagent (host): installed=true enabled=true models=7',
     );
     const agents = agentsResult.structured.agents as Array<Record<string, unknown>>;
     const hostAgent = agents.find((agent) => agent.id === 'antigravity-subagent');
@@ -335,7 +335,16 @@ describe('Host subagent MCP tools', () => {
     const modelValues = (hostAgent?.models as Array<{ value: string }>).map(
       (model) => model.value,
     );
-    expect(modelValues).toEqual(expect.arrayContaining(['inherit', 'flash_lite', 'flash', 'pro']));
+    expect(modelValues).toEqual([
+      'inherit',
+      'Gemini Neon',
+      'Gemini Carbon',
+      'Gemini Helium',
+      'Gemini Hydrogen',
+      'Orchestrator (Neon)',
+      'Orchestrator (Carbon)',
+    ]);
+    expect(hostAgent?.reasoningOptions).toEqual([]);
   });
 
   it('dispatches a host task, returns the handoff block, waits early, and completes via complete_host_task', async () => {
@@ -544,5 +553,40 @@ describe('Host subagent MCP tools', () => {
     });
     expect(finalStatus.text).not.toContain('Pending host handoffs');
     expect(finalStatus.structured.pendingHostHandoffs).toEqual([]);
+  });
+
+  it('applies per-agent host defaultModel and defaultReasoningEffort to list_agents and host handoffs', async () => {
+    const hostCfg = store.getAgent('antigravity-subagent')!;
+    await store.saveAgent({
+      ...hostCfg,
+      defaultModel: 'Gemini Helium',
+      defaultReasoningEffort: 'XHigh',
+    });
+
+    const agentsResult = await callTool('list_agents', {});
+    const agents = agentsResult.structured.agents as Array<Record<string, unknown>>;
+    const hostAgent = agents.find((agent) => agent.id === 'antigravity-subagent');
+    expect(hostAgent?.defaultModel).toBe('Gemini Helium');
+    expect(hostAgent?.defaultReasoningEffort).toBe('XHigh');
+    expect(
+      (hostAgent?.reasoningOptions as Array<{ value: string }>).map((option) => option.value),
+    ).toEqual(['Low', 'Medium', 'High', 'XHigh']);
+
+    const dispatched = await callTool('dispatch_task', {
+      prompt: 'HOST_DEFAULT_MODEL_WORK',
+      cwd: repoDir,
+      agentId: 'antigravity-subagent',
+      waitMs: 5000,
+    });
+    const task = dispatched.structured as unknown as TaskPayload;
+    expect(task.hostHandoff?.suggestedModel).toBe('Gemini Helium (XHigh)');
+    expect(dispatched.text).toContain('Model: Gemini Helium (XHigh)');
+
+    await callTool('complete_host_task', {
+      taskId: task.taskId,
+      status: 'completed',
+      outputText: 'done with helium',
+      waitMs: 5000,
+    });
   });
 });

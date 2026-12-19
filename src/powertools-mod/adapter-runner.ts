@@ -176,7 +176,7 @@ async function probeSingleAgentBounded(
   let timer: NodeJS.Timeout | undefined;
   let timedOut = false;
 
-  const probePromise = adapter.probe(undefined, true).catch((error) => ({
+  const probePromise = adapter.probe(undefined, true, config.defaultModel).catch((error) => ({
     installed: true,
     connected: false,
     models: [] as ModelOption[],
@@ -229,7 +229,9 @@ function buildProbeEntriesForAgent(
   const entries: ProbeModelEntry[] = [];
   const shortLabel = formatAgentShortLabel(config);
   const supportedEfforts = normalizeCompanionEfforts(probeData?.reasoningOptions ?? []);
-  const rawDefaultEffort = probeData?.currentReasoningEffort?.trim().toLowerCase() ?? '';
+  const rawDefaultEffort =
+    (config.defaultReasoningEffort ?? probeData?.currentReasoningEffort)?.trim().toLowerCase() ??
+    '';
   const defaultEffort = supportedEfforts.includes(rawDefaultEffort) ? rawDefaultEffort : '';
 
   const rawBaseDesc = probeData?.error
@@ -747,16 +749,23 @@ export async function runExecAction(
   deps.signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
+    const effectiveModel = requestedModel ?? targetConfig.defaultModel;
+    const explicitReasoning =
+      typeof req.reasoningEffort === 'string' && req.reasoningEffort.trim()
+        ? req.reasoningEffort.trim()
+        : undefined;
+    const effectiveReasoningEffort =
+      explicitReasoning ??
+      (!requestedModel || requestedModel === targetConfig.defaultModel
+        ? targetConfig.defaultReasoningEffort
+        : undefined);
     const result = await adapter.runTurn(
       {
         cwd,
         prompt: effectivePrompt,
         sessionId: rawSessionId,
-        model: requestedModel,
-        reasoningEffort:
-          typeof req.reasoningEffort === 'string' && req.reasoningEffort.trim()
-            ? req.reasoningEffort.trim()
-            : undefined,
+        model: effectiveModel,
+        reasoningEffort: effectiveReasoningEffort,
         permission,
       },
       {
