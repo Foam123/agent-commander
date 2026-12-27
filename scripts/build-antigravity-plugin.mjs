@@ -25,16 +25,20 @@ const sourceDir = path.join(rootDir, 'plugin');
 const packageDir = path.join(distDir, 'antigravity-plugin');
 const serverBundlePath = path.join(distDir, 'server', 'index.mjs');
 const uiBundlePath = path.join(distDir, 'ui', 'commander.html');
+const swarmGuardBundlePath = path.join(distDir, 'hooks', 'swarm-guard.mjs');
 const licensePath = path.join(rootDir, 'LICENSE');
 const ARCHIVE_PREFIX = 'agent-commander-antigravity-';
 const REQUIRED_ENTRIES = [
   'plugin.json',
   'mcp_config.json',
+  'hooks.json',
   'assets/logo.svg',
   'rules/AGENTS.md',
   'skills/agent-commander/SKILL.md',
+  'skills/commander-swarm/SKILL.md',
   'dist/server/index.mjs',
   'dist/ui/commander.html',
+  'dist/hooks/swarm-guard.mjs',
   'LICENSE',
 ];
 
@@ -123,6 +127,28 @@ async function validatePackage(entries, manifest) {
   if (!commander.args.some((arg) => arg.includes('dist/server/index.mjs'))) {
     fail('mcp_config.json must reference dist/server/index.mjs.');
   }
+  if (!commander.args.includes('--host=antigravity')) {
+    fail('mcp_config.json must pass --host=antigravity so global env vars (e.g. CODEX_HOME) cannot misdetect the host.');
+  }
+
+  const hooksConfig = await readJson(path.join(packageDir, 'hooks.json'), 'hooks.json');
+  const swarmGuard = hooksConfig?.['agent-commander/swarm-guard'];
+  const preToolUse = Array.isArray(swarmGuard?.PreToolUse) ? swarmGuard.PreToolUse : [];
+  const hasSwarmGuardCmd = preToolUse.some(
+    (group) =>
+      group &&
+      typeof group === 'object' &&
+      Array.isArray(group.hooks) &&
+      group.hooks.some(
+        (handler) =>
+          handler &&
+          typeof handler.command === 'string' &&
+          handler.command.includes('dist/hooks/swarm-guard.mjs'),
+      ),
+  );
+  if (!hasSwarmGuardCmd) {
+    fail('hooks.json must register agent-commander/swarm-guard PreToolUse referencing dist/hooks/swarm-guard.mjs.');
+  }
 
   const skills = await validateSkillsDir(path.join(packageDir, 'skills'));
   const uiHtml = await readFile(path.join(packageDir, 'dist', 'ui', 'commander.html'), 'utf8');
@@ -140,6 +166,10 @@ async function main() {
     uiBundlePath,
     'Run `npm run build` (scripts/build.mjs) before building the Antigravity plugin package.',
   );
+  await requireFile(
+    swarmGuardBundlePath,
+    'Run `npm run build` (scripts/build.mjs) before building the Antigravity plugin package.',
+  );
   await requireFile(licensePath, 'Root LICENSE file is required.');
   await requireDir(sourceDir);
 
@@ -149,8 +179,10 @@ async function main() {
 
   await mkdir(path.join(packageDir, 'dist', 'server'), { recursive: true });
   await mkdir(path.join(packageDir, 'dist', 'ui'), { recursive: true });
+  await mkdir(path.join(packageDir, 'dist', 'hooks'), { recursive: true });
   await cp(serverBundlePath, path.join(packageDir, 'dist', 'server', 'index.mjs'));
   await cp(uiBundlePath, path.join(packageDir, 'dist', 'ui', 'commander.html'));
+  await cp(swarmGuardBundlePath, path.join(packageDir, 'dist', 'hooks', 'swarm-guard.mjs'));
   await cp(licensePath, path.join(packageDir, 'LICENSE'));
 
   const entries = await collectTree(packageDir);

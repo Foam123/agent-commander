@@ -9,6 +9,7 @@ const distDir = path.join(rootDir, 'dist');
 const serverOut = path.join(distDir, 'server', 'index.mjs');
 const uiOut = path.join(distDir, 'ui', 'commander.html');
 const powertoolsAdapterOut = path.join(distDir, 'powertools-mod-bundle', 'adapter.mjs');
+const swarmGuardOut = path.join(distDir, 'hooks', 'swarm-guard.mjs');
 
 async function main() {
   if (existsSync(distDir)) {
@@ -17,6 +18,7 @@ async function main() {
   await mkdir(path.dirname(serverOut), { recursive: true });
   await mkdir(path.dirname(uiOut), { recursive: true });
   await mkdir(path.dirname(powertoolsAdapterOut), { recursive: true });
+  await mkdir(path.dirname(swarmGuardOut), { recursive: true });
 
   // 1. Bundle Node MCP server
   await esbuild.build({
@@ -84,6 +86,20 @@ async function main() {
     },
   });
   console.log(`Built Powertools companion adapter: ${powertoolsAdapterOut}`);
+
+  // 4. Bundle Antigravity PreToolUse swarm-guard hook
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, 'src', 'hooks', 'swarm-guard.ts')],
+    outfile: swarmGuardOut,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    minify: false,
+    sourcemap: false,
+    logLevel: 'info',
+  });
+  console.log(`Built Antigravity swarm-guard hook: ${swarmGuardOut}`);
 }
 
 main().catch((err) => {

@@ -137,6 +137,7 @@ export interface CommanderSettings {
   commanderEnabled: boolean;
   defaultPermission: PermissionTier;
   enforceSettingsPermission?: boolean;
+  interceptNativeSwarm?: boolean;
   defaultAgentId: string;
   defaultModel?: string;
   defaultReasoningEffort?: string;

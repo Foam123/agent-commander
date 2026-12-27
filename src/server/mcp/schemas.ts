@@ -237,6 +237,7 @@ export const AppUpdateSettingsInputSchema = z.object({
   commanderEnabled: z.boolean().optional(),
   defaultPermission: PermissionTierSchema.optional(),
   enforceSettingsPermission: z.boolean().optional(),
+  interceptNativeSwarm: z.boolean().optional(),
   defaultAgentId: z.string().min(1).optional(),
   defaultModel: z.string().nullable().optional(),
   defaultReasoningEffort: z.string().nullable().optional(),

@@ -2168,6 +2168,10 @@ export function renderAgentsTabView(
             <span class="ac-dot ${settings.autoWorktree ? 'ac-dot--on' : ''}"></span>
             <span>自动 Worktree 隔离</span>
           </button>
+          <button class="ac-toggle ${settings.interceptNativeSwarm !== false ? 'is-on' : ''}" data-action="toggle-intercept-swarm" aria-pressed="${settings.interceptNativeSwarm !== false ? 'true' : 'false'}" title="开启后在 Commander 模式下通过 PreToolUse Hook 拦截 Antigravity 原生 /swarm 启动内部子代理，引导改用外部 Agent 并行编排" ${disabled}>
+            <span class="ac-dot ${settings.interceptNativeSwarm !== false ? 'ac-dot--on' : ''}"></span>
+            <span>接管原生 /swarm</span>
+          </button>
         </div>
         <div class="ac-grid">
           <div class="ac-field">

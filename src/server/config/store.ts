@@ -145,6 +145,7 @@ const CommanderSettingsSchema = z.object({
   commanderEnabled: z.boolean().default(true),
   defaultPermission: z.enum(['read-only', 'workspace-write', 'full-access']).default('workspace-write'),
   enforceSettingsPermission: z.boolean().default(false),
+  interceptNativeSwarm: z.boolean().default(true),
   defaultAgentId: z.string().min(1).default('dsh'),
   defaultModel: z.string().optional(),
   defaultReasoningEffort: z.string().optional(),
@@ -365,6 +366,7 @@ export function createDefaultSettings(): CommanderSettings {
     commanderEnabled: true,
     defaultPermission: 'workspace-write',
     enforceSettingsPermission: false,
+    interceptNativeSwarm: true,
     defaultAgentId: 'dsh',
     autoWorktree: true,
     defaultWaitMs: 120000,
@@ -494,6 +496,7 @@ export interface SettingsUpdatePatch {
   commanderEnabled?: boolean;
   defaultPermission?: PermissionTier;
   enforceSettingsPermission?: boolean;
+  interceptNativeSwarm?: boolean;
   defaultAgentId?: string;
   defaultModel?: string | null;
   defaultReasoningEffort?: string | null;
@@ -676,6 +679,9 @@ export class ConfigStore {
       ...(patch.defaultPermission !== undefined ? { defaultPermission: patch.defaultPermission } : {}),
       ...(patch.enforceSettingsPermission !== undefined
         ? { enforceSettingsPermission: patch.enforceSettingsPermission }
+        : {}),
+      ...(patch.interceptNativeSwarm !== undefined
+        ? { interceptNativeSwarm: patch.interceptNativeSwarm }
         : {}),
       ...(patch.defaultAgentId !== undefined ? { defaultAgentId: patch.defaultAgentId } : {}),
       ...(patch.autoWorktree !== undefined ? { autoWorktree: patch.autoWorktree } : {}),

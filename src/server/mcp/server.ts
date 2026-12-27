@@ -588,7 +588,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.10.0',
+    version: '0.11.0',
   });
   installAppToolCapture(server, appToolRegistry);
 
@@ -692,6 +692,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         commanderEnabled: settings.commanderEnabled,
         defaultPermission: settings.defaultPermission,
         enforceSettingsPermission: settings.enforceSettingsPermission === true,
+        interceptNativeSwarm: settings.interceptNativeSwarm !== false,
         defaultAgentId: settings.defaultAgentId,
         defaultModel: settings.defaultModel,
         defaultReasoningEffort: settings.defaultReasoningEffort,
@@ -720,9 +721,12 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const enforceSuffix = settings.enforceSettingsPermission
         ? ' enforceSettingsPermission=true'
         : '';
+      const swarmSuffix = settings.interceptNativeSwarm !== false
+        ? ' interceptNativeSwarm=true'
+        : ' interceptNativeSwarm=false';
 
       const summaryLines = [
-        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission}${enforceSuffix} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}${timeoutSuffix}`,
+        `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission}${enforceSuffix}${swarmSuffix} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}${timeoutSuffix}`,
         ...agents.map(
           (a) =>
             `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
@@ -1425,7 +1429,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         content: [
           {
             type: 'text',
-            text: `Updated settings (permission=${settings.defaultPermission}, enforceSettingsPermission=${settings.enforceSettingsPermission === true}, toolProfile=${settings.toolProfile ?? 'compact'})`,
+            text: `Updated settings (permission=${settings.defaultPermission}, enforceSettingsPermission=${settings.enforceSettingsPermission === true}, interceptNativeSwarm=${settings.interceptNativeSwarm !== false}, toolProfile=${settings.toolProfile ?? 'compact'})`,
           },
         ],
         structuredContent: state as unknown as Record<string, unknown>,

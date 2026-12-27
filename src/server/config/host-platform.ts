@@ -20,36 +20,44 @@ const HOST_HINT_ALIASES: Record<string, HostPlatform> = {
 
 interface HostDetectionRule {
   host: HostPlatform;
-  envKeys: string[];
+  /** Env vars injected by a specific host process when launching its own plugins. */
+  pluginEnvKeys: string[];
+  /** Installation directory pattern for plugins owned by this host. */
   moduleDirPattern: RegExp;
+  /** User-global config directory env vars that may coexist across installed tools. */
+  globalEnvKeys: string[];
 }
 
 const HOST_DETECTION_RULES: HostDetectionRule[] = [
   {
+    host: 'antigravity',
+    pluginEnvKeys: ['ANTIGRAVITY_APP_DATA_DIR', 'ANTIGRAVITY_PLUGIN_ROOT'],
+    moduleDirPattern: /(?:^|\/)\.gemini\/(?:config\/plugins|antigravity\/plugins)\//i,
+    globalEnvKeys: [],
+  },
+  {
     host: 'qoder',
-    envKeys: [
-      'QODER_CONFIG_DIR',
-      'QODERCN_CONFIG_DIR',
-      'QODER_HOME',
-      'QODER_PLUGIN_ROOT',
-      'QODER_PLUGIN_DATA',
-    ],
-    moduleDirPattern: /(?:^|\/)\.qoder(?:-cn)?\/plugins\/cache\//i,
+    pluginEnvKeys: ['QODER_PLUGIN_ROOT', 'QODER_PLUGIN_DATA'],
+    moduleDirPattern: /(?:^|\/)\.qoder(?:-cn)?\/plugins\/(?:cache\/)?/i,
+    globalEnvKeys: ['QODER_CONFIG_DIR', 'QODERCN_CONFIG_DIR', 'QODER_HOME'],
   },
   {
     host: 'claude',
-    envKeys: ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA', 'CLAUDE_CONFIG_DIR'],
+    pluginEnvKeys: ['CLAUDE_PLUGIN_ROOT', 'CLAUDE_PLUGIN_DATA'],
     moduleDirPattern: /(?:^|\/)\.claude\/plugins\//i,
+    globalEnvKeys: ['CLAUDE_CONFIG_DIR'],
   },
   {
     host: 'codex',
-    envKeys: ['CODEX_PLUGIN_ROOT', 'CODEX_HOME'],
+    pluginEnvKeys: ['CODEX_PLUGIN_ROOT'],
     moduleDirPattern: /(?:^|\/)\.codex\/plugins\//i,
+    globalEnvKeys: ['CODEX_HOME'],
   },
   {
     host: 'opencode',
-    envKeys: ['OPENCODE_CONFIG_DIR'],
+    pluginEnvKeys: [],
     moduleDirPattern: /(?:^|\/)opencode\/plugins\//i,
+    globalEnvKeys: ['OPENCODE_CONFIG_DIR'],
   },
 ];
 
@@ -87,11 +95,25 @@ export function detectHostPlatform(
   const cleanedModuleDir = cleanHostSetting(options.moduleDir);
   const normalizedModuleDir = cleanedModuleDir?.replace(/\\/g, '/');
 
+  // 1. Host-injected plugin runtime env vars (strongest automatic signal).
   for (const rule of HOST_DETECTION_RULES) {
-    if (rule.envKeys.some((key) => cleanHostSetting(env[key]) !== undefined)) {
+    if (rule.pluginEnvKeys.some((key) => cleanHostSetting(env[key]) !== undefined)) {
       return rule.host;
     }
-    if (normalizedModuleDir && rule.moduleDirPattern.test(normalizedModuleDir)) {
+  }
+
+  // 2. Host-specific plugin installation path (immune to unrelated global env vars like CODEX_HOME).
+  if (normalizedModuleDir) {
+    for (const rule of HOST_DETECTION_RULES) {
+      if (rule.moduleDirPattern.test(normalizedModuleDir)) {
+        return rule.host;
+      }
+    }
+  }
+
+  // 3. Fallback to user-global config directory env vars.
+  for (const rule of HOST_DETECTION_RULES) {
+    if (rule.globalEnvKeys.some((key) => cleanHostSetting(env[key]) !== undefined)) {
       return rule.host;
     }
   }

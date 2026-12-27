@@ -1,0 +1,17 @@
+{
+  "agent-commander/swarm-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node dist/hooks/swarm-guard.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

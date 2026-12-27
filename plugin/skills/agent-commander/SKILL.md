@@ -37,7 +37,7 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 
 ## 1. Inspect Capabilities, Routing & Usage
 1. Call `list_agents({ cwd? })` to read:
-   - `commanderEnabled`, `defaultPermission` (`read-only`, `workspace-write`, `full-access`), `enforceSettingsPermission` (when `true`, every task/workflow node and Powertools Companion run locks to `defaultPermission` and ignores lower per-task `permission` overrides), `toolProfile`
+   - `commanderEnabled`, `interceptNativeSwarm` (when `true` with `commanderEnabled`, native `/swarm` worker spawning is redirected to external `commander-swarm` orchestration), `defaultPermission` (`read-only`, `workspace-write`, `full-access`), `enforceSettingsPermission` (when `true`, every task/workflow node and Powertools Companion run locks to `defaultPermission` and ignores lower per-task `permission` overrides), `toolProfile`
    - `defaultAgentId`, `defaultModel`, `defaultReasoningEffort`, `autoWorktree`, and `scheduling` (`defaultTaskTimeoutMs`, `maxTaskTimeoutMs`, `defaultIdleTimeoutMs`, `perAgentIdleTimeoutMs`)
    - Available external agents with live `models`, `reasoningOptions`, and compact `quotaStatus` (`ok` / `warning` / `exceeded`, `blocked`, `reasons`, `todayTokens`, `todayCost`)
    - `unavailableCount`, active tasks, and `pendingApprovals`

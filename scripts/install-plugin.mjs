@@ -12,7 +12,8 @@ const targetDir = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'agent
 async function main() {
   const serverBundle = path.join(distSrcDir, 'server', 'index.mjs');
   const uiBundle = path.join(distSrcDir, 'ui', 'commander.html');
-  if (!existsSync(serverBundle) || !existsSync(uiBundle)) {
+  const swarmGuardBundle = path.join(distSrcDir, 'hooks', 'swarm-guard.mjs');
+  if (!existsSync(serverBundle) || !existsSync(uiBundle) || !existsSync(swarmGuardBundle)) {
     throw new Error('Build outputs missing. Run `npm run build` first.');
   }
 

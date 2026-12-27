@@ -60,7 +60,7 @@ const passthroughErrorSchema = {
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.10.0' },
+  { name: 'Agent Commander', version: '0.11.0' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
@@ -1986,6 +1986,26 @@ document.addEventListener('click', (event) => {
           nextVal
             ? `已开启「强制遵循 Settings 权限」：始终使用 ${currentState?.settings.defaultPermission ?? ''}`
             : '已关闭「强制遵循 Settings 权限」：恢复按任务参数覆盖',
+        );
+      }
+    });
+    return;
+  }
+
+  if (action === 'toggle-intercept-swarm') {
+    if (!currentState) return;
+    const nextVal = !(currentState.settings.interceptNativeSwarm !== false);
+    void runAction(async () => {
+      const sc = await callServer('app_update_settings', {
+        interceptNativeSwarm: nextVal,
+        ...usageQueryArgs(),
+      });
+      if (sc) {
+        applyPayload(sc);
+        setToast(
+          nextVal
+            ? '已开启「接管原生 /swarm」：原生 swarm 派发将被重定向到外部 Agent 编排'
+            : '已关闭「接管原生 /swarm」：允许使用 Antigravity 原生内部子代理 swarm',
         );
       }
     });

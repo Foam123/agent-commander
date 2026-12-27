@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -160,6 +161,57 @@ describe('host-platform helpers', () => {
       }),
     ).toBe('opencode');
     expect(detectHostPlatform({ env: {}, moduleDir: PLAIN_MODULE_DIR })).toBe('antigravity');
+  });
+
+  it('prefers host plugin install paths and runtime env vars over unrelated global env vars', () => {
+    const noisyGlobalEnv = {
+      CODEX_HOME: 'D:\\CodexHome',
+      CLAUDE_CONFIG_DIR: 'D:\\ClaudeConfig',
+      QODER_HOME: 'D:\\QoderHome',
+      OPENCODE_CONFIG_DIR: 'D:\\OpenCodeConfig',
+    };
+
+    expect(
+      detectHostPlatform({
+        env: noisyGlobalEnv,
+        moduleDir: path.join(FIXED_HOME, '.gemini', 'config', 'plugins', 'agent-commander', 'dist', 'server'),
+      }),
+    ).toBe('antigravity');
+    expect(
+      detectHostPlatform({
+        env: { ...noisyGlobalEnv, ANTIGRAVITY_APP_DATA_DIR: path.join(FIXED_HOME, '.gemini', 'antigravity') },
+        moduleDir: PLAIN_MODULE_DIR,
+      }),
+    ).toBe('antigravity');
+    expect(
+      detectHostPlatform({
+        env: noisyGlobalEnv,
+        moduleDir: path.join(FIXED_HOME, '.qoder-cn', 'plugins', 'cache', 'local', 'ac', '1.0', 'dist'),
+      }),
+    ).toBe('qoder');
+    expect(
+      detectHostPlatform({
+        env: noisyGlobalEnv,
+        moduleDir: path.join(FIXED_HOME, '.claude', 'plugins', 'ac', 'dist'),
+      }),
+    ).toBe('claude');
+    expect(
+      detectHostPlatform({
+        env: noisyGlobalEnv,
+        moduleDir: path.join(FIXED_HOME, '.codex', 'plugins', 'ac', 'dist'),
+      }),
+    ).toBe('codex');
+    expect(
+      detectHostPlatform({
+        env: noisyGlobalEnv,
+        moduleDir: path.join(FIXED_HOME, '.config', 'opencode', 'plugins', 'ac', 'dist'),
+      }),
+    ).toBe('opencode');
+
+    const antigravityMcpConfig = JSON.parse(
+      readFileSync(path.resolve('plugin/mcp_config.json'), 'utf8'),
+    ) as { mcpServers?: { commander?: { args?: string[] } } };
+    expect(antigravityMcpConfig.mcpServers?.commander?.args).toContain('--host=antigravity');
   });
 
   it('ignores unexpanded ${VAR} templates when detecting hosts', () => {

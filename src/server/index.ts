@@ -73,7 +73,8 @@ async function main(): Promise<void> {
   const hostHint = parseArgValue(argv, '--host');
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const hostPlatform = detectHostPlatform({ hostHint, moduleDir });
-  const dataDir = parseArgValue(argv, '--data-dir') ?? resolveDefaultDataDir({ hostHint });
+  const dataDir =
+    parseArgValue(argv, '--data-dir') ?? resolveDefaultDataDir({ hostHint, moduleDir });
   const webUiFlag = parseBooleanFlag(argv, '--web-ui');
   const configStore = new ConfigStore(dataDir);
   await configStore.load();
