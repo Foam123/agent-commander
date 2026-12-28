@@ -50,21 +50,27 @@ By default (`toolProfile: "compact"`) the server exposes **10 flat model-visible
    `reasoningOptions` / compact `quotaStatus`, `unavailableCount`, active tasks, and
    `pendingApprovals`. Avoid `blocked` agents unless the user explicitly overrides; warn the
    user when an agent is in `warning` / `exceeded` state.
-2. When `commanderEnabled` is `true`, keep **planning, read-only codebase exploration, task
-   decomposition, small tight-context edits, diff review, gate decisions, and final reporting in
-   OpenCode**, and delegate **substantial or parallel file edits, refactoring, debugging, test
-   authoring, and build/test commands** to external workers via `dispatch_task` or
-   `dispatch_workflow`. Do not edit files locally while a worker owns that work.
-3. When `commanderEnabled` is `false`, when no external worker is available, or when the user
-   explicitly asks OpenCode to edit files or run commands directly, proceed normally.
+2. When `commanderEnabled` is `true` and an external worker is installed and enabled (even if
+   `list_agents` shows a transient probe timeout/abort with `dispatchable=true`—`dispatch_task`
+   still connects), keep only **planning, read-only codebase exploration, task decomposition,
+   trivial 1-file/few-line text or config tweaks, diff review, gate decisions, and final
+   reporting in OpenCode**, and default to delegating **code/test edits, PR/conflict fixes,
+   refactoring, debugging, new files, and build/test commands** to external workers via
+   `dispatch_task` or `dispatch_workflow`. Do not edit files locally while a worker owns that
+   work.
+3. Proceed directly in OpenCode only when `commanderEnabled` is `false`, when no external worker
+   is installed and enabled, when an actual `dispatch_task` call fails, or when the user
+   explicitly asks OpenCode to edit files or run commands directly.
 
 ## 1. Inspect Workers, Models & Usage
 
 1. Built-in presets include `dsh` (`dsh --profile acp`), `qoder-desktop`, `qoder-cli`,
    `claude-acp`, `codex-acp`, `opencode-acp`, `gemini-cli`, and additional ACP/CLI presets
    (`includeUnavailable: true` reveals uninstalled or disabled presets).
-2. Prefer a worker whose `installed` and `connected` are both `true`; report `probeError` to the
-   user when an installed worker cannot connect.
+2. Prefer a worker whose `installed` and `connected` are both `true`; if an installed & enabled
+   worker hits a transient probe timeout/abort (`dispatchable=true`), call `dispatch_task`
+   directly (omit `model` to use its default) instead of falling back immediately; report
+   non-transient `probeError` (e.g. authentication errors) to the user.
 3. Leave `model` / `reasoningEffort` unset unless complexity or the user requests a specific
    model from the probed `models` list.
 4. For token, cost, speed/TTFT, live RPM/TPM, and 14-day trend stats, call

@@ -118,6 +118,12 @@ async function main(): Promise<void> {
   process.stderr.write(
     `[agent-commander] MCP server connected (host=${hostPlatform} dataDir=${configStore.dataDir})\n`,
   );
+
+  // Warm up enabled external agents asynchronously after MCP handshake so the
+  // first list_agents call avoids full ACP cold-start latency.
+  if (configStore.getSettings().commanderEnabled) {
+    void registry.listRuntimeInfo({ backgroundProbe: true }).catch(() => undefined);
+  }
 }
 
 main().catch((err) => {

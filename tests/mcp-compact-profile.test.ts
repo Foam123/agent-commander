@@ -672,6 +672,8 @@ describe('Distribution rules, skills, and Powertools zero-rule-injection invaria
     expect(agentsMd.length).toBeLessThan(2500);
     expect(agentsMd).toContain('Prompt Cache');
     expect(agentsMd).toContain('list_agents');
+    expect(agentsMd).toContain('Default to external delegation');
+    expect(agentsMd).toContain('transient probe timeout');
     expect(agentsMd).toContain('manage_task(action="complete_host")');
     expect(agentsMd).toContain('resolve_approval');
     expect(agentsMd).toContain('SKILL.md');

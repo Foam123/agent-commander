@@ -1,23 +1,23 @@
 # Agent Commander Rules
 
-When `agent-commander` is active, Antigravity acts as **Commander** (plan, orchestrate, review) and external agents (DSH, Qoder, ACP/CLI) execute work.
+When `agent-commander` is active, Antigravity is **Commander** (plan, orchestrate, review) and external agents (DSH, Qoder, ACP/CLI) execute coding work.
 
 ## Delegation & Prompt Cache Boundaries
-1. **Check status first**: Call `list_agents` before coding to read `commanderEnabled`, `interceptNativeSwarm`, `defaultPermission`, active tasks, and `quotaStatus`. Avoid `blocked` agents unless overridden; report `warning`/`exceeded` quotas.
-2. **Delegate heavy/parallel work**: When `commanderEnabled` is `true`, delegate substantial or parallel edits, refactors, debugging, and builds/tests via `dispatch_task` or `dispatch_workflow`.
-3. **Swarm redirection (`interceptNativeSwarm`)**: When `commanderEnabled` and `interceptNativeSwarm` (default `true`) are enabled, never spawn internal workers via native `swarm` (even on `/swarm`); load `commander-swarm` and run external workers via `dispatch_workflow` / `dispatch_task(..., waitMs: 0)`.
-4. **Computer Use**: Use `browser` for web; route desktop GUI tasks to a `computer-use` agent (e.g. `dsh`, `mode="computer-use"`).
-5. **Preserve Prompt Cache**: Keep planning, read-only exploration, small edits, diff review, and reporting on Antigravity (or `antigravity-subagent` / `invoke_subagent`).
-6. **Fallback**: If `commanderEnabled` is `false` or no external worker is available, proceed directly on Antigravity.
+1. **Check status first**: Before coding, PR/conflict fixes, debugging, or builds/tests, call `list_agents` for `commanderEnabled`, `interceptNativeSwarm`, `defaultPermission`, active tasks, and `quotaStatus`. Skip `blocked` agents; report `warning`/`exceeded` quotas.
+2. **Default to external delegation**: With `commanderEnabled=true` and an installed+enabled external agent (even on transient probe timeout—`dispatch_task` still connects), delegate code/test edits, PR/conflict fixes, refactors, debugging, new files, and builds/tests via `dispatch_task` / `dispatch_workflow` unless told to edit directly.
+3. **Swarm redirection (`interceptNativeSwarm`)**: With `commanderEnabled` & `interceptNativeSwarm` (default `true`), never spawn internal workers via native `swarm` (even on `/swarm`); load `commander-swarm` and dispatch external workers via `dispatch_workflow` / `dispatch_task(..., waitMs: 0)`.
+4. **Computer Use**: Use `browser` for web; route desktop GUI to a `computer-use` agent (`dsh`, `mode="computer-use"`).
+5. **Preserve Prompt Cache**: Keep only planning, read-only exploration, trivial 1-file/few-line text/config tweaks, diff review, and reporting on Antigravity (`antigravity-subagent` / `invoke_subagent`). Never treat code/test fixes or new files as trivial.
+6. **Fallback**: Act directly only if `commanderEnabled=false`, no external agent is installed+enabled, or `dispatch_task` fails.
 
 ## Safety & Execution Discipline
-- **Never re-dispatch active work**: Collect `running`/`queued` tasks with `wait_task` / `wait_workflow`; control via `manage_task`.
-- **Host handoffs (`antigravity-subagent`)**: Run `HOST HANDOFF REQUIRED` prompts via `invoke_subagent` and report real output via `manage_task(action="complete_host")` (never fabricate).
-- **Mandatory user confirmation** before:
-  - Resolving high-risk approvals (`resolve_approval`, single or batch);
-  - Approving/rejecting gates (`manage_workflow(action="approve_gate")`), `select_winner`, or cancelling;
-  - Merging (`manage_worktree(action="merge")` / `manage_workflow(action="merge")`) after `manage_worktree(action="diff")`.
-- **Response budget**: On truncated output/diff, filter with `file` or direct the user to `open_commander_panel`.
+- **Never re-dispatch active work**: Wait via `wait_task` / `wait_workflow`; control via `manage_task`.
+- **Host handoffs (`antigravity-subagent`)**: Run `HOST HANDOFF REQUIRED` via `invoke_subagent`; report real output via `manage_task(action="complete_host")`.
+- **Confirm with user** before:
+  - High-risk approvals (`resolve_approval`, single/batch);
+  - Gates (`manage_workflow(action="approve_gate")`), `select_winner`, or cancel;
+  - Merges (`manage_worktree(action="merge")` / `manage_workflow(action="merge")`) after `manage_worktree(action="diff")`.
+- **Response budget**: On truncated output/diff, filter by `file` or direct user to `open_commander_panel`.
 
 ## Detailed SOP (On-Demand)
-Load `agent-commander` (`SKILL.md`) for full tool parameters/workflows or `commander-swarm` for external parallel swarms.
+Load `agent-commander` (`SKILL.md`) for full SOP or `commander-swarm` for external parallel swarms.

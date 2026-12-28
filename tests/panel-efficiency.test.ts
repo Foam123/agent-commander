@@ -14,6 +14,7 @@ import {
   AcpAdapter,
   PROBE_CACHE_HEALTHY_TTL_MS,
   PROBE_CACHE_NEGATIVE_TTL_MS,
+  PROBE_CACHE_TIMEOUT_TTL_MS as ACP_PROBE_CACHE_TIMEOUT_TTL_MS,
 } from '../src/server/adapters/acp-adapter.js';
 import { CliAdapter } from '../src/server/adapters/cli-adapter.js';
 import {
@@ -1488,5 +1489,88 @@ describe('MCP dashboard efficiency integration', () => {
     const second = await client.readResource({ uri: PANEL_URI });
     const secondContent = second.contents[0] as unknown as { text?: string };
     expect(secondContent.text).toContain('v2');
+  });
+
+  it('keeps cold-start probe timeout generous and transient timeout cache TTL short and aligned', () => {
+    expect(PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(45_000);
+    expect(PROBE_CACHE_TIMEOUT_TTL_MS).toBe(ACP_PROBE_CACHE_TIMEOUT_TTL_MS);
+    expect(PROBE_CACHE_TIMEOUT_TTL_MS).toBeLessThanOrEqual(5_000);
+  });
+
+  it('marks installed & enabled agents with transient probe timeout/abort as dispatchable in list_agents', async () => {
+    const dataDir = await makeTempDir();
+    const store = new ConfigStore(dataDir);
+    await store.load();
+    let probeResult: AgentRuntimeInfo[] = [
+      {
+        id: 'dsh',
+        name: 'DeepSeek Harness (DSH)',
+        protocol: 'acp',
+        enabled: true,
+        builtin: true,
+        command: 'dsh',
+        args: ['--profile', 'acp'],
+        installed: true,
+        connected: false,
+        models: [],
+        reasoningOptions: [],
+        probeError: 'Probe timed out after 45000ms',
+      },
+      {
+        id: 'qoder-cli',
+        name: 'Qoder CLI (ACP)',
+        protocol: 'acp',
+        enabled: true,
+        builtin: true,
+        command: 'qodercli',
+        args: ['--acp'],
+        installed: true,
+        connected: true,
+        models: [],
+        reasoningOptions: [],
+        probeError: 'Authentication required',
+      },
+    ];
+    const taskManager = {
+      listTasks: () => [],
+      listPendingApprovals: () => [],
+    } as unknown as TaskManager;
+    const registry = {
+      listRuntimeInfo: async () => probeResult,
+      syncFromConfig: async () => undefined,
+    } as unknown as AdapterRegistry;
+    const { client } = await connectServer({
+      configStore: store,
+      registry,
+      taskManager,
+    });
+
+    const timedOutRes = await client.callTool({ name: 'list_agents', arguments: {} });
+    const timedOutText = (timedOutRes.content as Array<{ text?: string }>)[0]?.text ?? '';
+    expect(timedOutText).toContain('- dsh (acp): installed=true enabled=true models=0 dispatchable=true');
+    expect(timedOutText).toContain('Note: dsh installed & enabled (transient probe timeout/abort); you can still call dispatch_task directly');
+    expect(timedOutText).toContain('- qoder-cli (acp): installed=true enabled=true models=0 error="Authentication required"');
+    expect(timedOutText).not.toContain('qoder-cli (acp): installed=true enabled=true models=0 dispatchable=true');
+
+    probeResult = [
+      {
+        id: 'dsh',
+        name: 'DeepSeek Harness (DSH)',
+        protocol: 'acp',
+        enabled: true,
+        builtin: true,
+        command: 'dsh',
+        args: ['--profile', 'acp'],
+        installed: true,
+        connected: true,
+        models: [{ value: 'deepseek-v4.1', name: 'DeepSeek V4.1' }],
+        reasoningOptions: [],
+      },
+    ];
+    const healthyRes = await client.callTool({ name: 'list_agents', arguments: {} });
+    const healthyText = (healthyRes.content as Array<{ text?: string }>)[0]?.text ?? '';
+    expect(healthyText).toContain('- dsh (acp): installed=true enabled=true models=1');
+    expect(healthyText).not.toContain('dispatchable=true');
+    expect(healthyText).not.toContain('transient probe timeout/abort');
   });
 });

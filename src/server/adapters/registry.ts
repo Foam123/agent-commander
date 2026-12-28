@@ -24,9 +24,9 @@ export interface ListRuntimeInfoOptions {
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
-export const PROBE_CACHE_TIMEOUT_TTL_MS = 15_000;
+export const PROBE_CACHE_TIMEOUT_TTL_MS = 3_000;
 export const MAX_CONCURRENT_PROBES = 4;
-export const PROBE_TIMEOUT_MS = 20_000;
+export const PROBE_TIMEOUT_MS = 45_000;
 
 function isProbeResultFresh(probe: AdapterProbeResult | undefined, now: number): boolean {
   if (!probe) return false;

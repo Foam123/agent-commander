@@ -17,6 +17,7 @@ import type {
   ToolProfile,
   UsageDashboardSummary,
 } from '../../shared/types.js';
+import { isTransientProbeTimeoutError } from '../adapters/acp-adapter.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import {
   prefersWebPanelFallback,
@@ -588,7 +589,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.11.0',
+    version: '0.11.1',
   });
   installAppToolCapture(server, appToolRegistry);
 
@@ -725,16 +726,37 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ? ' interceptNativeSwarm=true'
         : ' interceptNativeSwarm=false';
 
+      const transientTimeoutDispatchableIds = agents
+        .filter(
+          (a) =>
+            a.installed &&
+            a.enabled &&
+            Boolean(a.probeError) &&
+            isTransientProbeTimeoutError(a.probeError),
+        )
+        .map((a) => a.id);
+
       const summaryLines = [
         `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission}${enforceSuffix}${swarmSuffix} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}${timeoutSuffix}`,
-        ...agents.map(
-          (a) =>
-            `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
-              a.capabilities?.length ? ` capabilities=[${a.capabilities.join(',')}]` : ''
-            }${a.probeError ? ` error="${a.probeError}"` : ''}${
-              a.quotaStatus ? ` ${formatQuotaBrief(a.quotaStatus)}` : ''
-            }`,
-        ),
+        ...agents.map((a) => {
+          const transientTimeoutDispatchable =
+            a.installed &&
+            a.enabled &&
+            Boolean(a.probeError) &&
+            isTransientProbeTimeoutError(a.probeError);
+          return `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
+            transientTimeoutDispatchable ? ' dispatchable=true' : ''
+          }${
+            a.capabilities?.length ? ` capabilities=[${a.capabilities.join(',')}]` : ''
+          }${a.probeError ? ` error="${a.probeError}"` : ''}${
+            a.quotaStatus ? ` ${formatQuotaBrief(a.quotaStatus)}` : ''
+          }`;
+        }),
+        ...(transientTimeoutDispatchableIds.length > 0
+          ? [
+              `Note: ${transientTimeoutDispatchableIds.join(', ')} installed & enabled (transient probe timeout/abort); you can still call dispatch_task directly (omit model to use its default).`,
+            ]
+          : []),
         ...(unavailableCount > 0 && !args.includeUnavailable
           ? [`unavailableAgents=${unavailableCount} (pass includeUnavailable=true to list all presets)`]
           : []),

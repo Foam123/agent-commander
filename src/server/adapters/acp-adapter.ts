@@ -20,7 +20,7 @@ import type {
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
-export const PROBE_CACHE_TIMEOUT_TTL_MS = 15_000;
+export const PROBE_CACHE_TIMEOUT_TTL_MS = 3_000;
 
 export function isTransientProbeTimeoutError(error?: string): boolean {
   return Boolean(error && /timed out|timeout|aborted|cancelled/i.test(error));
