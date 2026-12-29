@@ -12,6 +12,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AcpAdapter,
+  PROBE_CACHE_ERROR_TTL_MS as ACP_PROBE_CACHE_ERROR_TTL_MS,
   PROBE_CACHE_HEALTHY_TTL_MS,
   PROBE_CACHE_NEGATIVE_TTL_MS,
   PROBE_CACHE_TIMEOUT_TTL_MS as ACP_PROBE_CACHE_TIMEOUT_TTL_MS,
@@ -19,6 +20,7 @@ import {
 import { CliAdapter } from '../src/server/adapters/cli-adapter.js';
 import {
   AdapterRegistry,
+  PROBE_CACHE_ERROR_TTL_MS,
   PROBE_CACHE_TIMEOUT_TTL_MS,
   PROBE_TIMEOUT_MS,
 } from '../src/server/adapters/registry.js';
@@ -30,7 +32,11 @@ import type {
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
 import { ConfigStore } from '../src/server/config/store.js';
-import { createCommanderMcpServer, PANEL_URI } from '../src/server/mcp/server.js';
+import {
+  createCommanderMcpServer,
+  DEFAULT_LIST_AGENTS_PROBE_WAIT_MS,
+  PANEL_URI,
+} from '../src/server/mcp/server.js';
 import {
   TaskManager,
   type DashboardStateOptions,
@@ -533,6 +539,143 @@ describe('AdapterRegistry probing efficiency', () => {
     unsubscribe();
   });
 
+  it('reports installed=true immediately in backgroundProbe mode when adapter implements detectInstalled', async () => {
+    const agent = makeAgent('detect-background');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    class DetectableMockAdapter extends MockAdapter {
+      detectCalls = 0;
+      async detectInstalled(): Promise<{ installed: boolean; resolvedExecutable?: string }> {
+        this.detectCalls += 1;
+        const info = { installed: true, resolvedExecutable: `/mock/${this.config.id}.exe` };
+        this.knownInstallInfo = info;
+        return info;
+      }
+    }
+    const adapter = new DetectableMockAdapter(agent);
+    adapter.probeHandler = async () => {
+      await gate;
+      return makeProbeResult(agent.id);
+    };
+    const registry = new AdapterRegistry(createFakeConfigStore([agent]), () => adapter);
+    cleanups.push(() => registry.dispose());
+
+    const first = await registry.listRuntimeInfo({ backgroundProbe: true });
+    expect(first[0]?.installed).toBe(true);
+    expect(first[0]?.resolvedExecutable).toBe('/mock/detect-background.exe');
+    expect(first[0]?.probing).toBe(true);
+    expect(adapter.detectCalls).toBeGreaterThanOrEqual(1);
+    expect(adapter.probeCalls).toHaveLength(1);
+
+    release();
+    await waitUntil(() => !registry.isProbing());
+    const cached = await registry.listRuntimeInfo({ backgroundProbe: true });
+    expect(cached[0]?.installed).toBe(true);
+    expect(cached[0]?.probing).toBeUndefined();
+  });
+
+  it('returns installed=true probing=true after waitForProbeMs without aborting the in-flight probe', async () => {
+    const agent = makeAgent('slow-cold');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    class DetectableMockAdapter extends MockAdapter {
+      async detectInstalled(): Promise<{ installed: boolean; resolvedExecutable?: string }> {
+        const info = { installed: true, resolvedExecutable: `/mock/${this.config.id}.exe` };
+        this.knownInstallInfo = info;
+        return info;
+      }
+    }
+    const adapter = new DetectableMockAdapter(agent);
+    adapter.probeHandler = async () => {
+      await gate;
+      return makeProbeResult(agent.id, {
+        installed: true,
+        resolvedExecutable: `/mock/${agent.id}.exe`,
+        models: [{ value: 'slow-model', name: 'Slow Model' }],
+      });
+    };
+    const registry = new AdapterRegistry(createFakeConfigStore([agent]), () => adapter);
+    cleanups.push(() => registry.dispose());
+    const listener = vi.fn();
+    registry.onProbeUpdate(listener);
+
+    const startedAt = Date.now();
+    const infos = await registry.listRuntimeInfo({ waitForProbeMs: 30 });
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(20);
+    expect(infos[0]?.installed).toBe(true);
+    expect(infos[0]?.resolvedExecutable).toBe(`/mock/${agent.id}.exe`);
+    expect(infos[0]?.probing).toBe(true);
+    expect(adapter.probeCalls).toHaveLength(1);
+    expect(adapter.probeCalls[0]?.signal?.aborted).toBe(false);
+    expect(registry.isProbing()).toBe(true);
+
+    release();
+    await waitUntil(() => !registry.isProbing() && listener.mock.calls.length > 0);
+    const cached = await registry.listRuntimeInfo({ waitForProbeMs: 30 });
+    expect(cached[0]?.installed).toBe(true);
+    expect(cached[0]?.probing).toBeUndefined();
+    expect(cached[0]?.models).toEqual([{ value: 'slow-model', name: 'Slow Model' }]);
+    expect(adapter.probeCalls).toHaveLength(1);
+  });
+
+  it('uses PROBE_CACHE_ERROR_TTL_MS for installed error probes and PROBE_CACHE_NEGATIVE_TTL_MS for uninstalled probes', async () => {
+    const errorAgent = makeAgent('error-mock');
+    const missingAgent = makeAgent('missing-mock');
+    const adapters = new Map<string, MockAdapter>();
+    const baseNow = 2_000_000;
+    let now = baseNow;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+    const errorAdapter = new MockAdapter(errorAgent);
+    errorAdapter.probeHandler = async () =>
+      makeProbeResult(errorAgent.id, {
+        probedAt: now,
+        installed: true,
+        connected: false,
+        models: [],
+        error: 'probe exploded',
+      });
+    const missingAdapter = new MockAdapter(missingAgent);
+    missingAdapter.probeHandler = async () =>
+      makeProbeResult(missingAgent.id, {
+        probedAt: now,
+        installed: false,
+        connected: false,
+        models: [],
+      });
+    adapters.set(errorAgent.id, errorAdapter);
+    adapters.set(missingAgent.id, missingAdapter);
+
+    const registry = new AdapterRegistry(
+      createFakeConfigStore([errorAgent, missingAgent]),
+      (cfg) => adapters.get(cfg.id)!,
+    );
+    cleanups.push(() => registry.dispose());
+
+    await registry.listRuntimeInfo();
+    expect(errorAdapter.probeCalls).toHaveLength(1);
+    expect(missingAdapter.probeCalls).toHaveLength(1);
+
+    now = baseNow + PROBE_CACHE_ERROR_TTL_MS - 1;
+    await registry.listRuntimeInfo();
+    expect(errorAdapter.probeCalls).toHaveLength(1);
+    expect(missingAdapter.probeCalls).toHaveLength(1);
+
+    now = baseNow + PROBE_CACHE_ERROR_TTL_MS;
+    await registry.listRuntimeInfo();
+    expect(errorAdapter.probeCalls).toHaveLength(2);
+    expect(missingAdapter.probeCalls).toHaveLength(1);
+
+    now = baseNow + PROBE_CACHE_NEGATIVE_TTL_MS;
+    await registry.listRuntimeInfo();
+    expect(missingAdapter.probeCalls).toHaveLength(2);
+    nowSpy.mockRestore();
+  });
+
   it('only force-probes targeted agentIds when forceProbe is true', async () => {
     const agents = ['a', 'b', 'c'].map((id) => makeAgent(id));
     const adapters = new Map<string, MockAdapter>();
@@ -843,7 +986,7 @@ describe('Adapter tiered probe caches', () => {
     expect(negativeHit.probedAt).toBe(negative.probedAt);
   });
 
-  it('AcpAdapter caches healthy probes for 5 minutes, error probes for 10 minutes, and bypasses on force', async () => {
+  it('AcpAdapter caches healthy probes for 5 minutes, error probes for 30 seconds, and bypasses on force', async () => {
     const healthyMock = createMockAcpApp();
     const healthy = new AcpAdapter(
       makeAgent('acp-healthy', { protocol: 'acp', command: 'mock-acp' }),
@@ -879,8 +1022,15 @@ describe('Adapter tiered probe caches', () => {
     const errorResult = await errored.probe(path.resolve('.'));
     expect(errorResult.installed).toBe(true);
     expect(errorResult.error).toBeTruthy();
-    expect(errored.hasFreshProbeCache(undefined, errorResult.probedAt + PROBE_CACHE_NEGATIVE_TTL_MS - 1)).toBe(true);
-    expect(errored.hasFreshProbeCache(undefined, errorResult.probedAt + PROBE_CACHE_NEGATIVE_TTL_MS)).toBe(false);
+    expect(
+      errored.hasFreshProbeCache(undefined, errorResult.probedAt + ACP_PROBE_CACHE_ERROR_TTL_MS - 1),
+    ).toBe(true);
+    expect(
+      errored.hasFreshProbeCache(undefined, errorResult.probedAt + ACP_PROBE_CACHE_ERROR_TTL_MS),
+    ).toBe(false);
+    expect(
+      errored.hasFreshProbeCache(undefined, errorResult.probedAt + PROBE_CACHE_NEGATIVE_TTL_MS - 1),
+    ).toBe(false);
 
     const missing = new AcpAdapter(
       makeAgent('acp-missing', { protocol: 'acp', command: '__ac_missing_acp_999__' }),
@@ -1495,6 +1645,8 @@ describe('MCP dashboard efficiency integration', () => {
     expect(PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(45_000);
     expect(PROBE_CACHE_TIMEOUT_TTL_MS).toBe(ACP_PROBE_CACHE_TIMEOUT_TTL_MS);
     expect(PROBE_CACHE_TIMEOUT_TTL_MS).toBeLessThanOrEqual(5_000);
+    expect(PROBE_CACHE_ERROR_TTL_MS).toBe(30_000);
+    expect(ACP_PROBE_CACHE_ERROR_TTL_MS).toBe(30_000);
   });
 
   it('marks installed & enabled agents with transient probe timeout/abort as dispatchable in list_agents', async () => {
@@ -1572,5 +1724,76 @@ describe('MCP dashboard efficiency integration', () => {
     expect(healthyText).toContain('- dsh (acp): installed=true enabled=true models=1');
     expect(healthyText).not.toContain('dispatchable=true');
     expect(healthyText).not.toContain('transient probe timeout/abort');
+  });
+
+  it('marks warming-up probing agents as probing=true dispatchable=true with a warming-up note in list_agents', async () => {
+    const dataDir = await makeTempDir();
+    const store = new ConfigStore(dataDir);
+    await store.load();
+    const probeResult: AgentRuntimeInfo[] = [
+      {
+        id: 'dsh',
+        name: 'DeepSeek Harness (DSH)',
+        protocol: 'acp',
+        enabled: true,
+        builtin: true,
+        command: 'dsh',
+        args: ['--profile', 'acp'],
+        installed: true,
+        connected: false,
+        models: [],
+        reasoningOptions: [],
+        probing: true,
+      },
+      {
+        id: 'qoder-cli',
+        name: 'Qoder CLI (ACP)',
+        protocol: 'acp',
+        enabled: true,
+        builtin: true,
+        command: 'qodercli',
+        args: ['--acp'],
+        installed: true,
+        connected: true,
+        models: [],
+        reasoningOptions: [],
+        probeError: 'Authentication required',
+      },
+    ];
+    const calls: Array<Record<string, unknown>> = [];
+    const taskManager = {
+      listTasks: () => [],
+      listPendingApprovals: () => [],
+    } as unknown as TaskManager;
+    const registry = {
+      listRuntimeInfo: async (options?: Record<string, unknown>) => {
+        calls.push(options ?? {});
+        return probeResult;
+      },
+      syncFromConfig: async () => undefined,
+    } as unknown as AdapterRegistry;
+    const { client } = await connectServer({
+      configStore: store,
+      registry,
+      taskManager,
+    });
+
+    const res = await client.callTool({ name: 'list_agents', arguments: {} });
+    const text = (res.content as Array<{ text?: string }>)[0]?.text ?? '';
+    expect(calls[0]).toMatchObject({ waitForProbeMs: DEFAULT_LIST_AGENTS_PROBE_WAIT_MS });
+    expect(text).toContain(
+      '- dsh (acp): installed=true enabled=true models=0 probing=true dispatchable=true',
+    );
+    expect(text).toContain(
+      'Note: dsh installed & enabled (warming up in background); you can call dispatch_task directly (omit model to use its default).',
+    );
+    expect(text).toContain(
+      '- qoder-cli (acp): installed=true enabled=true models=0 error="Authentication required"',
+    );
+    expect(text).not.toContain('qoder-cli (acp): installed=true enabled=true models=0 dispatchable=true');
+
+    await client.callTool({ name: 'list_agents', arguments: { forceProbe: true } });
+    expect(calls[1]).toMatchObject({ forceProbe: true });
+    expect(calls[1]).not.toHaveProperty('waitForProbeMs');
   });
 });

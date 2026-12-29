@@ -34,6 +34,7 @@ import type {
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
 export const PROBE_CACHE_TIMEOUT_TTL_MS = 3_000;
+export const PROBE_CACHE_ERROR_TTL_MS = 30_000;
 
 export function isTransientProbeTimeoutError(error?: string): boolean {
   return Boolean(error && /timed out|timeout|aborted|cancelled/i.test(error));
@@ -460,7 +461,9 @@ export class AcpAdapter implements ExternalAgentAdapter {
         ? PROBE_CACHE_HEALTHY_TTL_MS
         : isTransientProbeTimeoutError(this.cachedProbe.error)
           ? PROBE_CACHE_TIMEOUT_TTL_MS
-          : PROBE_CACHE_NEGATIVE_TTL_MS;
+          : this.cachedProbe.installed && Boolean(this.cachedProbe.error)
+            ? PROBE_CACHE_ERROR_TTL_MS
+            : PROBE_CACHE_NEGATIVE_TTL_MS;
     return now - this.cachedProbe.probedAt < ttl;
   }
 
@@ -472,41 +475,57 @@ export class AcpAdapter implements ExternalAgentAdapter {
     return this.lastDetected;
   }
 
+  async detectInstalled(): Promise<{ installed: boolean; resolvedExecutable?: string }> {
+    if (this.transportFactory) {
+      this.lastDetected = { installed: true };
+      return this.lastDetected;
+    }
+    const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
+    this.lastDetected = {
+      installed: detection.installed,
+      ...(detection.resolvedExecutable !== undefined
+        ? { resolvedExecutable: detection.resolvedExecutable }
+        : {}),
+    };
+    return this.lastDetected;
+  }
+
   async probe(
     cwd?: string,
     force = false,
     preferredModel?: string,
     signal?: AbortSignal,
   ): Promise<AdapterProbeResult> {
+    let overlaySynced = false;
     const now = Date.now();
     if (!force && this.hasFreshProbeCache(preferredModel, now) && this.cachedProbe) {
-      return {
-        ...this.cachedProbe,
-        connected: this.isConnected(),
-      };
-    }
-
-    const overlayReset = await this.client.syncOverlayIfChanged().catch(() => false);
-    if (overlayReset) {
+      if (!this.cachedProbe.error) {
+        return {
+          ...this.cachedProbe,
+          connected: this.isConnected(),
+        };
+      }
+      const overlayChanged = await this.client.syncOverlayIfChanged().catch(() => false);
+      overlaySynced = true;
+      if (!overlayChanged) {
+        return {
+          ...this.cachedProbe,
+          connected: this.isConnected(),
+        };
+      }
       this.cachedProbe = undefined;
     }
 
-    let installed = Boolean(this.transportFactory);
-    let resolvedExecutable: string | undefined;
-
-    if (!this.transportFactory) {
-      const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
-      installed = detection.installed;
-      resolvedExecutable = detection.resolvedExecutable;
-      this.lastDetected = {
-        installed: detection.installed,
-        ...(detection.resolvedExecutable !== undefined
-          ? { resolvedExecutable: detection.resolvedExecutable }
-          : {}),
-      };
-    } else {
-      this.lastDetected = { installed: true };
+    if (!overlaySynced) {
+      const overlayReset = await this.client.syncOverlayIfChanged().catch(() => false);
+      if (overlayReset) {
+        this.cachedProbe = undefined;
+      }
     }
+
+    const detection = await this.detectInstalled();
+    const installed = detection.installed;
+    const resolvedExecutable = detection.resolvedExecutable;
 
     if (!installed) {
       this.lastProbedPreferredModel = preferredModel;

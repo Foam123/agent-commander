@@ -68,6 +68,7 @@ import { registerWorkflowMcpTools } from './workflow-tools.js';
 export const PANEL_URI = 'ui://agent-commander/panel.html';
 
 export const MODEL_TASK_OUTPUT_TEXT_LIMIT = 8000;
+export const DEFAULT_LIST_AGENTS_PROBE_WAIT_MS = 12_000;
 export const MODEL_TASK_OUTPUT_STRUCTURED_LIMIT = 12000;
 export const MODEL_DIFF_DEFAULT_MAX_CHARS = 12000;
 
@@ -800,6 +801,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const runtimeAgents = await registry.listRuntimeInfo({
         cwd: args.cwd,
         forceProbe: args.forceProbe,
+        ...(args.forceProbe ? {} : { waitForProbeMs: DEFAULT_LIST_AGENTS_PROBE_WAIT_MS }),
       });
       const allAgents = runtimeAgents.map((agent) => {
         const quotaStatus = taskManager.getAgentQuotaStatus?.(agent.id);
@@ -866,6 +868,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
             isTransientProbeTimeoutError(a.probeError),
         )
         .map((a) => a.id);
+      const warmingUpAgentIds = agents
+        .filter((a) => a.installed && a.enabled && Boolean(a.probing))
+        .map((a) => a.id);
 
       const summaryLines = [
         `commanderEnabled=${settings.commanderEnabled} defaultAgent=${settings.defaultAgentId} defaultPermission=${settings.defaultPermission}${enforceSuffix}${swarmSuffix} autoWorktree=${settings.autoWorktree} toolProfile=${toolProfile}${timeoutSuffix}`,
@@ -875,8 +880,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
             a.enabled &&
             Boolean(a.probeError) &&
             isTransientProbeTimeoutError(a.probeError);
+          const warmingUpDispatchable = a.installed && a.enabled && Boolean(a.probing);
           return `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
-            transientTimeoutDispatchable ? ' dispatchable=true' : ''
+            a.probing ? ' probing=true' : ''
+          }${
+            transientTimeoutDispatchable || warmingUpDispatchable ? ' dispatchable=true' : ''
           }${
             a.capabilities?.length ? ` capabilities=[${a.capabilities.join(',')}]` : ''
           }${a.probeError ? ` error="${a.probeError}"` : ''}${
@@ -886,6 +894,11 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ...(transientTimeoutDispatchableIds.length > 0
           ? [
               `Note: ${transientTimeoutDispatchableIds.join(', ')} installed & enabled (transient probe timeout/abort); you can still call dispatch_task directly (omit model to use its default).`,
+            ]
+          : []),
+        ...(warmingUpAgentIds.length > 0
+          ? [
+              `Note: ${warmingUpAgentIds.join(', ')} installed & enabled (warming up in background); you can call dispatch_task directly (omit model to use its default).`,
             ]
           : []),
         ...(unavailableCount > 0 && !args.includeUnavailable

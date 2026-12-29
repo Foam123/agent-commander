@@ -299,7 +299,10 @@ export class AcpClientManager {
       return false;
     }
     this.activeOverlayHash = overlay.hash;
-    if (this.isConnected() && this.activeSessions.size === 0) {
+    if (!this.isConnected()) {
+      return true;
+    }
+    if (this.activeSessions.size === 0) {
       await this.resetConnection();
       return true;
     }

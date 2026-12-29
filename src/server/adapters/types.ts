@@ -100,6 +100,7 @@ export interface ExternalAgentAdapter {
   hasFreshProbeCache?(preferredModel?: string): boolean;
   getCachedProbe?(): AdapterProbeResult | undefined;
   getKnownInstallInfo?(): { installed: boolean; resolvedExecutable?: string } | undefined;
+  detectInstalled?(): Promise<{ installed: boolean; resolvedExecutable?: string }>;
   runTurn(request: AdapterTurnRequest, callbacks: AdapterTurnCallbacks): Promise<AdapterTurnResult>;
   cancel(sessionId: string): Promise<void>;
   closeSession(sessionId: string): Promise<void>;

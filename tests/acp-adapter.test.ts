@@ -905,6 +905,95 @@ describe('AcpAdapter', () => {
     await adapter.dispose();
   });
 
+  it('invalidates a cached error probe after the DSH overlay changes while disconnected', async () => {
+    const root = await makeTempDir('ac-dsh-overlay-invalidate-');
+    const dataDir = path.join(root, 'data');
+    const dshHome = path.join(root, 'dsh-home');
+    const webProfileDir = path.join(dshHome, 'profiles', 'web');
+    await mkdir(webProfileDir, { recursive: true });
+    const patchPath = path.join(webProfileDir, 'cordis.patch.yml');
+    const writeOverlayModel = async (modelId: string): Promise<void> => {
+      await writeFile(
+        patchPath,
+        `- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      qiyuan:
+        apiKeyEnv: QIYUAN_API_KEY
+        api: openai-completions
+        baseURL: https://api.qiyuanapi.cc/v1
+        models:
+          - id: ${modelId}
+            name: ${modelId}
+`,
+        'utf8',
+      );
+    };
+    await writeOverlayModel('deepseek-v4.1');
+
+    const logPath = path.join(root, 'launch.log');
+    const scriptPath = path.join(root, 'failing-dsh.mjs');
+    await writeFile(
+      scriptPath,
+      `import fs from 'node:fs';
+if (process.env.FAKE_DSH_FAIL_LOG) {
+  fs.appendFileSync(process.env.FAKE_DSH_FAIL_LOG, JSON.stringify(process.argv.slice(2)) + '\\n');
+}
+process.exit(1);
+`,
+      'utf8',
+    );
+    const readLaunchCount = async (): Promise<number> => {
+      if (!existsSync(logPath)) return 0;
+      const content = await readFile(logPath, 'utf8');
+      return content.split(/\r?\n/).filter(Boolean).length;
+    };
+    const cfg: AgentConfig = {
+      id: 'dsh',
+      name: 'Failing DSH',
+      protocol: 'acp',
+      command: process.execPath,
+      args: [scriptPath, '--profile', 'acp'],
+      enabled: true,
+      builtin: true,
+      env: { FAKE_DSH_FAIL_LOG: logPath },
+    };
+
+    const previousDshHome = process.env.DSH_HOME;
+    process.env.DSH_HOME = dshHome;
+    const adapter = new AcpAdapter(cfg, undefined, dataDir);
+    try {
+      const first = await adapter.probe(path.resolve('.'));
+      expect(first.installed).toBe(true);
+      expect(first.connected).toBe(false);
+      expect(first.error).toBeTruthy();
+      expect(await readLaunchCount()).toBe(1);
+      expect(adapter.hasFreshProbeCache(undefined, first.probedAt + 1)).toBe(true);
+
+      // Unchanged overlay still serves the fresh cached error without re-spawning.
+      const cached = await adapter.probe(path.resolve('.'));
+      expect(cached.probedAt).toBe(first.probedAt);
+      expect(await readLaunchCount()).toBe(1);
+
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await writeOverlayModel('deepseek-v4.2');
+
+      const invalidated = await adapter.probe(path.resolve('.'));
+      expect(invalidated.installed).toBe(true);
+      expect(invalidated.error).toBeTruthy();
+      expect(invalidated.probedAt).toBeGreaterThan(first.probedAt);
+      expect(await readLaunchCount()).toBe(2);
+    } finally {
+      await adapter.dispose().catch(() => undefined);
+      if (previousDshHome === undefined) {
+        delete process.env.DSH_HOME;
+      } else {
+        process.env.DSH_HOME = previousDshHome;
+      }
+    }
+  });
+
   it('switches model and reasoning, joins toolCallId permission requests, and streams output', async () => {
     const mock = createMockDshLikeAgent();
     const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));

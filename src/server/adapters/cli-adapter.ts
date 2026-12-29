@@ -1129,6 +1129,7 @@ export class CliAdapter implements ExternalAgentAdapter {
   private readonly activeProcesses = new Map<string, ChildProcessWithoutNullStreams>();
   private readonly cancelledSessions = new Set<string>();
   private cachedProbe: AdapterProbeResult | undefined;
+  private lastDetected: { installed: boolean; resolvedExecutable?: string } | undefined;
 
   constructor(config: AgentConfig) {
     this.config = config;
@@ -1152,6 +1153,21 @@ export class CliAdapter implements ExternalAgentAdapter {
     return this.cachedProbe;
   }
 
+  getKnownInstallInfo(): { installed: boolean; resolvedExecutable?: string } | undefined {
+    return this.lastDetected;
+  }
+
+  async detectInstalled(): Promise<{ installed: boolean; resolvedExecutable?: string }> {
+    const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
+    this.lastDetected = {
+      installed: detection.installed,
+      ...(detection.resolvedExecutable !== undefined
+        ? { resolvedExecutable: detection.resolvedExecutable }
+        : {}),
+    };
+    return this.lastDetected;
+  }
+
   async probe(_cwd?: string, force = false): Promise<AdapterProbeResult> {
     const now = Date.now();
     if (!force && this.hasFreshProbeCache(undefined, now) && this.cachedProbe) {
@@ -1160,7 +1176,7 @@ export class CliAdapter implements ExternalAgentAdapter {
         connected: this.isConnected(),
       };
     }
-    const detection = await detectCommand(this.config.command, this.config.fallbackCommands);
+    const detection = await this.detectInstalled();
     this.cachedProbe = {
       installed: detection.installed,
       resolvedExecutable: detection.resolvedExecutable,

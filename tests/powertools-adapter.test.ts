@@ -24,6 +24,7 @@ import {
   type NdjsonEvent,
 } from '../src/powertools-mod/adapter-protocol.js';
 import {
+  DEFAULT_PROBE_BUDGET_MS,
   runExecAction,
   runExportAction,
   runProbeAction,
@@ -34,6 +35,7 @@ import {
 } from '../src/powertools-mod/adapter-runner.js';
 import {
   loadReadOnlyAgentConfigs,
+  ProbeCacheStore,
   resolveReadOnlyCommanderDataDir,
   sortAgentsByCompanionPriority,
 } from '../src/powertools-mod/session-store.js';
@@ -343,6 +345,40 @@ describe('Powertools Companion Adapter', () => {
     );
     expect(emptyRes.available).toBe(false);
     expect(emptyRes.error).toBeTruthy();
+  });
+
+  it('uses the higher default probe budget and falls back to stale healthy cached models on live timeout', async () => {
+    expect(DEFAULT_PROBE_BUDGET_MS).toBe(8000);
+
+    const cache = new ProbeCacheStore(dataDir);
+    await cache.setMany([
+      {
+        agentId: 'dsh',
+        installed: true,
+        resolvedExecutable: '/usr/bin/dsh',
+        models: [{ value: 'cached-model', name: 'Cached Model' }],
+        reasoningOptions: [],
+        probedAt: 1_000,
+      },
+    ]);
+
+    const res = await runProbeAction(
+      { action: 'probe' },
+      {
+        dataDir,
+        probeBudgetMs: 50,
+        now: () => 10_000_000,
+        loadCatalog: () => ({ agents: [makeAgent('dsh', 'DeepSeek Harness (DSH)')], defaultAgentId: 'dsh' }),
+        detectCommandFn: async () => ({ installed: true }),
+        createAdapter: (cfg) =>
+          new MockAdapter(cfg, {
+            probe: async () => await new Promise(() => {}),
+          }),
+      },
+    );
+
+    expect(res.available).toBe(true);
+    expect(res.models?.some((m) => m.model === 'dsh/cached-model')).toBe(true);
   });
 
   it('coalesces thought chunks, streams NDJSON events with relative tool paths, and resumes persisted sessions', async () => {

@@ -62,7 +62,7 @@ import {
   sortAgentsByCompanionPriority,
 } from './session-store.js';
 
-export const DEFAULT_PROBE_BUDGET_MS = 2400;
+export const DEFAULT_PROBE_BUDGET_MS = 8000;
 export const DEFAULT_MAX_LIVE_PROBES = 2;
 
 export interface CompanionRunnerDeps {
@@ -561,6 +561,13 @@ export async function runProbeAction(
   const probeCache = new ProbeCacheStore(dataDir);
   const cachedMap = await probeCache.getAllFresh(now());
   const resolvedProbeById = new Map<string, CachedProbeEntry>();
+  let rawCache: Map<string, CachedProbeEntry> | undefined;
+  const loadRawCache = async (): Promise<Map<string, CachedProbeEntry>> => {
+    if (!rawCache) {
+      rawCache = await probeCache.getAllRaw().catch(() => new Map<string, CachedProbeEntry>());
+    }
+    return rawCache;
+  };
 
   const uncachedAcpTargets: Array<{ config: AgentConfig; resolvedExecutable?: string }> = [];
   for (const { config, detection } of installedItems) {
@@ -580,6 +587,15 @@ export async function runProbeAction(
       uncachedAcpTargets.map(async ({ config, resolvedExecutable }) => {
         const live = await probeSingleAgentBounded(config, dataDir, createAdapter, probeBudgetMs);
         if (!live) {
+          const staleFallback = (await loadRawCache()).get(config.id);
+          if (
+            staleFallback &&
+            Array.isArray(staleFallback.models) &&
+            staleFallback.models.length > 0 &&
+            !staleFallback.error
+          ) {
+            resolvedProbeById.set(config.id, staleFallback);
+          }
           return;
         }
         const entry: CachedProbeEntry = {

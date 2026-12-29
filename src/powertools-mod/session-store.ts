@@ -348,6 +348,17 @@ export class ProbeCacheStore {
     return result;
   }
 
+  async getAllRaw(): Promise<Map<string, CachedProbeEntry>> {
+    const map = await this.readMap();
+    const result = new Map<string, CachedProbeEntry>();
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry && typeof entry.probedAt === 'number') {
+        result.set(id, entry);
+      }
+    }
+    return result;
+  }
+
   async setMany(entries: CachedProbeEntry[]): Promise<void> {
     if (entries.length === 0) return;
     const map = await this.readMap();

@@ -2009,11 +2009,13 @@ export function renderAgentsTabView(
         : 'ac-badge ac-badge--info';
     const badgeText = !a.installed
       ? '未安装'
-      : a.protocol === 'host'
-        ? 'Host 可用'
-        : a.connected
-          ? 'ACP 已连接'
-          : '已就绪';
+      : a.installed && a.probing && !a.connected
+        ? '探测中…'
+        : a.protocol === 'host'
+          ? 'Host 可用'
+          : a.connected
+            ? 'ACP 已连接'
+            : '已就绪';
     const providers = [...new Set(a.models.map((m) => m.provider).filter(Boolean))] as string[];
     const showModelRow = a.models.length > 0 || Boolean(a.defaultModel);
     const agentReasoningDisabled =

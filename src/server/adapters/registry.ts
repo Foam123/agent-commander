@@ -20,11 +20,13 @@ export interface ListRuntimeInfoOptions {
   probeDisabled?: boolean;
   agentIds?: string[];
   backgroundProbe?: boolean;
+  waitForProbeMs?: number;
 }
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
 export const PROBE_CACHE_TIMEOUT_TTL_MS = 3_000;
+export const PROBE_CACHE_ERROR_TTL_MS = 30_000;
 export const MAX_CONCURRENT_PROBES = 4;
 export const PROBE_TIMEOUT_MS = 45_000;
 
@@ -35,7 +37,9 @@ function isProbeResultFresh(probe: AdapterProbeResult | undefined, now: number):
       ? PROBE_CACHE_HEALTHY_TTL_MS
       : isTransientProbeTimeoutError(probe.error)
         ? PROBE_CACHE_TIMEOUT_TTL_MS
-        : PROBE_CACHE_NEGATIVE_TTL_MS;
+        : probe.installed && Boolean(probe.error)
+          ? PROBE_CACHE_ERROR_TTL_MS
+          : PROBE_CACHE_NEGATIVE_TTL_MS;
   return now - probe.probedAt < ttl;
 }
 
@@ -76,7 +80,12 @@ function defaultAdapterFactory(
 
 type RuntimeInfoPlan =
   | { kind: 'info'; info: AgentRuntimeInfo }
-  | { kind: 'probe'; cfg: AgentConfig; promise: Promise<AdapterProbeResult> };
+  | {
+      kind: 'probe';
+      cfg: AgentConfig;
+      adapter: ExternalAgentAdapter;
+      promise: Promise<AdapterProbeResult>;
+    };
 
 export class AdapterRegistry {
   private readonly adapters = new Map<string, ExternalAgentAdapter>();
@@ -243,6 +252,13 @@ export class AdapterRegistry {
 
       const existingInFlight = this.inFlightProbes.get(cfg.id);
       if (deferProbes) {
+        if (
+          !cached &&
+          !adapter.getKnownInstallInfo?.() &&
+          typeof adapter.detectInstalled === 'function'
+        ) {
+          await adapter.detectInstalled().catch(() => undefined);
+        }
         if (!existingInFlight) {
           this.startProbe(cfg.id, adapter, options?.cwd, false, preferredModel);
         }
@@ -251,7 +267,13 @@ export class AdapterRegistry {
           cached ?? adapter.getCachedProbe?.() ?? this.lastProbes.get(cfg.id);
         plans.push({
           kind: 'info',
-          info: this.buildRuntimeInfo(cfg, placeholder, true, false),
+          info: this.buildRuntimeInfo(
+            cfg,
+            placeholder,
+            true,
+            false,
+            adapter.getKnownInstallInfo?.(),
+          ),
         });
         continue;
       }
@@ -274,10 +296,82 @@ export class AdapterRegistry {
           preferredModel,
         );
       }
-      plans.push({ kind: 'probe', cfg, promise: probePromise });
+      plans.push({ kind: 'probe', cfg, adapter, promise: probePromise });
     }
 
     const results: AgentRuntimeInfo[] = [];
+    const waitForProbeMs = options?.waitForProbeMs;
+    const probePlans = plans.filter(
+      (plan): plan is Extract<RuntimeInfoPlan, { kind: 'probe' }> => plan.kind === 'probe',
+    );
+    if (
+      !deferProbes &&
+      waitForProbeMs !== undefined &&
+      Number.isFinite(waitForProbeMs) &&
+      waitForProbeMs > 0 &&
+      probePlans.length > 0
+    ) {
+      await Promise.all(
+        probePlans.map(async (plan) => {
+          if (
+            !plan.adapter.getKnownInstallInfo?.() &&
+            typeof plan.adapter.detectInstalled === 'function'
+          ) {
+            await plan.adapter.detectInstalled().catch(() => undefined);
+          }
+        }),
+      );
+
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<{ kind: 'timeout' }>((resolve) => {
+        waitTimer = setTimeout(() => resolve({ kind: 'timeout' }), waitForProbeMs);
+        unrefTimerIfPossible(waitTimer);
+      });
+      try {
+        const racedByPlan = new Map<
+          RuntimeInfoPlan,
+          Promise<{ kind: 'settled'; probe: AdapterProbeResult } | { kind: 'timeout' }>
+        >();
+        for (const plan of probePlans) {
+          const settled = plan.promise.then(
+            (probe) => ({ kind: 'settled' as const, probe }),
+            () => ({ kind: 'timeout' as const }),
+          );
+          racedByPlan.set(plan, Promise.race([settled, deadline]));
+        }
+        const raced = await Promise.all(probePlans.map((plan) => racedByPlan.get(plan)!));
+        let probeIndex = 0;
+        for (const plan of plans) {
+          if (plan.kind === 'info') {
+            results.push(plan.info);
+            continue;
+          }
+          const raceResult = raced[probeIndex];
+          probeIndex += 1;
+          if (raceResult?.kind === 'settled') {
+            results.push(this.buildRuntimeInfo(plan.cfg, raceResult.probe, false, false));
+            continue;
+          }
+          const placeholder =
+            plan.adapter.getCachedProbe?.() ?? this.lastProbes.get(plan.cfg.id);
+          results.push(
+            this.buildRuntimeInfo(
+              plan.cfg,
+              placeholder,
+              true,
+              false,
+              plan.adapter.getKnownInstallInfo?.(),
+            ),
+          );
+        }
+        return results;
+      } finally {
+        if (waitTimer !== undefined) {
+          clearTimeout(waitTimer);
+        }
+      }
+    }
+
     for (const plan of plans) {
       if (plan.kind === 'info') {
         results.push(plan.info);
@@ -345,6 +439,7 @@ export class AdapterRegistry {
     probe: AdapterProbeResult | undefined,
     probing: boolean,
     disconnected: boolean,
+    knownInstallInfo?: { installed: boolean; resolvedExecutable?: string },
   ): AgentRuntimeInfo {
     return {
       id: cfg.id,
@@ -356,8 +451,9 @@ export class AdapterRegistry {
       command: cfg.command,
       ...(cfg.fallbackCommands?.length ? { fallbackCommands: [...cfg.fallbackCommands] } : {}),
       args: [...cfg.args],
-      installed: probe?.installed ?? false,
-      resolvedExecutable: probe?.resolvedExecutable,
+      installed: probe?.installed ?? knownInstallInfo?.installed ?? false,
+      resolvedExecutable:
+        probe?.resolvedExecutable ?? knownInstallInfo?.resolvedExecutable,
       connected: disconnected ? false : probe?.connected ?? false,
       models: probe?.models ?? [],
       currentModel: probe?.currentModel,
@@ -509,6 +605,14 @@ export class AdapterRegistry {
             );
           }, PROBE_TIMEOUT_MS);
           unrefTimerIfPossible(timer);
+
+          if (
+            !adapter.getKnownInstallInfo?.() &&
+            typeof adapter.detectInstalled === 'function'
+          ) {
+            await adapter.detectInstalled().catch(() => undefined);
+            if (settled) return;
+          }
 
           try {
             const result = await adapter.probe(cwd, force, preferredModel, controller.signal);
