@@ -26,6 +26,7 @@ import {
 } from '../config/host-platform.js';
 import type { ConfigStore } from '../config/store.js';
 import type { DashboardStateOrUnchangedOptions, TaskManager } from '../tasks/manager.js';
+import { isAutoInlineImageArtifact } from '../tasks/artifacts.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
 import {
   AppCancelTaskInputSchema,
@@ -143,12 +144,47 @@ const SETTINGS_TOOL_META = {
 
 const READ_ONLY_ANNOTATIONS = { readOnlyHint: true };
 
+type TaskTimeoutKind = 'idle_watchdog' | 'wall_clock_active' | 'wall_clock_silent';
+
+function isTimeoutErrorMessage(error?: string): boolean {
+  return Boolean(error && /timed out|timeout/i.test(error));
+}
+
+function hasObservedTaskProgress(task: TaskRecord): boolean {
+  const outputChars = task.metrics?.outputChars ?? task.outputText.length;
+  const toolCount = task.toolActivityCount ?? task.toolActivities.length;
+  return (
+    toolCount > 0 ||
+    outputChars > 0 ||
+    (task.thoughtSummary?.length ?? 0) > 0 ||
+    task.metrics?.lastActivityAt !== undefined
+  );
+}
+
+function classifyTaskTimeout(task: TaskRecord): TaskTimeoutKind | undefined {
+  if (!task.error) return undefined;
+  if (task.status !== 'failed' && task.status !== 'cancelled') return undefined;
+  if (!isTimeoutErrorMessage(task.error)) return undefined;
+  if (/idle watchdog|inactivity/i.test(task.error)) return 'idle_watchdog';
+  return hasObservedTaskProgress(task) ? 'wall_clock_active' : 'wall_clock_silent';
+}
+
+function buildTaskResumeHint(task: TaskRecord): string | undefined {
+  if (!task.sessionId) return undefined;
+  return `Resume this session instead of restarting: call dispatch_task({ sessionId: ${JSON.stringify(task.sessionId)}, cwd: ${JSON.stringify(task.requestedCwd)}, prompt: "Continue from where you stopped..." })`;
+}
+
 function compactTaskForModel(
   task: TaskRecord,
   maxOutputChars: number = MODEL_TASK_OUTPUT_STRUCTURED_LIMIT,
 ): Record<string, unknown> {
   const outputTotalChars = task.outputTextLength ?? task.outputText.length;
   const outputTruncated = task.outputText.length > maxOutputChars || Boolean(task.outputTextTruncated);
+  const timeoutKind = classifyTaskTimeout(task);
+  const resumeHint =
+    (task.status === 'failed' || task.status === 'cancelled') && task.sessionId
+      ? buildTaskResumeHint(task)
+      : undefined;
   const outputText =
     task.outputText.length > maxOutputChars
       ? `${task.outputText.slice(0, maxOutputChars)}\n... [output truncated (${maxOutputChars}/${outputTotalChars} chars); inspect full output/diff in Agent Commander panel via open_commander_panel]`
@@ -161,6 +197,9 @@ function compactTaskForModel(
     model: task.model,
     reasoningEffort: task.reasoningEffort,
     permission: task.permission,
+    ...(task.additionalDirectories?.length
+      ? { additionalDirectories: task.additionalDirectories }
+      : {}),
     ...(task.mode ? { mode: task.mode } : {}),
     ...(task.exclusiveResources?.length ? { exclusiveResources: task.exclusiveResources } : {}),
     status: task.status,
@@ -208,6 +247,9 @@ function compactTaskForModel(
         }
       : {}),
     error: task.error,
+    ...(timeoutKind ? { timeoutKind } : {}),
+    ...(resumeHint ? { resumeHint } : {}),
+    toolActivityCount: task.toolActivityCount ?? task.toolActivities.length,
     recentTools: task.toolActivities.slice(-15).map((t) => ({
       callId: t.callId,
       title: t.title,
@@ -254,7 +296,9 @@ function formatCostText(amount: number, currency: string, estimated?: boolean): 
 }
 
 function formatTaskUsageLine(task: TaskRecord): string | undefined {
-  if (task.status !== 'completed') return undefined;
+  if (task.status !== 'completed' && task.status !== 'failed' && task.status !== 'cancelled') {
+    return undefined;
+  }
   const usage = task.usage;
   const metrics = task.metrics;
   if (!usage && !metrics) return undefined;
@@ -291,6 +335,9 @@ function formatTaskUsageLine(task: TaskRecord): string | undefined {
     if (metrics.apiDurationMs !== undefined) {
       parts.push(`api=${metrics.apiDurationMs}ms`);
     }
+  }
+  if (task.thoughtSummary && task.thoughtSummary.length > 0) {
+    parts.push(`thoughtChars=${task.thoughtSummary.length}`);
   }
   return `Usage: ${parts.join(', ')}`;
 }
@@ -362,12 +409,19 @@ function summarizeTaskText(
   const header = `[${task.taskId}] agent=${task.agentId} status=${task.status}${
     task.mode ? ` mode=${task.mode}` : ''
   }${task.sessionId ? ` session=${task.sessionId}` : ''}`;
+  const eligibleArtifacts = (task.artifacts ?? []).filter((artifact) =>
+    isAutoInlineImageArtifact(task.mode, artifact),
+  );
   const latestArtifact =
-    task.artifacts && task.artifacts.length > 0
-      ? task.artifacts[task.artifacts.length - 1]
+    eligibleArtifacts.length > 0
+      ? eligibleArtifacts[eligibleArtifacts.length - 1]
       : undefined;
+  const screenshotCount =
+    eligibleArtifacts.length === (task.artifacts?.length ?? 0)
+      ? (task.artifactCount ?? eligibleArtifacts.length)
+      : eligibleArtifacts.length;
   const screenshotLine = latestArtifact
-    ? `\nScreenshots captured (${task.artifactCount ?? task.artifacts!.length}): latest=${latestArtifact.filePath}${
+    ? `\nScreenshots captured (${screenshotCount}): latest=${latestArtifact.filePath}${
         latestArtifact.toolName ? ` (tool=${latestArtifact.toolName})` : ''
       }`
     : '';
@@ -385,8 +439,85 @@ function summarizeTaskText(
   if (task.status === 'running') {
     return `${header}${skippedSetupNote}\nStill running in background at ${task.effectiveCwd}. Call wait_task(taskId="${task.taskId}") to collect results or dispatch other workers in parallel.`;
   }
-  if (task.status === 'failed') {
-    return `${header}${skippedSetupNote}\nFailed: ${task.error ?? 'Unknown error'}`;
+  if (task.status === 'failed' || task.status === 'cancelled') {
+    const statusLine =
+      task.status === 'failed'
+        ? `Failed: ${task.error ?? 'Unknown error'}`
+        : `Cancelled${task.error ? `: ${task.error}` : ''}`;
+    const lines: string[] = [`${header}${skippedSetupNote}`, statusLine];
+    if (screenshotLine) {
+      lines.push(screenshotLine.replace(/^\n/, ''));
+    }
+    const timeoutKind = classifyTaskTimeout(task);
+    if (timeoutKind === 'idle_watchdog') {
+      lines.push(
+        'Timeout kind: idle_watchdog — no stream, output, or tool activity arrived before the no-output idle watchdog expired.',
+      );
+    } else if (timeoutKind === 'wall_clock_active') {
+      let lastActivityNote = '';
+      const lastActivityAt = task.metrics?.lastActivityAt;
+      if (lastActivityAt !== undefined) {
+        const endedAt = task.completedAt ?? task.updatedAt;
+        if (endedAt >= lastActivityAt) {
+          const elapsedSeconds = Math.round(((endedAt - lastActivityAt) / 1000) * 10) / 10;
+          lastActivityNote = ` (${elapsedSeconds}s since last activity)`;
+        }
+      }
+      lines.push(
+        `Timeout kind: wall_clock_active — wall-clock timeout hit while the worker was actively streaming/working (NOT hung; progress was observed)${lastActivityNote}.`,
+      );
+    } else if (timeoutKind === 'wall_clock_silent') {
+      lines.push(
+        'Timeout kind: wall_clock_silent — wall-clock timeout hit with zero observed output/tool progress.',
+      );
+    }
+
+    const totalTools = task.toolActivityCount ?? task.toolActivities.length;
+    if (totalTools > 0) {
+      const activities = task.toolActivities;
+      const completedCount = activities.filter((a) => a.status === 'completed').length;
+      const failedCount = activities.filter((a) => a.status === 'failed').length;
+      const inProgressCount = activities.filter(
+        (a) => a.status === 'in_progress' || a.status === 'waiting_approval',
+      ).length;
+      lines.push(
+        `Tool activity: total=${totalTools} completed=${completedCount} failed=${failedCount} in_progress=${inProgressCount}`,
+      );
+      if (activities.length > 0) {
+        lines.push(
+          `Last tools: ${activities
+            .slice(-5)
+            .map((a) => `${a.title} [${a.status}]`)
+            .join(', ')}`,
+        );
+      }
+    }
+    if (task.diffSummary && task.diffSummary.changedFiles.length > 0) {
+      lines.push(
+        `Changed files (${task.diffSummary.changedFiles.length}): ${task.diffSummary.changedFiles
+          .map((f) => `${f.status}:${f.path}`)
+          .join(', ')}`,
+      );
+    }
+    if (task.outputText) {
+      const previewLimit = 1200;
+      const preview =
+        task.outputText.length > previewLimit
+          ? `${task.outputText.slice(0, previewLimit)}... [truncated]`
+          : task.outputText;
+      lines.push(`Partial output (${task.outputText.length} chars):\n${preview}`);
+    }
+    const usageLine = formatTaskUsageLine(task);
+    if (usageLine) {
+      lines.push(usageLine);
+    }
+    if (task.sessionId) {
+      const resumeHint = buildTaskResumeHint(task);
+      if (resumeHint) {
+        lines.push(`Resume hint: ${resumeHint}`);
+      }
+    }
+    return lines.join('\n');
   }
   const filesInfo =
     task.diffSummary && task.diffSummary.changedFiles.length > 0
@@ -816,16 +947,21 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
   const buildTaskMcpContent = async (
     task: TaskRecord,
     text: string,
-    includeImages = true,
+    includeImages?: boolean,
   ): Promise<McpTaskContentItem[]> => {
     const content: McpTaskContentItem[] = [{ type: 'text', text }];
     if (
-      includeImages &&
-      task.artifacts &&
-      task.artifacts.length > 0 &&
+      includeImages !== false &&
+      ((task.artifacts && task.artifacts.length > 0) || (task.artifactCount ?? 0) > 0) &&
       typeof taskManager.getLatestTaskImageArtifactData === 'function'
     ) {
-      const latest = await taskManager.getLatestTaskImageArtifactData(task.taskId).catch(() => undefined);
+      const latest = await taskManager
+        .getLatestTaskImageArtifactData(
+          task.taskId,
+          undefined,
+          includeImages === true ? { autoInlineOnly: false } : { autoInlineOnly: true },
+        )
+        .catch(() => undefined);
       if (latest) {
         content.push({
           type: 'image',
@@ -858,7 +994,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       });
       const text = summarizeTaskText(task, { toolProfile: resolveToolProfile() });
       return {
-        content: await buildTaskMcpContent(task, text, includeImages !== false),
+        content: await buildTaskMcpContent(task, text, includeImages),
         structuredContent: compactTaskForModel(task),
       };
     },
@@ -932,7 +1068,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const structuredCap = args.maxOutputChars ?? MODEL_TASK_OUTPUT_STRUCTURED_LIMIT;
       const text = summarizeTaskText(task, { toolProfile, maxOutputChars: textCap });
       return {
-        content: await buildTaskMcpContent(task, text, args.includeImages !== false),
+        content: await buildTaskMcpContent(task, text, args.includeImages),
         structuredContent: compactTaskForModel(task, structuredCap),
       };
     },
@@ -963,7 +1099,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
               }
               const text = summarizeTaskText(task, { toolProfile });
               return {
-                content: await buildTaskMcpContent(task, text, args.includeImages !== false),
+                content: await buildTaskMcpContent(task, text, args.includeImages),
                 structuredContent: compactTaskForModel(task),
               };
             }
@@ -1045,7 +1181,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
           }
           const text = summarizeTaskText(task, { toolProfile: resolveToolProfile() });
           return {
-            content: await buildTaskMcpContent(task, text, true),
+            content: await buildTaskMcpContent(task, text, undefined),
             structuredContent: compactTaskForModel(task),
           };
         }

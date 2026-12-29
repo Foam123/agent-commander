@@ -1,6 +1,8 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { NdjsonEvent } from '../src/powertools-mod/adapter-protocol.js';
 import { runExecAction } from '../src/powertools-mod/adapter-runner.js';
@@ -14,12 +16,17 @@ import type {
   ExternalAgentAdapter,
 } from '../src/server/adapters/types.js';
 import { ConfigStore } from '../src/server/config/store.js';
+import { createCommanderMcpServer } from '../src/server/mcp/server.js';
 import {
   resolveEffectiveCompanionPermission,
   resolveEffectiveTaskPermission,
 } from '../src/server/permissions/policy.js';
 import { TaskManager } from '../src/server/tasks/manager.js';
-import { resolveEffectiveTaskTimeouts } from '../src/server/tasks/timeouts.js';
+import {
+  HIGH_REASONING_MIN_IDLE_TIMEOUT_MS,
+  HIGH_REASONING_MIN_TASK_TIMEOUT_MS,
+  resolveEffectiveTaskTimeouts,
+} from '../src/server/tasks/timeouts.js';
 import { WorkflowEngine } from '../src/server/workflows/engine.js';
 import { classifyNodeFailure } from '../src/server/workflows/resilience.js';
 import type { AgentConfig, CliPermissionTier } from '../src/shared/types.js';
@@ -85,6 +92,44 @@ class ControlledAdapter implements ExternalAgentAdapter {
     callbacks.onSessionCreated?.(sessionId);
 
     if (request.prompt.includes('SILENT_HANG')) {
+      return await new Promise<AdapterTurnResult>((resolve) => {
+        this.hangResolvers.set(sessionId, resolve);
+      });
+    }
+
+    if (request.prompt.includes('ACTIVE_HANG')) {
+      callbacks.onToolCall?.({
+        callId: 'call_active_1',
+        title: 'bash',
+        status: 'in_progress',
+        rawInput: { command: 'npm test' },
+        startedAt: Date.now(),
+      });
+      callbacks.onToolCall?.({
+        callId: 'call_active_2',
+        title: 'edit',
+        status: 'in_progress',
+        rawInput: { path: 'src/index.ts' },
+        startedAt: Date.now(),
+      });
+      callbacks.onToolCall?.({
+        callId: 'call_active_3',
+        title: 'read_file',
+        status: 'in_progress',
+        rawInput: { path: 'src/other.ts' },
+        startedAt: Date.now(),
+      });
+      callbacks.onToolResult?.('call_active_1', 'completed', 'tests passed');
+      callbacks.onToolResult?.('call_active_2', 'failed', 'edit failed');
+      callbacks.onText?.('working on the fix...');
+      callbacks.onThought?.('reasoning about the failure');
+      callbacks.onUsage?.({
+        used: 1200,
+        size: 32000,
+        totalTokens: 1500,
+        inputTokens: 1000,
+        outputTokens: 500,
+      });
       return await new Promise<AdapterTurnResult>((resolve) => {
         this.hangResolvers.set(sessionId, resolve);
       });
@@ -278,6 +323,102 @@ describe('resolveEffectiveTaskTimeouts', () => {
       timeoutMs: 50_000,
       idleTimeoutMs: 50_000,
     });
+  });
+
+  it('raises default timeout and idle watchdog for max/xhigh reasoning effort, respects explicit overrides, and clamps by maxTaskTimeoutMs', () => {
+    const scheduling = {
+      maxConcurrentTasks: 4,
+      perAgentMaxConcurrency: {},
+      rpmBackoffEnabled: true,
+      rpmBackoffMaxWaitMs: 65_000,
+      defaultTaskTimeoutMs: 400_000,
+      defaultIdleTimeoutMs: 60_000,
+    };
+
+    expect(
+      resolveEffectiveTaskTimeouts({ agentId: 'dsh', reasoningEffort: 'max', scheduling }),
+    ).toEqual({
+      timeoutMs: HIGH_REASONING_MIN_TASK_TIMEOUT_MS,
+      idleTimeoutMs: HIGH_REASONING_MIN_IDLE_TIMEOUT_MS,
+    });
+    expect(
+      resolveEffectiveTaskTimeouts({ agentId: 'dsh', reasoningEffort: 'XHIGH', scheduling }),
+    ).toEqual({
+      timeoutMs: HIGH_REASONING_MIN_TASK_TIMEOUT_MS,
+      idleTimeoutMs: HIGH_REASONING_MIN_IDLE_TIMEOUT_MS,
+    });
+
+    // Doubled default wins when it is larger than the floor.
+    expect(
+      resolveEffectiveTaskTimeouts({
+        agentId: 'dsh',
+        reasoningEffort: 'max',
+        scheduling: { ...scheduling, defaultTaskTimeoutMs: 900_000 },
+      }),
+    ).toEqual({
+      timeoutMs: 1_800_000,
+      idleTimeoutMs: HIGH_REASONING_MIN_IDLE_TIMEOUT_MS,
+    });
+
+    // Still clamped by maxTaskTimeoutMs; idle watchdog stays bounded by timeoutMs.
+    expect(
+      resolveEffectiveTaskTimeouts({
+        agentId: 'dsh',
+        reasoningEffort: 'max',
+        scheduling: { ...scheduling, maxTaskTimeoutMs: 600_000 },
+      }),
+    ).toEqual({
+      timeoutMs: 600_000,
+      idleTimeoutMs: HIGH_REASONING_MIN_IDLE_TIMEOUT_MS,
+      clampedByMax: true,
+    });
+    expect(
+      resolveEffectiveTaskTimeouts({
+        agentId: 'dsh',
+        reasoningEffort: 'max',
+        scheduling: { ...scheduling, maxTaskTimeoutMs: 120_000 },
+      }),
+    ).toEqual({
+      timeoutMs: 120_000,
+      idleTimeoutMs: 120_000,
+      clampedByMax: true,
+    });
+
+    // Explicit per-task overrides are respected.
+    expect(
+      resolveEffectiveTaskTimeouts({
+        agentId: 'dsh',
+        reasoningEffort: 'max',
+        requestedTimeoutMs: 240_000,
+        requestedIdleTimeoutMs: 45_000,
+        scheduling,
+      }),
+    ).toEqual({
+      timeoutMs: 240_000,
+      idleTimeoutMs: 45_000,
+    });
+
+    // Non-high reasoning efforts keep existing defaults.
+    expect(
+      resolveEffectiveTaskTimeouts({ agentId: 'dsh', reasoningEffort: 'medium', scheduling }),
+    ).toEqual({
+      timeoutMs: 400_000,
+      idleTimeoutMs: 60_000,
+    });
+
+    // No default timeout configured: high reasoning does not invent a timeout.
+    expect(
+      resolveEffectiveTaskTimeouts({
+        agentId: 'dsh',
+        reasoningEffort: 'max',
+        scheduling: {
+          maxConcurrentTasks: 4,
+          perAgentMaxConcurrency: {},
+          rpmBackoffEnabled: true,
+          rpmBackoffMaxWaitMs: 65_000,
+        },
+      }),
+    ).toEqual({});
   });
 });
 
@@ -497,6 +638,206 @@ describe('TaskManager timeout ceiling, idle watchdog, and enforceSettingsPermiss
     // Cleanly cancel the fallback attempt that is running SILENT_HANG
     await engine.manageWorkflow({ workflowId: wf.workflowId, action: 'cancel' });
     expect(fallbackAdapter.receivedPermissions).toEqual(['full-access']);
+  });
+
+  it('passes reasoningEffort into timeout resolution when dispatching max reasoning tasks', async () => {
+    const { workspaceDir, store, manager } = await createHarness();
+    await store.updateSchedulingSettings({
+      defaultTaskTimeoutMs: 400_000,
+      defaultIdleTimeoutMs: 60_000,
+    });
+
+    const task = await manager.dispatchTask({
+      prompt: 'simple work',
+      cwd: workspaceDir,
+      agentId: 'dsh',
+      reasoningEffort: 'max',
+      waitMs: 5000,
+    });
+    expect(task.status).toBe('completed');
+    expect(task.timeoutMs).toBe(HIGH_REASONING_MIN_TASK_TIMEOUT_MS);
+    expect(task.idleTimeoutMs).toBe(HIGH_REASONING_MIN_IDLE_TIMEOUT_MS);
+  });
+});
+
+describe('MCP rich timeout/failure progress summaries', () => {
+  async function createMcpTimeoutHarness() {
+    const dataDir = await makeTempDir('ac-timeout-mcp-data-');
+    const workspaceDir = await makeTempDir('ac-timeout-mcp-ws-');
+    const store = new ConfigStore(dataDir, { companionSignalPath: null });
+    await store.load();
+    await store.updateSettings({
+      autoWorktree: false,
+      defaultPermission: 'full-access',
+    });
+    const dshConfig = store.getAgent('dsh')!;
+    const adapter = new ControlledAdapter(dshConfig);
+    const registry = {
+      getAdapter: (id: string) => {
+        if (id !== 'dsh') throw new Error(`Unknown adapter: ${id}`);
+        return adapter;
+      },
+      listRuntimeInfo: async () => [],
+      getProbeRevision: () => 0,
+    } as unknown as AdapterRegistry;
+    const manager = new TaskManager(store, registry);
+    await manager.load();
+    managers.push(manager);
+    const server = createCommanderMcpServer({
+      configStore: store,
+      registry,
+      taskManager: manager,
+      hostPlatform: 'antigravity',
+      enableWebPanel: false,
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'timeout-summary-client', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return { store, adapter, manager, client, server, workspaceDir };
+  }
+
+  function extractText(content: unknown): string {
+    const blocks = content as Array<{ type: string; text?: string }>;
+    return blocks.find((block) => block.type === 'text')?.text ?? '';
+  }
+
+  it('reports wall_clock_active progress, tool activity, usage/metrics, and sessionId resume hint in wait_task and manage_task(status)', async () => {
+    const harness = await createMcpTimeoutHarness();
+    try {
+      const dispatchRes = await harness.client.callTool({
+        name: 'dispatch_task',
+        arguments: {
+          prompt: 'ACTIVE_HANG',
+          cwd: harness.workspaceDir,
+          agentId: 'dsh',
+          timeoutMs: 150,
+          waitMs: 0,
+        },
+      });
+      const taskId = String((dispatchRes.structuredContent as { taskId: string }).taskId);
+
+      const waitRes = await harness.client.callTool({
+        name: 'wait_task',
+        arguments: { taskId, waitMs: 5000 },
+      });
+      const text = extractText(waitRes.content);
+      expect(text).toContain('status=failed');
+      expect(text).toContain('Failed: Task timed out after 150ms');
+      expect(text).toContain('Timeout kind: wall_clock_active');
+      expect(text).toContain('NOT hung');
+      expect(text).toMatch(/\d+(?:\.\d+)?s since last activity/);
+      expect(text).toContain('Tool activity: total=3 completed=1 failed=1 in_progress=1');
+      expect(text).toContain('Last tools:');
+      expect(text).toContain('bash [completed]');
+      expect(text).toContain('edit [failed]');
+      expect(text).toContain('read_file [in_progress]');
+      expect(text).toContain('Partial output (');
+      expect(text).toContain('working on the fix...');
+      expect(text).toContain('Usage:');
+      expect(text).toContain('tokens=1500');
+      expect(text).toContain('duration=');
+      expect(text).toContain('thoughtChars=');
+      expect(text).toContain('Resume hint:');
+      expect(text).toContain('dispatch_task({ sessionId: "ses_ctrl_dsh_');
+      expect(text).toContain(`cwd: ${JSON.stringify(harness.workspaceDir)}`);
+      expect(text).toContain('Continue from where you stopped...');
+      expect((waitRes.content as Array<{ type: string }>).some((b) => b.type === 'image')).toBe(
+        false,
+      );
+
+      const waitSc = waitRes.structuredContent as Record<string, unknown>;
+      expect(waitSc.status).toBe('failed');
+      expect(waitSc.toolActivityCount).toBe(3);
+      expect(waitSc.timeoutKind).toBe('wall_clock_active');
+      expect(typeof waitSc.resumeHint).toBe('string');
+      expect(String(waitSc.resumeHint)).toContain('dispatch_task');
+      expect(String(waitSc.resumeHint)).toContain(String(waitSc.sessionId));
+      expect((waitSc.metrics as { lastActivityAt?: number } | undefined)?.lastActivityAt).toBeTypeOf(
+        'number',
+      );
+
+      const statusRes = await harness.client.callTool({
+        name: 'manage_task',
+        arguments: { action: 'status', taskId },
+      });
+      const statusText = extractText(statusRes.content);
+      expect(statusText).toContain('Failed: Task timed out after 150ms');
+      expect(statusText).toContain('Timeout kind: wall_clock_active');
+      expect(statusText).toContain('Tool activity: total=3');
+      expect(statusText).toContain('Resume hint:');
+      expect(statusRes.structuredContent).toMatchObject({
+        status: 'failed',
+        timeoutKind: 'wall_clock_active',
+        toolActivityCount: 3,
+      });
+    } finally {
+      await harness.client.close();
+      await harness.server.close();
+    }
+  });
+
+  it('classifies idle_watchdog timeouts distinctly in wait_task summaries', async () => {
+    const harness = await createMcpTimeoutHarness();
+    try {
+      const dispatchRes = await harness.client.callTool({
+        name: 'dispatch_task',
+        arguments: {
+          prompt: 'SILENT_HANG',
+          cwd: harness.workspaceDir,
+          agentId: 'dsh',
+          idleTimeoutMs: 90,
+          waitMs: 0,
+        },
+      });
+      const taskId = String((dispatchRes.structuredContent as { taskId: string }).taskId);
+      const waitRes = await harness.client.callTool({
+        name: 'wait_task',
+        arguments: { taskId, waitMs: 5000 },
+      });
+      const text = extractText(waitRes.content);
+      expect(text).toContain('Failed: Task timed out after 90ms of inactivity (idle watchdog)');
+      expect(text).toContain('Timeout kind: idle_watchdog');
+      expect(text).not.toContain('wall_clock_active');
+      expect(text).toContain('Resume hint:');
+      expect((waitRes.structuredContent as Record<string, unknown>).timeoutKind).toBe(
+        'idle_watchdog',
+      );
+    } finally {
+      await harness.client.close();
+      await harness.server.close();
+    }
+  });
+
+  it('classifies wall_clock_silent timeouts when no output or tool progress was observed', async () => {
+    const harness = await createMcpTimeoutHarness();
+    try {
+      const dispatchRes = await harness.client.callTool({
+        name: 'dispatch_task',
+        arguments: {
+          prompt: 'SILENT_HANG',
+          cwd: harness.workspaceDir,
+          agentId: 'dsh',
+          timeoutMs: 90,
+          waitMs: 0,
+        },
+      });
+      const taskId = String((dispatchRes.structuredContent as { taskId: string }).taskId);
+      const waitRes = await harness.client.callTool({
+        name: 'wait_task',
+        arguments: { taskId, waitMs: 5000 },
+      });
+      const text = extractText(waitRes.content);
+      expect(text).toContain('Failed: Task timed out after 90ms');
+      expect(text).toContain('Timeout kind: wall_clock_silent');
+      expect(text).not.toContain('Tool activity:');
+      expect(text).not.toContain('Partial output');
+      expect((waitRes.structuredContent as Record<string, unknown>).timeoutKind).toBe(
+        'wall_clock_silent',
+      );
+    } finally {
+      await harness.client.close();
+      await harness.server.close();
+    }
   });
 });
 

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type {
@@ -43,6 +43,10 @@ import {
 import { WorktreeService } from '../git/worktree-service.js';
 import { evaluatePermission, resolveEffectiveTaskPermission } from '../permissions/policy.js';
 import { UsageLedger } from '../usage/ledger.js';
+import {
+  isAutoInlineImageArtifact,
+  shouldPersistTaskImageArtifact,
+} from './artifacts.js';
 import { SchedulerCancelledError, SchedulerQueue } from './scheduler.js';
 import { resolveEffectiveTaskTimeouts } from './timeouts.js';
 import {
@@ -51,6 +55,13 @@ import {
   taskRecordToIndexEntry,
   TaskStore,
 } from './task-store.js';
+
+export {
+  isAutoInlineImageArtifact,
+  isLocalImageReadTool,
+  isScreenshotCaptureTool,
+  shouldPersistTaskImageArtifact,
+} from './artifacts.js';
 
 export const MCP_INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
 
@@ -62,6 +73,7 @@ export interface DispatchTaskInput {
   reasoningEffort?: string;
   sessionId?: string;
   permission?: PermissionTier;
+  additionalDirectories?: string[];
   mode?: TaskMode;
   isolation?: IsolationMode;
   waitMs?: number;
@@ -141,6 +153,7 @@ export interface TaskMetricsRuntimeState {
   startedAt: number;
   firstTokenAt?: number;
   lastStreamAt?: number;
+  lastActivityAt?: number;
   approvalWaitMs: number;
   approvalPauseStartedAt?: number;
   approvalWaitBeforeFirstTokenMs: number;
@@ -175,6 +188,45 @@ const HOST_TASK_SETTLE_WAIT_MS = 30_000;
 function capText(value: string | undefined, limit: number): string | undefined {
   if (value === undefined) return undefined;
   return value.length > limit ? value.slice(0, limit) : value;
+}
+
+function normalizeAdditionalDirectories(input: string[] | undefined): string[] | undefined {
+  if (!input || input.length === 0) return undefined;
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of input) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) {
+      throw new Error('Invalid additionalDirectories entry: path must not be empty.');
+    }
+    if (!path.isAbsolute(trimmed)) {
+      throw new Error(
+        `Invalid additionalDirectories entry: "${raw}" must be an absolute directory path.`,
+      );
+    }
+    const resolved = path.resolve(trimmed);
+    if (!path.isAbsolute(resolved) || !existsSync(resolved)) {
+      throw new Error(
+        `Invalid additionalDirectories entry: "${raw}" does not exist (resolved: ${resolved}).`,
+      );
+    }
+    let isDirectory = false;
+    try {
+      isDirectory = statSync(resolved).isDirectory();
+    } catch {
+      isDirectory = false;
+    }
+    if (!isDirectory) {
+      throw new Error(
+        `Invalid additionalDirectories entry: "${raw}" is not a directory (resolved: ${resolved}).`,
+      );
+    }
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(resolved);
+  }
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 function isPendingHostHandoffRecord(record: TaskRecord): boolean {
@@ -341,6 +393,7 @@ export function computeTaskMetrics(
     ...(outputTokensPerSec !== undefined ? { outputTokensPerSec } : {}),
     ...(charsPerSec !== undefined ? { charsPerSec } : {}),
     ...(apiDurationMs !== undefined ? { apiDurationMs } : {}),
+    ...(runtime.lastActivityAt !== undefined ? { lastActivityAt: runtime.lastActivityAt } : {}),
   };
 }
 
@@ -511,24 +564,43 @@ export class TaskManager {
   async getLatestTaskImageArtifactData(
     taskId: string,
     maxBytes = MCP_INLINE_IMAGE_MAX_BYTES,
+    options?: { autoInlineOnly?: boolean },
   ): Promise<{ artifact: TaskArtifact; dataBase64: string; dataUrl: string } | undefined> {
     const task = await this.getTaskDetail(taskId);
     const artifacts = task?.artifacts;
-    if (!artifacts || artifacts.length === 0) return undefined;
-    for (let i = artifacts.length - 1; i >= 0; i -= 1) {
-      const candidate = artifacts[i];
-      if (!candidate || candidate.kind !== 'image') continue;
-      if (candidate.bytes > maxBytes) continue;
+    if (!task || !artifacts || artifacts.length === 0) return undefined;
+    const autoInlineOnly = options?.autoInlineOnly === true;
+    const readCandidate = async (
+      candidate: TaskArtifact | undefined,
+    ): Promise<{ artifact: TaskArtifact; dataBase64: string; dataUrl: string } | undefined> => {
+      if (!candidate || candidate.kind !== 'image') return undefined;
+      if (candidate.bytes > maxBytes) return undefined;
       const loaded = await this.taskStore.readArtifactBase64(taskId, candidate, maxBytes);
-      if (loaded) {
-        return {
-          artifact: structuredClone(candidate),
-          dataBase64: loaded.dataBase64,
-          dataUrl: `data:${candidate.mimeType};base64,${loaded.dataBase64}`,
-        };
+      if (!loaded) return undefined;
+      return {
+        artifact: structuredClone(candidate),
+        dataBase64: loaded.dataBase64,
+        dataUrl: `data:${candidate.mimeType};base64,${loaded.dataBase64}`,
+      };
+    };
+    const readNewest = async (
+      eligibleOnly: boolean,
+    ): Promise<{ artifact: TaskArtifact; dataBase64: string; dataUrl: string } | undefined> => {
+      for (let i = artifacts.length - 1; i >= 0; i -= 1) {
+        const candidate = artifacts[i];
+        if (!candidate || candidate.kind !== 'image') continue;
+        if (eligibleOnly && !isAutoInlineImageArtifact(task.mode, candidate)) continue;
+        const result = await readCandidate(candidate);
+        if (result) return result;
       }
+      return undefined;
+    };
+    if (autoInlineOnly) {
+      return await readNewest(true);
     }
-    return undefined;
+    const preferred = await readNewest(true);
+    if (preferred) return preferred;
+    return await readNewest(false);
   }
 
   listPendingApprovals(): PendingApproval[] {
@@ -782,6 +854,7 @@ export class TaskManager {
     if (!path.isAbsolute(absCwd) || !existsSync(absCwd)) {
       throw new Error(`Invalid or non-existent cwd: ${input.cwd}`);
     }
+    const additionalDirectories = normalizeAdditionalDirectories(input.additionalDirectories);
 
     const settings = this.configStore.getSettings();
     const agentId = input.agentId ?? settings.defaultAgentId;
@@ -841,6 +914,7 @@ export class TaskManager {
           ...(requestedModel ? { model: requestedModel } : {}),
           ...(requestedReasoning ? { reasoningEffort: requestedReasoning } : {}),
           permission,
+          ...(additionalDirectories?.length ? { additionalDirectories } : {}),
           prompt: input.prompt,
           requestedCwd: absCwd,
           effectiveCwd: absCwd,
@@ -882,6 +956,7 @@ export class TaskManager {
       ...(mode ? { mode } : {}),
       requestedTimeoutMs: input.timeoutMs,
       requestedIdleTimeoutMs: input.idleTimeoutMs,
+      reasoningEffort: requestedReasoning,
       scheduling: settings.scheduling,
     });
     const record: TaskRecord = {
@@ -892,6 +967,7 @@ export class TaskManager {
       ...(requestedModel ? { model: requestedModel } : {}),
       ...(requestedReasoning ? { reasoningEffort: requestedReasoning } : {}),
       permission,
+      ...(additionalDirectories?.length ? { additionalDirectories } : {}),
       ...(mode ? { mode } : {}),
       ...(exclusiveResources ? { exclusiveResources } : {}),
       prompt: input.prompt,
@@ -1047,6 +1123,9 @@ export class TaskManager {
       }
       rec.completedAt = rec.completedAt ?? timedOutAt;
       rec.updatedAt = timedOutAt;
+      // Expose metrics (duration/progress/lastActivityAt) to waiters woken below,
+      // since the adapter turn may not have settled yet.
+      rec.metrics = computeTaskMetrics(runtime, timedOutAt);
       runtime.detailDirty = true;
       this.touchState();
       this.notifyWaiters(runtime);
@@ -1101,6 +1180,7 @@ export class TaskManager {
         runtime.approvalWaitBeforeFirstTokenMs = runtime.approvalWaitMs;
       }
       runtime.lastStreamAt = chunkAt;
+      runtime.lastActivityAt = chunkAt;
       runtime.outputChars += chunk.length;
       this.touchState();
     };
@@ -1114,6 +1194,7 @@ export class TaskManager {
           model: rec.model,
           reasoningEffort: rec.reasoningEffort,
           permission: rec.permission,
+          additionalDirectories: rec.additionalDirectories,
           taskId: rec.taskId,
         },
         {
@@ -1153,6 +1234,7 @@ export class TaskManager {
           },
           onToolCall: (activity) => {
             touchIdleActivity();
+            runtime.lastActivityAt = Date.now();
             rec.toolActivities.push(activity);
             if (rec.toolActivities.length > 100) {
               rec.toolActivities.shift();
@@ -1162,6 +1244,7 @@ export class TaskManager {
           },
           onToolResult: (callId, status, preview) => {
             touchIdleActivity();
+            runtime.lastActivityAt = Date.now();
             const found = [...rec.toolActivities].reverse().find((a) => a.callId === callId);
             if (found) {
               found.status = status;
@@ -1173,6 +1256,10 @@ export class TaskManager {
           },
           onImage: (imageArtifact) => {
             touchIdleActivity();
+            runtime.lastActivityAt = Date.now();
+            if (!shouldPersistTaskImageArtifact(rec.mode, imageArtifact)) {
+              return;
+            }
             const seq = ++artifactSequence;
             artifactSaveChain = artifactSaveChain
               .catch(() => undefined)
@@ -1200,6 +1287,7 @@ export class TaskManager {
           },
           onUsage: (usage) => {
             touchIdleActivity();
+            runtime.lastActivityAt = Date.now();
             rec.usage = usage;
             rec.updatedAt = Date.now();
             this.touchState();
@@ -1217,6 +1305,7 @@ export class TaskManager {
               toolName: permReq.toolName,
               toolKind: permReq.kind,
               rawInput: permReq.rawInput,
+              additionalDirectories: rec.additionalDirectories,
             });
 
             if (evaluation.action === 'allow') {

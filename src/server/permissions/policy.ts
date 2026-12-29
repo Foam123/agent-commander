@@ -42,6 +42,7 @@ export interface PermissionEvaluationInput {
   toolName: string;
   toolKind?: string;
   rawInput?: unknown;
+  additionalDirectories?: string[];
 }
 
 export interface CompanionPermissionEvaluationInput {
@@ -2271,6 +2272,12 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
       };
     }
 
+    const allowedWriteRoots = [
+      input.workspaceRoot,
+      ...(input.additionalDirectories ?? []).filter(
+        (dir): dir is string => typeof dir === 'string' && dir.trim().length > 0,
+      ),
+    ];
     for (const p of targetPaths) {
       const sensitive = isSensitivePath(input.workspaceRoot, p);
       if (sensitive) {
@@ -2281,7 +2288,10 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
           summary,
         };
       }
-      if (input.tier === 'workspace-write' && !isPathInsideRoot(input.workspaceRoot, p)) {
+      if (
+        input.tier === 'workspace-write' &&
+        !allowedWriteRoots.some((root) => isPathInsideRoot(root, p))
+      ) {
         return {
           action: 'ask',
           riskLevel: 'high',

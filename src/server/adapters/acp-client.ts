@@ -16,7 +16,14 @@ import {
   PROTOCOL_VERSION,
 } from '@agentclientprotocol/sdk';
 import type { AgentConfig, ModelOption, ReasoningOption, ToolActivity, UsageInfo } from '../../shared/types.js';
-import { buildDshLlmOverlay, isDshAcpCommand, resolveDshTargetProfile } from '../config/dsh-overlay.js';
+import {
+  buildDshLlmOverlay,
+  buildDshSandboxOverlay,
+  type DshSandboxMode,
+  isDshAcpCommand,
+  isDshAgentConfig,
+  resolveDshTargetProfile,
+} from '../config/dsh-overlay.js';
 import { resolveSpawnSpec } from '../config/presets.js';
 import type { AdapterImageArtifact, AdapterPermissionRequest } from './types.js';
 
@@ -251,6 +258,12 @@ function extractToolResultPreview(content: unknown): string | undefined {
 
 export type AcpTransportFactory = () => Promise<{ stream?: Stream; agentApp?: AgentApp }>;
 
+export interface AcpLaunchProfile {
+  dshPermissionMode?: DshSandboxMode;
+  dshAdditionalWritableRoots?: string[];
+  workspaceRootFallback?: string;
+}
+
 export class AcpClientManager {
   private connection: ClientConnection | undefined;
   private child: ChildProcessWithoutNullStreams | undefined;
@@ -267,6 +280,7 @@ export class AcpClientManager {
     private readonly config: AgentConfig,
     private readonly transportFactory?: AcpTransportFactory,
     private readonly dataDir?: string,
+    private readonly launchProfile?: AcpLaunchProfile,
   ) {}
 
   async syncOverlayIfChanged(): Promise<boolean> {
@@ -403,6 +417,7 @@ export class AcpClientManager {
         throw new Error('transportFactory returned neither agentApp nor stream.');
       }
     } else {
+      const isDsh = isDshAgentConfig(this.config);
       let launchArgs = [...this.config.args];
       if (this.dataDir && isDshAcpCommand(this.config)) {
         const overlay = await raceWithAbort(
@@ -418,6 +433,25 @@ export class AcpClientManager {
           launchArgs = [...launchArgs, '--patch', overlay.overlayPath];
         }
       }
+      if (
+        isDsh &&
+        this.dataDir &&
+        this.launchProfile?.dshAdditionalWritableRoots &&
+        this.launchProfile.dshAdditionalWritableRoots.length > 0 &&
+        this.launchProfile.dshPermissionMode !== 'danger-full-access'
+      ) {
+        const sandboxOverlay = await raceWithAbort(
+          buildDshSandboxOverlay({
+            dataDir: this.dataDir,
+            mode: this.launchProfile.dshPermissionMode ?? 'workspace-write',
+            additionalWritableRoots: this.launchProfile.dshAdditionalWritableRoots,
+            workspaceRootFallback: this.launchProfile.workspaceRootFallback,
+          }),
+          signal,
+          abortMessage,
+        );
+        launchArgs = [...launchArgs, '--patch', sandboxOverlay.overlayPath];
+      }
       const spec = await raceWithAbort(
         resolveSpawnSpec(this.config.command, launchArgs, this.config.fallbackCommands),
         signal,
@@ -426,14 +460,23 @@ export class AcpClientManager {
       if (signal?.aborted) {
         throw createAbortError(abortMessage);
       }
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(this.config.env ?? {}),
+      };
+      const explicitPermissionMode = this.config.env?.DSH_PERMISSION_MODE;
+      if (
+        isDsh &&
+        this.launchProfile?.dshPermissionMode &&
+        (explicitPermissionMode === undefined || explicitPermissionMode === '')
+      ) {
+        childEnv.DSH_PERMISSION_MODE = this.launchProfile.dshPermissionMode;
+      }
       const child = spawn(spec.executable, spec.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         shell: false,
         windowsHide: true,
-        env: {
-          ...process.env,
-          ...(this.config.env ?? {}),
-        },
+        env: childEnv,
       });
       this.child = child;
 

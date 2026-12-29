@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import yaml from 'js-yaml';
 import {
   buildDshLlmOverlay,
+  buildDshSandboxOverlay,
+  isDshAgentConfig,
   isDshAcpCommand,
+  mapPermissionToDshMode,
   resolveDshTargetProfile,
 } from '../src/server/config/dsh-overlay.js';
 
@@ -174,5 +177,137 @@ describe('dsh-overlay', () => {
     expect(res.hash).toBe('empty');
     expect(res.overlayPath).toBeUndefined();
     expect(res.providerIds).toEqual([]);
+  });
+
+  it('isDshAgentConfig detects DSH ACP agents even with explicit --patch args, while non-ACP agents are false', () => {
+    expect(
+      isDshAgentConfig({
+        id: 'dsh',
+        name: 'DSH',
+        protocol: 'acp',
+        command: 'dsh',
+        args: ['--profile', 'acp'],
+        enabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      isDshAgentConfig({
+        id: 'dsh',
+        name: 'DSH patched',
+        protocol: 'acp',
+        command: 'dsh',
+        args: ['--profile', 'acp', '--patch', './custom.yml'],
+        enabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      isDshAgentConfig({
+        id: 'custom-dsh-win',
+        name: 'DSH Win',
+        protocol: 'acp',
+        command: 'C:\\npm\\dsh.cmd',
+        args: [],
+        enabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      isDshAgentConfig({
+        id: 'dsh-headless',
+        name: 'DSH Headless',
+        protocol: 'cli',
+        command: 'dsh',
+        args: [],
+        enabled: true,
+      }),
+    ).toBe(false);
+    expect(
+      isDshAgentConfig({
+        id: 'qoder-cli',
+        name: 'Qoder',
+        protocol: 'acp',
+        command: 'qodercli',
+        args: ['--acp'],
+        enabled: true,
+      }),
+    ).toBe(false);
+  });
+
+  it('maps permission tiers to DSH sandbox modes', () => {
+    expect(mapPermissionToDshMode('read-only')).toBe('read-only');
+    expect(mapPermissionToDshMode('workspace-write')).toBe('workspace-write');
+    expect(mapPermissionToDshMode('workspace-exec')).toBe('workspace-write');
+    expect(mapPermissionToDshMode('full-access')).toBe('danger-full-access');
+    expect(mapPermissionToDshMode(undefined)).toBeUndefined();
+  });
+
+  it('writes a BOM-free sandbox-policy overlay with mode, workspaceRoot, and canonicalized writable roots', async () => {
+    const root = await makeTempDir('ac-sandbox-overlay-');
+    const dataDir = path.join(root, 'data');
+    const extraA = await makeTempDir('ac-extra-a-');
+    const extraB = await makeTempDir('ac-extra-b-');
+    const workspaceRoot = await makeTempDir('ac-workspace-');
+    const expectedA = realpathSync.native(extraA);
+    const expectedB = realpathSync.native(extraB);
+
+    const res = await buildDshSandboxOverlay({
+      dataDir,
+      mode: 'workspace-write',
+      additionalWritableRoots: [
+        extraA,
+        extraA + path.sep,
+        path.join(extraA, '.'),
+        extraB,
+      ],
+      workspaceRootFallback: workspaceRoot,
+    });
+
+    expect(res.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(path.basename(res.overlayPath)).toBe(
+      `dsh-sandbox-overlay-${res.hash.slice(0, 12)}.yml`,
+    );
+    expect(existsSync(res.overlayPath)).toBe(true);
+    expect(res.roots).toEqual([expectedA, expectedB]);
+
+    const raw = await readFile(res.overlayPath);
+    expect(raw[0]).not.toBe(0xef);
+    expect(raw.length).toBeGreaterThan(3);
+    expect(raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))).toBe(false);
+    const text = raw.toString('utf8');
+    expect(text).toContain('id: sandbox-policy');
+    expect(text).toContain('@deepseek-ai/dsh-sandbox-policy');
+    expect(text).not.toContain('\uFEFF');
+
+    const parsed = yaml.load(text, { schema: yaml.DEFAULT_SCHEMA }) as Array<{
+      id: string;
+      name: string;
+      config: {
+        mode: string;
+        workspaceRoot: string;
+        additionalWritableRoots: string[];
+      };
+    }>;
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toEqual({
+      id: 'sandbox-policy',
+      name: '@deepseek-ai/dsh-sandbox-policy',
+      config: {
+        mode: 'workspace-write',
+        workspaceRoot,
+        additionalWritableRoots: [expectedA, expectedB],
+      },
+    });
+
+    const danger = await buildDshSandboxOverlay({
+      dataDir,
+      mode: 'read-only',
+      additionalWritableRoots: [extraA],
+    });
+    const dangerParsed = yaml.load(await readFile(danger.overlayPath, 'utf8'), {
+      schema: yaml.DEFAULT_SCHEMA,
+    }) as Array<{ config: { mode: string; workspaceRoot: string } }>;
+    expect(dangerParsed[0]?.config.mode).toBe('read-only');
+    expect(dangerParsed[0]?.config.workspaceRoot).toBe(os.tmpdir());
+    // Different mode/roots produce a different content hash and file name.
+    expect(danger.hash).not.toBe(res.hash);
   });
 });

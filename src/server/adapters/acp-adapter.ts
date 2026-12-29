@@ -1,10 +1,23 @@
 import os from 'node:os';
 import path from 'node:path';
-import { type ClientContext, methods, type SessionConfigOption } from '@agentclientprotocol/sdk';
-import type { AgentConfig, ModelOption, ReasoningOption, UsageInfo } from '../../shared/types.js';
+import {
+  type ClientContext,
+  methods,
+  type SessionConfigOption,
+  type SessionModeState,
+} from '@agentclientprotocol/sdk';
+import type {
+  AgentConfig,
+  CliPermissionTier,
+  ModelOption,
+  ReasoningOption,
+  UsageInfo,
+} from '../../shared/types.js';
+import { isDshAgentConfig, mapPermissionToDshMode } from '../config/dsh-overlay.js';
 import { detectCommand } from '../config/presets.js';
 import {
   AcpClientManager,
+  type AcpLaunchProfile,
   type AcpTransportFactory,
   type LegacyAcpSessionModels,
   type ParsedConfigOptions,
@@ -213,22 +226,230 @@ function isAuthenticationError(error: unknown): boolean {
   );
 }
 
+function permissionConfigValueCandidates(permission: CliPermissionTier): string[] {
+  switch (permission) {
+    case 'read-only':
+      return ['read-only'];
+    case 'workspace-write':
+    case 'workspace-exec':
+      return ['workspace-write'];
+    case 'full-access':
+      return ['danger-full-access', 'full-access', 'bypassPermissions'];
+  }
+}
+
+function permissionSessionModeCandidates(permission: CliPermissionTier): string[] {
+  switch (permission) {
+    case 'read-only':
+      return ['read-only', 'read_only', 'readonly', 'plan', 'ask'];
+    case 'workspace-write':
+    case 'workspace-exec':
+      return [
+        'workspace-write',
+        'workspace_write',
+        'workspacewrite',
+        'acceptedits',
+        'accept-edits',
+        'accept_edits',
+        'edit',
+        'auto-edit',
+      ];
+    case 'full-access':
+      return [
+        'danger-full-access',
+        'danger_full_access',
+        'full-access',
+        'full_access',
+        'fullaccess',
+        'bypasspermissions',
+        'bypass-permissions',
+        'bypass_permissions',
+        'yolo',
+      ];
+  }
+}
+
+function isSandboxModeConfigOption(option: SessionConfigOption): boolean {
+  if (option.type !== 'select') return false;
+  const id = option.id.trim().toLowerCase();
+  const category = (option.category ?? '').trim().toLowerCase();
+  if (
+    id === 'model' ||
+    category === 'model' ||
+    category === 'model_config' ||
+    id === 'reasoning_effort' ||
+    category === 'thought_level'
+  ) {
+    return false;
+  }
+  const matches = (value: string): boolean =>
+    value === 'mode' ||
+    value === 'sandbox' ||
+    value === 'sandbox_mode' ||
+    value === 'permission_mode' ||
+    value.endsWith('_mode') ||
+    value.endsWith('-mode') ||
+    value.includes('sandbox') ||
+    value.includes('permission');
+  return matches(id) || matches(category);
+}
+
+function flattenSelectOptionValues(
+  option: SessionConfigOption,
+): Array<{ value: string; name: string }> {
+  if (option.type !== 'select') return [];
+  const out: Array<{ value: string; name: string }> = [];
+  for (const item of option.options) {
+    if ('group' in item) {
+      for (const entry of item.options) {
+        out.push({ value: entry.value, name: entry.name });
+      }
+    } else {
+      out.push({ value: item.value, name: item.name });
+    }
+  }
+  return out;
+}
+
+async function syncPermissionModeToSession(
+  agent: ClientContext,
+  sessionId: string,
+  permission: CliPermissionTier,
+  sessionConfigOptions: SessionConfigOption[] | null | undefined,
+  sessionModes: SessionModeState | null | undefined,
+): Promise<void> {
+  const configOption = sessionConfigOptions?.find(
+    (option) => option && isSandboxModeConfigOption(option),
+  );
+  if (configOption) {
+    const candidates = new Set(
+      permissionConfigValueCandidates(permission).map((value) => value.toLowerCase()),
+    );
+    const matched = flattenSelectOptionValues(configOption).find((choice) =>
+      candidates.has(choice.value.trim().toLowerCase()),
+    );
+    if (matched && matched.value !== configOption.currentValue) {
+      try {
+        await agent.request(methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: configOption.id,
+          value: matched.value,
+        });
+      } catch {
+        // Best-effort permission sync; agents may not support runtime mode changes.
+      }
+    }
+  }
+
+  const availableModes = sessionModes?.availableModes;
+  if (availableModes && availableModes.length > 0) {
+    const candidates = new Set(
+      permissionSessionModeCandidates(permission).map((value) => value.toLowerCase()),
+    );
+    const matchedMode = availableModes.find((mode) => {
+      const id = (mode.id ?? '').trim().toLowerCase();
+      const name = (mode.name ?? '').trim().toLowerCase();
+      return candidates.has(id) || candidates.has(name);
+    });
+    if (matchedMode && matchedMode.id !== sessionModes?.currentModeId) {
+      try {
+        await agent.request(methods.agent.session.setMode, {
+          sessionId,
+          modeId: matchedMode.id,
+        });
+      } catch {
+        // Best-effort permission sync; agents may not support session/set_mode.
+      }
+    }
+  }
+}
+
 export class AcpAdapter implements ExternalAgentAdapter {
   readonly config: AgentConfig;
   private readonly client: AcpClientManager;
+  private readonly profileClients = new Map<string, AcpClientManager>();
+  private readonly sessionClients = new Map<string, AcpClientManager>();
   private cachedProbe: AdapterProbeResult | undefined;
   private lastProbedPreferredModel: string | undefined;
   private lastDetected: { installed: boolean; resolvedExecutable?: string } | undefined;
   private readonly transportFactory?: AcpTransportFactory;
+  private readonly dataDir?: string;
 
   constructor(config: AgentConfig, transportFactory?: AcpTransportFactory, dataDir?: string) {
     this.config = config;
     this.transportFactory = transportFactory;
+    this.dataDir = dataDir;
     this.client = new AcpClientManager(config, transportFactory, dataDir);
   }
 
+  private usesDshClientProfiles(): boolean {
+    return !this.transportFactory && isDshAgentConfig(this.config);
+  }
+
+  private normalizeAdditionalRoots(directories?: string[]): string[] {
+    if (!directories || directories.length === 0) return [];
+    const seen = new Set<string>();
+    const roots: string[] = [];
+    for (const raw of directories) {
+      const trimmed = typeof raw === 'string' ? raw.trim() : '';
+      if (!trimmed) continue;
+      const resolved = path.resolve(trimmed);
+      const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      roots.push(resolved);
+    }
+    return roots;
+  }
+
+  private selectTurnClient(request: AdapterTurnRequest): AcpClientManager {
+    if (!this.usesDshClientProfiles()) return this.client;
+    const dshMode = mapPermissionToDshMode(request.permission);
+    if (!dshMode) return this.client;
+    const requestedRoots = this.normalizeAdditionalRoots(request.additionalDirectories);
+    const effectiveRoots = dshMode === 'danger-full-access' ? [] : requestedRoots;
+    const poolKey = `${dshMode}|${effectiveRoots.join('\0')}`;
+    const existing = this.profileClients.get(poolKey);
+    if (existing) return existing;
+
+    const launchProfile: AcpLaunchProfile = {
+      dshPermissionMode: dshMode,
+      ...(effectiveRoots.length > 0 ? { dshAdditionalWritableRoots: effectiveRoots } : {}),
+      ...(request.cwd ? { workspaceRootFallback: path.resolve(request.cwd) } : {}),
+    };
+    const created = new AcpClientManager(
+      this.config,
+      this.transportFactory,
+      this.dataDir,
+      launchProfile,
+    );
+    this.profileClients.set(poolKey, created);
+    this.evictIdleProfileClients(poolKey);
+    return created;
+  }
+
+  private evictIdleProfileClients(activeKey: string): void {
+    if (this.profileClients.size <= 4) return;
+    for (const [key, client] of [...this.profileClients.entries()]) {
+      if (this.profileClients.size <= 4) break;
+      if (key === activeKey) continue;
+      if (client.hasActiveSessions()) continue;
+      this.profileClients.delete(key);
+      for (const [sessionId, mapped] of [...this.sessionClients.entries()]) {
+        if (mapped === client) {
+          this.sessionClients.delete(sessionId);
+        }
+      }
+      void client.dispose().catch(() => undefined);
+    }
+  }
+
   isConnected(): boolean {
-    return this.client.isConnected();
+    if (this.client.isConnected()) return true;
+    for (const client of this.profileClients.values()) {
+      if (client.isConnected()) return true;
+    }
+    return false;
   }
 
   hasFreshProbeCache(preferredModel?: string, now = Date.now()): boolean {
@@ -426,33 +647,65 @@ export class AcpAdapter implements ExternalAgentAdapter {
     callbacks: AdapterTurnCallbacks,
   ): Promise<AdapterTurnResult> {
     const absCwd = path.resolve(request.cwd);
-    const agent = await this.client.ensureConnected();
+    const client = this.selectTurnClient(request);
+    const agent = await client.ensureConnected();
+    const caps = client.getInitializeResponse()?.agentCapabilities;
+    const additionalDirectories =
+      request.additionalDirectories &&
+      request.additionalDirectories.length > 0 &&
+      Boolean(caps?.sessionCapabilities?.additionalDirectories)
+        ? request.additionalDirectories
+        : undefined;
 
     let sessionId = request.sessionId;
     let parsedConfig: ParsedConfigOptions = { models: [], reasoningOptions: [] };
     let sessionConfigOptions: SessionConfigOption[] | null | undefined;
+    let sessionModes: SessionModeState | null | undefined;
     let legacyModels: LegacyAcpSessionModels | undefined;
+
+    if (sessionId) {
+      const previousOwner = this.sessionClients.get(sessionId);
+      if (
+        previousOwner &&
+        previousOwner !== client &&
+        previousOwner.hasActiveSession(sessionId)
+      ) {
+        try {
+          const previousAgent = await previousOwner.ensureConnected();
+          await previousAgent.request(methods.agent.session.close, { sessionId });
+        } catch {
+          // Best-effort close on the old profile client before resuming on the target client.
+        } finally {
+          previousOwner.markSessionClosed(sessionId);
+        }
+      }
+    }
 
     if (!sessionId) {
       const created = await agent.request(methods.agent.session.new, {
         cwd: absCwd,
         mcpServers: [],
+        ...(additionalDirectories ? { additionalDirectories } : {}),
       });
       sessionId = created.sessionId;
-      this.client.markSessionActive(sessionId);
+      client.markSessionActive(sessionId);
+      this.sessionClients.set(sessionId, client);
       sessionConfigOptions = created.configOptions;
+      sessionModes = created.modes;
       legacyModels = (created as SessionResponseWithLegacyModels).models ?? undefined;
       parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
-    } else if (!this.client.hasActiveSession(sessionId)) {
-      const caps = this.client.getInitializeResponse()?.agentCapabilities;
+    } else if (!client.hasActiveSession(sessionId)) {
       if (caps?.sessionCapabilities?.resume) {
         const resumed = await agent.request(methods.agent.session.resume, {
           sessionId,
           cwd: absCwd,
           mcpServers: [],
+          ...(additionalDirectories ? { additionalDirectories } : {}),
         });
-        this.client.markSessionActive(sessionId);
+        client.markSessionActive(sessionId);
+        this.sessionClients.set(sessionId, client);
         sessionConfigOptions = resumed.configOptions;
+        sessionModes = resumed.modes;
         legacyModels = (resumed as SessionResponseWithLegacyModels).models ?? undefined;
         parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
       } else if (caps?.loadSession) {
@@ -460,24 +713,43 @@ export class AcpAdapter implements ExternalAgentAdapter {
           sessionId,
           cwd: absCwd,
           mcpServers: [],
+          ...(additionalDirectories ? { additionalDirectories } : {}),
         })) as
-          | ({ configOptions?: SessionConfigOption[] | null } & SessionResponseWithLegacyModels)
+          | ({
+              configOptions?: SessionConfigOption[] | null;
+              modes?: SessionModeState | null;
+            } & SessionResponseWithLegacyModels)
           | undefined
           | void;
-        this.client.markSessionActive(sessionId);
+        client.markSessionActive(sessionId);
+        this.sessionClients.set(sessionId, client);
         sessionConfigOptions = loaded?.configOptions;
+        sessionModes = loaded?.modes;
         legacyModels = loaded?.models ?? undefined;
         parsedConfig = parseAcpConfigOptions(sessionConfigOptions, legacyModels);
       } else {
         throw new Error(`ACP agent "${this.config.id}" does not support session/resume for ${sessionId}`);
       }
-    } else if (this.cachedProbe) {
-      parsedConfig = {
-        models: this.cachedProbe.models,
-        currentModel: this.cachedProbe.currentModel,
-        reasoningOptions: this.cachedProbe.reasoningOptions,
-        currentReasoningEffort: this.cachedProbe.currentReasoningEffort,
-      };
+    } else {
+      this.sessionClients.set(sessionId, client);
+      if (this.cachedProbe) {
+        parsedConfig = {
+          models: this.cachedProbe.models,
+          currentModel: this.cachedProbe.currentModel,
+          reasoningOptions: this.cachedProbe.reasoningOptions,
+          currentReasoningEffort: this.cachedProbe.currentReasoningEffort,
+        };
+      }
+    }
+
+    if (request.permission) {
+      await syncPermissionModeToSession(
+        agent,
+        sessionId,
+        request.permission,
+        sessionConfigOptions,
+        sessionModes,
+      );
     }
 
     callbacks.onSessionCreated?.(sessionId);
@@ -536,7 +808,7 @@ export class AcpAdapter implements ExternalAgentAdapter {
     let thoughtSummary = '';
     let latestUsage: UsageInfo | undefined;
 
-    const unregister = this.client.registerSessionListener(sessionId, {
+    const unregister = client.registerSessionListener(sessionId, {
       onText: (chunk) => {
         outputText += chunk;
         callbacks.onText?.(chunk);
@@ -630,22 +902,31 @@ export class AcpAdapter implements ExternalAgentAdapter {
   }
 
   async cancel(sessionId: string): Promise<void> {
-    if (!this.client.isConnected()) return;
-    const agent = await this.client.ensureConnected();
+    const client = this.sessionClients.get(sessionId) ?? this.client;
+    if (!client.isConnected()) return;
+    const agent = await client.ensureConnected();
     await agent.notify(methods.agent.session.cancel, { sessionId });
   }
 
   async closeSession(sessionId: string): Promise<void> {
-    if (!this.client.hasActiveSession(sessionId)) return;
+    const client = this.sessionClients.get(sessionId) ?? this.client;
+    if (!client.hasActiveSession(sessionId)) return;
     try {
-      const agent = await this.client.ensureConnected();
+      const agent = await client.ensureConnected();
       await agent.request(methods.agent.session.close, { sessionId });
     } finally {
-      this.client.markSessionClosed(sessionId);
+      client.markSessionClosed(sessionId);
+      if (this.sessionClients.get(sessionId) === client) {
+        this.sessionClients.delete(sessionId);
+      }
     }
   }
 
   async dispose(): Promise<void> {
+    const pooledClients = [...this.profileClients.values()];
+    this.profileClients.clear();
+    this.sessionClients.clear();
+    await Promise.allSettled(pooledClients.map((client) => client.dispose()));
     await this.client.dispose();
   }
 }

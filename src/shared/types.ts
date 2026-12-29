@@ -229,6 +229,7 @@ export interface TaskMetrics {
   outputTokensPerSec?: number;
   charsPerSec?: number;
   apiDurationMs?: number;
+  lastActivityAt?: number;
 }
 
 export type QuotaEnforcementMode = 'warn' | 'block';
@@ -389,6 +390,7 @@ export interface TaskRecord {
   model?: string;
   reasoningEffort?: string;
   permission: PermissionTier;
+  additionalDirectories?: string[];
   mode?: TaskMode;
   exclusiveResources?: ExclusiveResource[];
   prompt: string;
@@ -449,6 +451,7 @@ export interface TaskIndexEntry {
   model?: string;
   reasoningEffort?: string;
   permission: PermissionTier;
+  additionalDirectories?: string[];
   mode?: TaskMode;
   exclusiveResources?: ExclusiveResource[];
   promptPreview: string;

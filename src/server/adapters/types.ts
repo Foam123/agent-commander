@@ -59,6 +59,7 @@ export interface AdapterTurnRequest {
   model?: string;
   reasoningEffort?: string;
   permission?: CliPermissionTier;
+  additionalDirectories?: string[];
   taskId?: string;
 }
 

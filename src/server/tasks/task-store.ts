@@ -127,6 +127,9 @@ export function taskRecordToIndexEntry(task: TaskRecord, hasDetail = true): Task
     ...(task.model !== undefined ? { model: task.model } : {}),
     ...(task.reasoningEffort !== undefined ? { reasoningEffort: task.reasoningEffort } : {}),
     permission: task.permission,
+    ...(task.additionalDirectories?.length
+      ? { additionalDirectories: [...task.additionalDirectories] }
+      : {}),
     ...(task.mode !== undefined ? { mode: task.mode } : {}),
     ...(task.exclusiveResources?.length
       ? { exclusiveResources: [...task.exclusiveResources] }
@@ -218,6 +221,9 @@ export function indexEntryToSummaryTask(entry: TaskIndexEntry): TaskRecord {
     ...(entry.model !== undefined ? { model: entry.model } : {}),
     ...(entry.reasoningEffort !== undefined ? { reasoningEffort: entry.reasoningEffort } : {}),
     permission: entry.permission,
+    ...(entry.additionalDirectories?.length
+      ? { additionalDirectories: [...entry.additionalDirectories] }
+      : {}),
     ...(entry.mode !== undefined ? { mode: entry.mode } : {}),
     ...(entry.exclusiveResources?.length
       ? { exclusiveResources: [...entry.exclusiveResources] }

@@ -126,6 +126,61 @@ describe('evaluatePermission', () => {
     expect(gitHookWrite.riskLevel).toBe('high');
   });
 
+  it('allows workspace-write targets inside additionalDirectories while still flagging sensitive paths', () => {
+    const additionalDir =
+      process.platform === 'win32' ? 'D:\\Projects\\SharedLib' : '/tmp/shared-lib';
+    const sshAdditionalDir = path.join(os.homedir(), '.ssh');
+
+    const insideAdditional = evaluatePermission({
+      tier: 'workspace-write',
+      workspaceRoot: WORKSPACE,
+      additionalDirectories: [additionalDir],
+      toolName: 'write',
+      rawInput: { path: path.join(additionalDir, 'src', 'file.ts') },
+    });
+    expect(insideAdditional.action).toBe('allow');
+    expect(insideAdditional.riskLevel).toBe('low');
+
+    const insideNestedAdditional = evaluatePermission({
+      tier: 'workspace-write',
+      workspaceRoot: WORKSPACE,
+      additionalDirectories: [additionalDir],
+      toolName: 'edit',
+      rawInput: { path: path.join(additionalDir, 'nested', 'deep', 'file.ts') },
+    });
+    expect(insideNestedAdditional.action).toBe('allow');
+
+    const outsideAllRoots = evaluatePermission({
+      tier: 'workspace-write',
+      workspaceRoot: WORKSPACE,
+      additionalDirectories: [additionalDir],
+      toolName: 'write',
+      rawInput: { path: path.join(additionalDir, '..', 'elsewhere.txt') },
+    });
+    expect(outsideAllRoots.action).toBe('ask');
+    expect(outsideAllRoots.riskLevel).toBe('high');
+
+    const sensitiveInsideAdditional = evaluatePermission({
+      tier: 'workspace-write',
+      workspaceRoot: WORKSPACE,
+      additionalDirectories: [sshAdditionalDir],
+      toolName: 'write',
+      rawInput: { path: path.join(sshAdditionalDir, 'authorized_keys') },
+    });
+    expect(sensitiveInsideAdditional.action).toBe('ask');
+    expect(sensitiveInsideAdditional.riskLevel).toBe('high');
+
+    // read-only tier still requires approval for writes even inside additionalDirectories.
+    const readOnlyWrite = evaluatePermission({
+      tier: 'read-only',
+      workspaceRoot: WORKSPACE,
+      additionalDirectories: [additionalDir],
+      toolName: 'write',
+      rawInput: { path: path.join(additionalDir, 'src', 'file.ts') },
+    });
+    expect(readOnlyWrite.action).toBe('ask');
+  });
+
   it('classifies Qoder and Claude style PascalCase/camelCase tool names', () => {
     const readTools = ['ReadFile', 'WebSearch', 'WebFetch', 'ListDirectory', 'ViewFile'];
     for (const toolName of readTools) {

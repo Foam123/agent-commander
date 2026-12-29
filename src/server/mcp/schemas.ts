@@ -60,21 +60,38 @@ export const DispatchTaskInputSchema = z.object({
   reasoningEffort: z.string().optional().describe('Optional reasoning effort override if supported by model.'),
   sessionId: z.string().optional().describe('Existing sessionId to resume/rework in the same context and worktree.'),
   permission: PermissionTierSchema.optional().describe('Permission tier override for this task.'),
+  additionalDirectories: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      'Optional extra absolute directories the worker may read/write outside cwd. Each entry must be an existing absolute directory; synced to DSH sandbox-policy additionalWritableRoots (via --patch overlay) and to ACP session/new/resume/load when the agent advertises additionalDirectories support.',
+    ),
   mode: TaskModeSchema.optional().describe('Task execution mode: default or computer-use (acquires exclusive desktop mutex, defaults isolation="none", enforces safer idle watchdog floor, and returns captured screenshots).'),
   isolation: IsolationModeSchema.optional().describe('Worktree isolation mode: auto (default; skipped to none for mode="computer-use"), worktree, or none.'),
   includeImages: z
     .boolean()
     .optional()
-    .describe('Include the latest captured screenshot as an inline MCP image block when available (defaults to true for single-task responses with screenshots).'),
+    .describe(
+      'Inline MCP image control: omit to auto-inline only eligible screenshots/CUA captures (local read_image/read_file images are never auto-inlined), true to explicitly inline the latest saved image artifact (including requiring host opt-in for local read-tool images), false to disable inline images.',
+    ),
   waitMs: z.number().int().min(0).max(150000).optional().describe('Sync wait budget in ms (0 for async fan-out, default 120000).'),
   priority: z.number().int().optional().describe('Optional scheduling priority (higher runs first).'),
-  timeoutMs: z.number().int().min(0).optional().describe('Optional task timeout in ms (bounded by scheduling.maxTaskTimeoutMs when set).'),
+  timeoutMs: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe(
+      'Optional task timeout in ms (bounded by scheduling.maxTaskTimeoutMs when set). When reasoningEffort is "max" or "xhigh" and this is omitted, the default timeout is raised to max(defaultTaskTimeoutMs * 2, 1200000ms), still clamped by maxTaskTimeoutMs.',
+    ),
   idleTimeoutMs: z
     .number()
     .int()
     .min(0)
     .optional()
-    .describe('Optional no-output idle watchdog timeout in ms (0 disables watchdog for this task).'),
+    .describe(
+      'Optional no-output idle watchdog timeout in ms (0 disables watchdog for this task). When reasoningEffort is "max" or "xhigh" and this is omitted, the idle watchdog is raised to at least 180000ms (still bounded by timeoutMs).',
+    ),
   ignoreQuota: z
     .boolean()
     .optional()
@@ -106,7 +123,9 @@ export const WaitTaskInputSchema = z.object({
   includeImages: z
     .boolean()
     .optional()
-    .describe('Include the latest captured screenshot as an inline MCP image block for single-task wait when screenshots exist (default true).'),
+    .describe(
+      'Inline MCP image control for single-task wait: omit to auto-inline only eligible screenshots/CUA captures, true to explicitly include the latest saved image artifact, false to disable inline images.',
+    ),
 });
 
 export const ManageTaskInputSchema = z.object({
@@ -144,7 +163,9 @@ export const ManageTaskInputSchema = z.object({
   includeImages: z
     .boolean()
     .optional()
-    .describe('Include the latest captured screenshot as an inline MCP image block for action="status" with a specific taskId (default true when screenshots exist).'),
+    .describe(
+      'Inline MCP image control for action="status" with a specific taskId: omit to auto-inline only eligible screenshots/CUA captures, true to explicitly include the latest saved image artifact, false to disable inline images.',
+    ),
 });
 
 export const GetTaskStatusInputSchema = z.object({

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import yaml from 'js-yaml';
-import type { AgentConfig } from '../../shared/types.js';
+import type { AgentConfig, CliPermissionTier } from '../../shared/types.js';
 import { atomicWriteText } from '../storage/atomic-fs.js';
 
 export interface DshOverlayResult {
@@ -12,6 +12,14 @@ export interface DshOverlayResult {
   hash: string;
   providerIds: string[];
   sourceProfiles: string[];
+}
+
+export type DshSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+export interface DshSandboxOverlayResult {
+  overlayPath: string;
+  hash: string;
+  roots: string[];
 }
 
 const TARGET_LLM_ROW_IDS = new Set(['llm-pi-ai', 'llm-deepseek', 'llm-deepseek-account']);
@@ -72,6 +80,81 @@ export function isDshAcpCommand(config: AgentConfig): boolean {
     .replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
     .toLowerCase();
   return config.id === 'dsh' || baseName === 'dsh';
+}
+
+export function isDshAgentConfig(config: AgentConfig): boolean {
+  if (config.protocol !== 'acp') return false;
+  const baseName = path
+    .basename(config.command.trim())
+    .replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
+    .toLowerCase();
+  return config.id === 'dsh' || baseName === 'dsh';
+}
+
+export function mapPermissionToDshMode(
+  permission?: CliPermissionTier,
+): DshSandboxMode | undefined {
+  switch (permission) {
+    case 'read-only':
+      return 'read-only';
+    case 'workspace-write':
+    case 'workspace-exec':
+      return 'workspace-write';
+    case 'full-access':
+      return 'danger-full-access';
+    default:
+      return undefined;
+  }
+}
+
+function canonicalizeWritableRoot(root: string): string {
+  const resolved = path.resolve(root);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export async function buildDshSandboxOverlay(options: {
+  dataDir: string;
+  mode: DshSandboxMode;
+  additionalWritableRoots: string[];
+  workspaceRootFallback?: string;
+}): Promise<DshSandboxOverlayResult> {
+  const seen = new Set<string>();
+  const roots: string[] = [];
+  for (const raw of options.additionalWritableRoots) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const canonical = canonicalizeWritableRoot(raw.trim());
+    const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    roots.push(canonical);
+  }
+
+  const yamlText = yaml.dump(
+    [
+      {
+        id: 'sandbox-policy',
+        name: '@deepseek-ai/dsh-sandbox-policy',
+        config: {
+          mode: options.mode,
+          workspaceRoot: options.workspaceRootFallback ?? os.tmpdir(),
+          additionalWritableRoots: roots,
+        },
+      },
+    ],
+    { lineWidth: 120, noRefs: true },
+  );
+  const hash = createHash('sha256').update(yamlText).digest('hex');
+  const overlayPath = path.join(
+    options.dataDir,
+    `dsh-sandbox-overlay-${hash.slice(0, 12)}.yml`,
+  );
+  await atomicWriteText(overlayPath, yamlText);
+
+  return { overlayPath, hash, roots };
 }
 
 export function resolveDshTargetProfile(args: string[]): string {

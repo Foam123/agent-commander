@@ -21,6 +21,12 @@ import { evaluateCompanionPermission, evaluatePermission } from '../src/server/p
 import { SchedulerQueue } from '../src/server/tasks/scheduler.js';
 import { TaskManager } from '../src/server/tasks/manager.js';
 import {
+  isAutoInlineImageArtifact,
+  isLocalImageReadTool,
+  isScreenshotCaptureTool,
+  shouldPersistTaskImageArtifact,
+} from '../src/server/tasks/artifacts.js';
+import {
   COMPUTER_USE_MIN_IDLE_TIMEOUT_MS,
   resolveEffectiveTaskTimeouts,
 } from '../src/server/tasks/timeouts.js';
@@ -58,6 +64,128 @@ afterEach(async () => {
     }
   }
 });
+
+class ImageEmittingAdapter implements ExternalAgentAdapter {
+  readonly config: AgentConfig;
+  private counter = 0;
+
+  constructor(config: AgentConfig) {
+    this.config = config;
+  }
+
+  isConnected(): boolean {
+    return true;
+  }
+
+  async probe(): Promise<AdapterProbeResult> {
+    return {
+      installed: true,
+      connected: true,
+      models: [],
+      reasoningOptions: [],
+      probedAt: Date.now(),
+    };
+  }
+
+  async runTurn(
+    request: AdapterTurnRequest,
+    callbacks: AdapterTurnCallbacks,
+  ): Promise<AdapterTurnResult> {
+    const sessionId = request.sessionId ?? `ses_img_${++this.counter}`;
+    callbacks.onSessionCreated?.(sessionId);
+    const toolName = request.prompt.includes('CUA_SCREENSHOT')
+      ? 'cua_run_code'
+      : request.prompt.includes('READ_FILE')
+        ? 'read_file'
+        : 'read_image';
+    const callId = `call_img_${this.counter}`;
+    callbacks.onToolCall?.({
+      callId,
+      title: toolName,
+      status: 'in_progress',
+      startedAt: Date.now(),
+    });
+    callbacks.onImage?.({
+      mimeType: 'image/png',
+      dataBase64: TINY_PNG_BASE64,
+      source: 'tool_result',
+      toolCallId: callId,
+      toolName,
+    });
+    callbacks.onToolResult?.(callId, 'completed', 'image result');
+    if (request.prompt.includes('FAIL_AFTER_IMAGE')) {
+      throw new Error(`${toolName} failed`);
+    }
+    callbacks.onText?.(`handled ${toolName}`);
+    return { sessionId, stopReason: 'end_turn', outputText: `handled ${toolName}` };
+  }
+
+  async cancel(): Promise<void> {
+    // no-op
+  }
+
+  async closeSession(): Promise<void> {
+    // no-op
+  }
+
+  async dispose(): Promise<void> {
+    // no-op
+  }
+}
+
+function extractMcpText(content: unknown): string {
+  const blocks = content as Array<{ type: string; text?: string }>;
+  return blocks.find((block) => block.type === 'text')?.text ?? '';
+}
+
+function hasMcpImage(content: unknown): boolean {
+  return (content as Array<{ type: string }>).some((block) => block.type === 'image');
+}
+
+async function createImageHarness(options?: { toolProfile?: 'compact' | 'full' }) {
+  const dataDir = await makeTempDir('ac-img-data-');
+  const workspaceDir = await makeTempDir('ac-img-ws-');
+  const configStore = new ConfigStore(dataDir, { companionSignalPath: null });
+  await configStore.load();
+  await configStore.updateSettings({
+    defaultAgentId: 'dsh',
+    defaultPermission: 'full-access',
+    autoWorktree: false,
+    ...(options?.toolProfile ? { toolProfile: options.toolProfile } : {}),
+  });
+  const dshConfig = configStore.getAgent('dsh')!;
+  const adapter = new ImageEmittingAdapter(dshConfig);
+  const registry = {
+    getAdapter: (id: string) => {
+      if (id !== 'dsh') throw new Error(`Unknown adapter: ${id}`);
+      return adapter;
+    },
+    listRuntimeInfo: async () => [],
+    getProbeRevision: () => 0,
+  } as unknown as AdapterRegistry;
+  const taskManager = new TaskManager(configStore, registry);
+  await taskManager.load();
+  const server = createCommanderMcpServer({
+    configStore,
+    registry,
+    taskManager,
+    hostPlatform: 'antigravity',
+    enableWebPanel: false,
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'image-harness-client', version: '1.0.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return {
+    dataDir,
+    workspaceDir,
+    configStore,
+    adapter,
+    registry,
+    taskManager,
+    server,
+    client,
+  };
+}
 
 describe('Computer Use optimization', () => {
   describe('Agent capabilities & preset migration', () => {
@@ -511,6 +639,338 @@ describe('Computer Use optimization', () => {
         await server.close();
         await registry.dispose();
         taskManager.dispose();
+      }
+    });
+  });
+
+  describe('Local image read artifact classification and MCP filtering', () => {
+    it('classifies local read tools, screenshot/CUA tools, persistence, and auto-inline eligibility', () => {
+      for (const toolName of [
+        'read_image',
+        'view_image',
+        'load_image',
+        'open_image',
+        'inspect_image',
+        'read_file',
+        'read',
+        'READ_IMAGE',
+        'mcp__fs__read_image',
+      ]) {
+        expect(isLocalImageReadTool(toolName), toolName).toBe(true);
+      }
+      expect(isLocalImageReadTool('cua_run_code')).toBe(false);
+      expect(isLocalImageReadTool(undefined)).toBe(false);
+
+      for (const toolName of [
+        'cua_run_code',
+        'cua_reset',
+        'cua_get_api_reference',
+        'computer',
+        'computer_use',
+        'take_screenshot',
+        'screen_capture',
+        'ScreenCapture',
+        'mcp__desktop__cua_run_code',
+      ]) {
+        expect(isScreenshotCaptureTool(toolName), toolName).toBe(true);
+      }
+      expect(isScreenshotCaptureTool('read_image')).toBe(false);
+      expect(isScreenshotCaptureTool(undefined)).toBe(false);
+
+      expect(
+        shouldPersistTaskImageArtifact(undefined, {
+          source: 'tool_result',
+          toolName: 'read_image',
+        }),
+      ).toBe(false);
+      expect(
+        shouldPersistTaskImageArtifact('default', {
+          source: 'tool_result',
+          toolName: 'read_file',
+        }),
+      ).toBe(false);
+      expect(
+        shouldPersistTaskImageArtifact('computer-use', {
+          source: 'tool_result',
+          toolName: 'read_image',
+        }),
+      ).toBe(true);
+      expect(
+        shouldPersistTaskImageArtifact(undefined, { source: 'assistant_message' }),
+      ).toBe(true);
+      expect(
+        shouldPersistTaskImageArtifact(undefined, {
+          source: 'tool_result',
+          toolName: 'cua_run_code',
+        }),
+      ).toBe(true);
+
+      expect(
+        isAutoInlineImageArtifact(undefined, {
+          source: 'tool_result',
+          toolName: 'read_image',
+        }),
+      ).toBe(false);
+      // Protection applies to legacy computer-use tasks persisted on disk too.
+      expect(
+        isAutoInlineImageArtifact('computer-use', {
+          source: 'tool_result',
+          toolName: 'read_image',
+        }),
+      ).toBe(false);
+      expect(
+        isAutoInlineImageArtifact('computer-use', {
+          source: 'tool_result',
+          toolName: 'cua_run_code',
+        }),
+      ).toBe(true);
+      expect(
+        isAutoInlineImageArtifact('default', {
+          source: 'tool_result',
+          toolName: 'cua_run_code',
+        }),
+      ).toBe(true);
+      expect(
+        isAutoInlineImageArtifact('default', {
+          source: 'tool_result',
+          toolName: 'take_screenshot',
+        }),
+      ).toBe(true);
+      expect(
+        isAutoInlineImageArtifact('default', { source: 'assistant_message' }),
+      ).toBe(true);
+      expect(
+        isAutoInlineImageArtifact('default', {
+          source: 'tool_result',
+          toolName: 'some_other_tool',
+        }),
+      ).toBe(false);
+    });
+
+    it('does not persist or inline local read_image tool results for mode="default" tasks (completed and failed)', async () => {
+      const harness = await createImageHarness();
+      try {
+        const completedRes = await harness.client.callTool({
+          name: 'dispatch_task',
+          arguments: {
+            prompt: 'READ_IMAGE completed',
+            cwd: harness.workspaceDir,
+            agentId: 'dsh',
+            mode: 'default',
+            waitMs: 5000,
+          },
+        });
+        const completedText = extractMcpText(completedRes.content);
+        const completedSc = completedRes.structuredContent as Record<string, unknown>;
+        const completedTaskId = String(completedSc.taskId);
+        expect(completedSc.status).toBe('completed');
+        expect(completedSc.artifacts).toBeUndefined();
+        expect(completedSc.artifactCount).toBeUndefined();
+        expect(hasMcpImage(completedRes.content)).toBe(false);
+        expect(completedText).not.toContain('Screenshots captured');
+        expect(
+          existsSync(path.join(harness.dataDir, 'tasks', 'artifacts', completedTaskId)),
+        ).toBe(false);
+        expect(harness.taskManager.getTask(completedTaskId)?.artifacts ?? []).toEqual([]);
+
+        const failedRes = await harness.client.callTool({
+          name: 'dispatch_task',
+          arguments: {
+            prompt: 'READ_IMAGE FAIL_AFTER_IMAGE',
+            cwd: harness.workspaceDir,
+            agentId: 'dsh',
+            mode: 'default',
+            waitMs: 5000,
+          },
+        });
+        const failedText = extractMcpText(failedRes.content);
+        const failedSc = failedRes.structuredContent as Record<string, unknown>;
+        const failedTaskId = String(failedSc.taskId);
+        expect(failedSc.status).toBe('failed');
+        expect(failedText).toContain('Failed: read_image failed');
+        expect(failedText).not.toContain('Screenshots captured');
+        expect(typeof failedSc.resumeHint).toBe('string');
+        expect(hasMcpImage(failedRes.content)).toBe(false);
+        expect(failedSc.artifacts).toBeUndefined();
+        expect(
+          existsSync(path.join(harness.dataDir, 'tasks', 'artifacts', failedTaskId)),
+        ).toBe(false);
+
+        const statusRes = await harness.client.callTool({
+          name: 'manage_task',
+          arguments: { action: 'status', taskId: failedTaskId },
+        });
+        expect(hasMcpImage(statusRes.content)).toBe(false);
+        expect(extractMcpText(statusRes.content)).not.toContain('Screenshots captured');
+
+        const waitRes = await harness.client.callTool({
+          name: 'wait_task',
+          arguments: { taskId: completedTaskId },
+        });
+        expect(hasMcpImage(waitRes.content)).toBe(false);
+      } finally {
+        await harness.client.close();
+        await harness.server.close();
+        harness.taskManager.dispose();
+      }
+    });
+
+    it('never auto-inlines legacy read_image artifacts unless includeImages is explicitly true', async () => {
+      const harness = await createImageHarness({ toolProfile: 'full' });
+      const legacyManager = new TaskManager(harness.configStore, harness.registry);
+      let legacyServer: ReturnType<typeof createCommanderMcpServer> | undefined;
+      let legacyClient: Client | undefined;
+      try {
+        const dispatchRes = await harness.client.callTool({
+          name: 'dispatch_task',
+          arguments: {
+            prompt: 'READ_IMAGE legacy seed',
+            cwd: harness.workspaceDir,
+            agentId: 'dsh',
+            mode: 'computer-use',
+            waitMs: 5000,
+          },
+        });
+        const dispatchSc = dispatchRes.structuredContent as {
+          taskId: string;
+          artifacts?: Array<{ artifactId: string; toolName?: string; filePath: string }>;
+        };
+        const taskId = dispatchSc.taskId;
+        // Even in computer-use mode a local read_image tool result is persisted but not auto-inlined.
+        expect(dispatchSc.artifacts).toHaveLength(1);
+        expect(dispatchSc.artifacts?.[0]?.toolName).toBe('read_image');
+        expect(hasMcpImage(dispatchRes.content)).toBe(false);
+        expect(extractMcpText(dispatchRes.content)).not.toContain('Screenshots captured');
+
+        // Rewrite the persisted detail as a legacy default-mode task that still owns the read_image artifact.
+        const detail = await harness.taskManager.taskStore.loadTaskDetail(taskId);
+        expect(detail?.artifacts).toHaveLength(1);
+        delete detail!.mode;
+        await harness.taskManager.taskStore.writeTaskDetail(detail!);
+        harness.taskManager.dispose();
+
+        await legacyManager.load();
+        legacyServer = createCommanderMcpServer({
+          configStore: harness.configStore,
+          registry: harness.registry,
+          taskManager: legacyManager,
+          hostPlatform: 'antigravity',
+          enableWebPanel: false,
+        });
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        legacyClient = new Client({ name: 'legacy-image-client', version: '1.0.0' });
+        await Promise.all([
+          legacyServer.connect(serverTransport),
+          legacyClient.connect(clientTransport),
+        ]);
+
+        // get_task_status always uses auto-inline-only mode.
+        const statusRes = await legacyClient.callTool({
+          name: 'get_task_status',
+          arguments: { taskId },
+        });
+        expect(hasMcpImage(statusRes.content)).toBe(false);
+        expect(extractMcpText(statusRes.content)).not.toContain('Screenshots captured');
+        expect((statusRes.structuredContent as Record<string, unknown>).artifacts).toBeDefined();
+
+        // wait_task with omitted includeImages also skips the local read_image artifact.
+        const waitDefaultRes = await legacyClient.callTool({
+          name: 'wait_task',
+          arguments: { taskId },
+        });
+        expect(hasMcpImage(waitDefaultRes.content)).toBe(false);
+        expect(extractMcpText(waitDefaultRes.content)).not.toContain('Screenshots captured');
+
+        // Explicit includeImages=true opts in to the latest saved image artifact.
+        const waitExplicitRes = await legacyClient.callTool({
+          name: 'wait_task',
+          arguments: { taskId, includeImages: true },
+        });
+        const explicitImage = (
+          waitExplicitRes.content as Array<{ type: string; data?: string; mimeType?: string }>
+        ).find((block) => block.type === 'image');
+        expect(explicitImage).toEqual({
+          type: 'image',
+          data: TINY_PNG_BASE64,
+          mimeType: 'image/png',
+        });
+
+        // Explicit includeImages=false suppresses images entirely.
+        const waitFalseRes = await legacyClient.callTool({
+          name: 'wait_task',
+          arguments: { taskId, includeImages: false },
+        });
+        expect(hasMcpImage(waitFalseRes.content)).toBe(false);
+      } finally {
+        if (legacyClient) await legacyClient.close().catch(() => undefined);
+        if (legacyServer) await legacyServer.close().catch(() => undefined);
+        legacyManager.dispose();
+        await harness.client.close().catch(() => undefined);
+        await harness.server.close().catch(() => undefined);
+      }
+    });
+
+    it('still persists and auto-inlines CUA screenshot tool results in mode="default"', async () => {
+      const harness = await createImageHarness();
+      try {
+        const res = await harness.client.callTool({
+          name: 'dispatch_task',
+          arguments: {
+            prompt: 'CUA_SCREENSHOT capture',
+            cwd: harness.workspaceDir,
+            agentId: 'dsh',
+            mode: 'default',
+            waitMs: 5000,
+          },
+        });
+        const sc = res.structuredContent as { artifacts?: Array<{ toolName?: string }> };
+        expect(sc.artifacts).toHaveLength(1);
+        expect(sc.artifacts?.[0]?.toolName).toBe('cua_run_code');
+        expect(extractMcpText(res.content)).toContain('Screenshots captured (1)');
+        expect(hasMcpImage(res.content)).toBe(true);
+      } finally {
+        await harness.client.close();
+        await harness.server.close();
+        harness.taskManager.dispose();
+      }
+    });
+
+    it('includes the Screenshots captured line and inline image for failed computer-use tasks', async () => {
+      const harness = await createImageHarness();
+      try {
+        const res = await harness.client.callTool({
+          name: 'dispatch_task',
+          arguments: {
+            prompt: 'CUA_SCREENSHOT FAIL_AFTER_IMAGE',
+            cwd: harness.workspaceDir,
+            agentId: 'dsh',
+            mode: 'computer-use',
+            waitMs: 5000,
+          },
+        });
+        const text = extractMcpText(res.content);
+        const sc = res.structuredContent as {
+          status: string;
+          taskId: string;
+          artifacts?: Array<{ toolName?: string }>;
+        };
+        expect(sc.status).toBe('failed');
+        expect(sc.artifacts).toHaveLength(1);
+        expect(sc.artifacts?.[0]?.toolName).toBe('cua_run_code');
+        expect(text).toContain('Failed: cua_run_code failed');
+        expect(text).toContain('Screenshots captured (1)');
+        expect(hasMcpImage(res.content)).toBe(true);
+
+        const statusRes = await harness.client.callTool({
+          name: 'manage_task',
+          arguments: { action: 'status', taskId: sc.taskId },
+        });
+        expect(extractMcpText(statusRes.content)).toContain('Screenshots captured (1)');
+        expect(hasMcpImage(statusRes.content)).toBe(true);
+      } finally {
+        await harness.client.close();
+        await harness.server.close();
+        harness.taskManager.dispose();
       }
     });
   });

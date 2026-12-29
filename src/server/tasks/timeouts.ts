@@ -1,6 +1,8 @@
 import type { SchedulingSettings, TaskMode } from '../../shared/types.js';
 
 export const COMPUTER_USE_MIN_IDLE_TIMEOUT_MS = 180_000;
+export const HIGH_REASONING_MIN_TASK_TIMEOUT_MS = 1_200_000;
+export const HIGH_REASONING_MIN_IDLE_TIMEOUT_MS = 180_000;
 
 export interface EffectiveTimeouts {
   /** Resolved wall-clock task timeout in ms (>0), or undefined when unlimited. */
@@ -14,9 +16,15 @@ export interface EffectiveTimeouts {
 export interface ResolveTaskTimeoutsInput {
   agentId: string;
   mode?: TaskMode;
+  reasoningEffort?: string;
   requestedTimeoutMs?: number;
   requestedIdleTimeoutMs?: number;
   scheduling?: SchedulingSettings;
+}
+
+function isHighReasoningEffort(reasoningEffort?: string): boolean {
+  const normalized = reasoningEffort?.trim().toLowerCase();
+  return normalized === 'max' || normalized === 'xhigh';
 }
 
 function normalizePositiveMs(value: number | undefined): number | undefined {
@@ -55,6 +63,7 @@ export function resolveEffectiveTaskTimeouts(
 
   const requestedTotal = normalizeNonNegativeMs(input.requestedTimeoutMs);
   const defaultTotal = normalizePositiveMs(scheduling?.defaultTaskTimeoutMs);
+  const highReasoning = isHighReasoningEffort(input.reasoningEffort);
 
   let timeoutMs: number | undefined;
   let clampedByMax = false;
@@ -72,11 +81,14 @@ export function resolveEffectiveTaskTimeouts(
       timeoutMs = requestedTotal;
     }
   } else if (defaultTotal !== undefined) {
-    if (maxCap !== undefined && defaultTotal > maxCap) {
+    const effectiveDefaultTotal = highReasoning
+      ? Math.max(defaultTotal * 2, HIGH_REASONING_MIN_TASK_TIMEOUT_MS)
+      : defaultTotal;
+    if (maxCap !== undefined && effectiveDefaultTotal > maxCap) {
       timeoutMs = maxCap;
       clampedByMax = true;
     } else {
-      timeoutMs = defaultTotal;
+      timeoutMs = effectiveDefaultTotal;
     }
   } else if (maxCap !== undefined) {
     timeoutMs = maxCap;
@@ -104,6 +116,14 @@ export function resolveEffectiveTaskTimeouts(
     idleTimeoutMs < COMPUTER_USE_MIN_IDLE_TIMEOUT_MS
   ) {
     idleTimeoutMs = COMPUTER_USE_MIN_IDLE_TIMEOUT_MS;
+  }
+  if (
+    highReasoning &&
+    requestedIdle === undefined &&
+    idleTimeoutMs !== undefined &&
+    idleTimeoutMs < HIGH_REASONING_MIN_IDLE_TIMEOUT_MS
+  ) {
+    idleTimeoutMs = HIGH_REASONING_MIN_IDLE_TIMEOUT_MS;
   }
   if (idleTimeoutMs !== undefined && timeoutMs !== undefined && idleTimeoutMs > timeoutMs) {
     idleTimeoutMs = timeoutMs;

@@ -1,4 +1,8 @@
+import { existsSync, realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   agent as createAcpAgentApp,
   methods,
@@ -6,8 +10,10 @@ import {
   RequestError,
   type NewSessionResponse,
   type SessionConfigOption,
+  type SessionModeState,
 } from '@agentclientprotocol/sdk';
-import { describe, expect, it } from 'vitest';
+import yaml from 'js-yaml';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   AcpAdapter,
   PROBE_CACHE_TIMEOUT_TTL_MS,
@@ -15,6 +21,21 @@ import {
 import { AcpClientManager } from '../src/server/adapters/acp-client.js';
 import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type { AgentConfig, UsageInfo } from '../src/shared/types.js';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
 
 function createMockDshLikeAgent() {
   const closedSessions: string[] = [];
@@ -330,6 +351,214 @@ function createMockUsageAgent(options: {
   return app;
 }
 
+function createMockProtocolSyncAgent(options: {
+  advertiseAdditionalDirectories: boolean;
+  rejectAdditionalDirectories?: boolean;
+  resumeSupported?: boolean;
+  loadSupported?: boolean;
+  configOptions?: SessionConfigOption[];
+  modes?: SessionModeState;
+  failModeCalls?: boolean;
+}) {
+  const newSessionParams: Array<Record<string, unknown>> = [];
+  const resumeParams: Array<Record<string, unknown>> = [];
+  const loadParams: Array<Record<string, unknown>> = [];
+  const setModeCalls: Array<{ sessionId: string; modeId: string }> = [];
+  const setConfigCalls: Array<{ sessionId: string; configId: string; value: unknown }> = [];
+  let counter = 0;
+  let clientCtx:
+    | Parameters<Parameters<ReturnType<typeof createAcpAgentApp>['onConnect']>[0]>[0]['client']
+    | undefined;
+
+  const rejectIfUnsupported = (params: { additionalDirectories?: string[] }) => {
+    if (
+      options.rejectAdditionalDirectories &&
+      Array.isArray(params.additionalDirectories) &&
+      params.additionalDirectories.length > 0
+    ) {
+      throw RequestError.invalidParams('additionalDirectories is not supported');
+    }
+  };
+
+  const app = createAcpAgentApp({ name: 'mock-protocol-sync' })
+    .onConnect((conn) => {
+      clientCtx = conn.client;
+    })
+    .onRequest(methods.agent.initialize, async () => ({
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: 'mock-protocol-sync', version: '0.4.0' },
+      agentCapabilities: {
+        ...(options.loadSupported ? { loadSession: true } : {}),
+        sessionCapabilities: {
+          close: {},
+          ...(options.resumeSupported !== false ? { resume: {} } : {}),
+          ...(options.advertiseAdditionalDirectories ? { additionalDirectories: {} } : {}),
+        },
+      },
+      authMethods: [],
+    }))
+    .onRequest(methods.agent.session.new, async ({ params }) => {
+      newSessionParams.push(params as unknown as Record<string, unknown>);
+      rejectIfUnsupported(params);
+      counter += 1;
+      return {
+        sessionId: `ses_sync_${counter}`,
+        configOptions: options.configOptions ?? [],
+        ...(options.modes ? { modes: options.modes } : {}),
+      };
+    })
+    .onRequest(methods.agent.session.resume, async ({ params }) => {
+      resumeParams.push(params as unknown as Record<string, unknown>);
+      rejectIfUnsupported(params);
+      return {
+        configOptions: options.configOptions ?? [],
+        ...(options.modes ? { modes: options.modes } : {}),
+      };
+    })
+    .onRequest(methods.agent.session.load, async ({ params }) => {
+      loadParams.push(params as unknown as Record<string, unknown>);
+      rejectIfUnsupported(params);
+      return {
+        configOptions: options.configOptions ?? [],
+        ...(options.modes ? { modes: options.modes } : {}),
+      };
+    })
+    .onRequest(methods.agent.session.setMode, async ({ params }) => {
+      setModeCalls.push(params);
+      if (options.failModeCalls) {
+        throw new Error('session/set_mode is not supported by this mock');
+      }
+      return {};
+    })
+    .onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+      const value = 'value' in params ? params.value : undefined;
+      setConfigCalls.push({
+        sessionId: params.sessionId,
+        configId: params.configId,
+        value,
+      });
+      if (options.failModeCalls) {
+        throw new Error('session/set_config_option is not supported by this mock');
+      }
+      return { configOptions: options.configOptions ?? [] };
+    })
+    .onRequest(methods.agent.session.close, async () => ({}))
+    .onRequest(methods.agent.session.prompt, async ({ params }) => {
+      await clientCtx?.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'sync ok' },
+        },
+      });
+      return { stopReason: 'end_turn' as const };
+    });
+
+  return {
+    app,
+    newSessionParams,
+    resumeParams,
+    loadParams,
+    setModeCalls,
+    setConfigCalls,
+  };
+}
+
+const SANDBOX_CONFIG_OPTIONS: SessionConfigOption[] = [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: 'flash',
+    options: [
+      { value: 'flash', name: 'Flash' },
+      { value: 'pro', name: 'Pro' },
+    ],
+  },
+  {
+    id: 'reasoning_effort',
+    name: 'Reasoning effort',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: 'medium',
+    options: [
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+    ],
+  },
+  {
+    id: 'sandbox_mode',
+    name: 'Sandbox mode',
+    category: 'mode',
+    type: 'select',
+    currentValue: 'read-only',
+    options: [
+      { value: 'read-only', name: 'Read only' },
+      { value: 'workspace-write', name: 'Workspace write' },
+      { value: 'danger-full-access', name: 'Danger full access' },
+    ],
+  },
+];
+
+const PERMISSION_MODES: SessionModeState = {
+  currentModeId: 'read-only',
+  availableModes: [
+    { id: 'read-only', name: 'Read only' },
+    { id: 'workspace-write', name: 'Workspace write' },
+    { id: 'danger-full-access', name: 'Full access' },
+  ],
+};
+
+function buildFakeDshScript(): string {
+  const sdkUrl = pathToFileURL(
+    path.resolve('node_modules/@agentclientprotocol/sdk/dist/acp.js'),
+  ).href;
+  return `import { Writable, Readable } from 'node:stream';
+import fs from 'node:fs';
+import { agent as createAcpAgentApp, methods, ndJsonStream, PROTOCOL_VERSION } from ${JSON.stringify(sdkUrl)};
+
+const launch = {
+  pid: process.pid,
+  mode: process.env.DSH_PERMISSION_MODE ?? null,
+  argv: process.argv.slice(2),
+};
+if (process.env.FAKE_DSH_LOG) {
+  fs.appendFileSync(process.env.FAKE_DSH_LOG, JSON.stringify(launch) + '\\n');
+}
+
+let counter = 0;
+const app = createAcpAgentApp({ name: 'fake-dsh-acp' })
+  .onRequest(methods.agent.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentInfo: { name: 'fake-dsh', version: '0.4.0-test' },
+    agentCapabilities: {
+      promptCapabilities: { image: false, audio: false, embeddedContext: false },
+      sessionCapabilities: { close: {}, resume: {} },
+    },
+    authMethods: [],
+  }))
+  .onRequest(methods.agent.session.new, async () => ({
+    sessionId: 'ses_fake_' + (++counter),
+    configOptions: [],
+  }))
+  .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
+    await client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: JSON.stringify(launch) },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  })
+  .onRequest(methods.agent.session.close, async () => ({}));
+
+const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
+app.connect(stream);
+`;
+}
+
 const MOCK_CFG: AgentConfig = {
   id: 'dsh',
   name: 'Mock DSH',
@@ -351,6 +580,317 @@ const QODER_CFG: AgentConfig = {
 };
 
 describe('AcpAdapter', () => {
+  it('passes additionalDirectories only when advertised and syncs permission via config option and session mode', async () => {
+    const advertised = createMockProtocolSyncAgent({
+      advertiseAdditionalDirectories: true,
+      configOptions: SANDBOX_CONFIG_OPTIONS,
+      modes: PERMISSION_MODES,
+    });
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: advertised.app }));
+    const extraDir = path.resolve('.');
+
+    const writeRes = await adapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'sync workspace-write',
+        permission: 'workspace-write',
+        additionalDirectories: [extraDir],
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(advertised.newSessionParams[0]?.additionalDirectories).toEqual([extraDir]);
+    expect(advertised.setConfigCalls).toEqual([
+      {
+        sessionId: writeRes.sessionId,
+        configId: 'sandbox_mode',
+        value: 'workspace-write',
+      },
+    ]);
+    expect(advertised.setModeCalls).toEqual([
+      { sessionId: writeRes.sessionId, modeId: 'workspace-write' },
+    ]);
+    expect(writeRes.outputText).toBe('sync ok');
+
+    const fullRes = await adapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'sync full-access',
+        permission: 'full-access',
+        additionalDirectories: [extraDir],
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(advertised.newSessionParams[1]?.additionalDirectories).toEqual([extraDir]);
+    expect(advertised.setConfigCalls[1]).toEqual({
+      sessionId: fullRes.sessionId,
+      configId: 'sandbox_mode',
+      value: 'danger-full-access',
+    });
+    expect(advertised.setModeCalls[1]).toEqual({
+      sessionId: fullRes.sessionId,
+      modeId: 'danger-full-access',
+    });
+
+    // read-only matches the current option/mode value and does not make redundant calls.
+    await adapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'sync read-only',
+        permission: 'read-only',
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(advertised.setConfigCalls).toHaveLength(2);
+    expect(advertised.setModeCalls).toHaveLength(2);
+
+    await adapter.dispose();
+  });
+
+  it('omits additionalDirectories on session/new when agent does not advertise support (DSH 0.4.0 behavior)', async () => {
+    const mock = createMockProtocolSyncAgent({
+      advertiseAdditionalDirectories: false,
+      rejectAdditionalDirectories: true,
+    });
+    const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));
+    const res = await adapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'no additional directories',
+        permission: 'read-only',
+        additionalDirectories: [path.resolve('.')],
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(res.sessionId).toBeTruthy();
+    expect(mock.newSessionParams[0]).not.toHaveProperty('additionalDirectories');
+    expect(mock.setConfigCalls).toEqual([]);
+    expect(mock.setModeCalls).toEqual([]);
+    await adapter.dispose();
+  });
+
+  it('passes additionalDirectories on session/resume and session/load only when advertised and ignores mode sync failures', async () => {
+    const extraDir = path.resolve('.');
+    const resumeMock = createMockProtocolSyncAgent({
+      advertiseAdditionalDirectories: true,
+      configOptions: SANDBOX_CONFIG_OPTIONS,
+      modes: PERMISSION_MODES,
+      failModeCalls: true,
+    });
+    const resumeAdapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: resumeMock.app }));
+    const resumed = await resumeAdapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'resume with dirs',
+        sessionId: 'ses_existing_1',
+        permission: 'workspace-write',
+        additionalDirectories: [extraDir],
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(resumed.sessionId).toBe('ses_existing_1');
+    expect(resumed.outputText).toBe('sync ok');
+    expect(resumeMock.resumeParams[0]?.additionalDirectories).toEqual([extraDir]);
+    expect(resumeMock.setConfigCalls).toHaveLength(1);
+    expect(resumeMock.setModeCalls).toHaveLength(1);
+    await resumeAdapter.dispose();
+
+    const loadMock = createMockProtocolSyncAgent({
+      advertiseAdditionalDirectories: true,
+      resumeSupported: false,
+      loadSupported: true,
+    });
+    const loadAdapter = new AcpAdapter(
+      { id: 'copilot-acp', name: 'Load Agent', protocol: 'acp', command: 'copilot', args: ['--acp'], enabled: true },
+      async () => ({ agentApp: loadMock.app }),
+    );
+    const loaded = await loadAdapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'load with dirs',
+        sessionId: 'ses_existing_2',
+        permission: 'read-only',
+        additionalDirectories: [extraDir],
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(loaded.sessionId).toBe('ses_existing_2');
+    expect(loadMock.loadParams[0]?.additionalDirectories).toEqual([extraDir]);
+    await loadAdapter.dispose();
+
+    const noAdvertiseMock = createMockProtocolSyncAgent({
+      advertiseAdditionalDirectories: false,
+      rejectAdditionalDirectories: true,
+    });
+    const noAdvertiseAdapter = new AcpAdapter(
+      MOCK_CFG,
+      async () => ({ agentApp: noAdvertiseMock.app }),
+    );
+    await noAdvertiseAdapter.runTurn(
+      {
+        cwd: path.resolve('.'),
+        prompt: 'resume without advertised dirs',
+        sessionId: 'ses_existing_3',
+        additionalDirectories: [extraDir],
+      },
+      { onPermissionRequest: async () => 'allow' },
+    );
+    expect(noAdvertiseMock.resumeParams[0]).not.toHaveProperty('additionalDirectories');
+    await noAdvertiseAdapter.dispose();
+  });
+
+  it('isolates real DSH profile clients by sandbox mode and attaches a sandbox-policy --patch overlay', async () => {
+    const root = await makeTempDir('ac-dsh-pool-');
+    const dataDir = path.join(root, 'data');
+    const workspaceDir = path.join(root, 'workspace');
+    const extraDir = path.join(root, 'extra');
+    await mkdir(workspaceDir, { recursive: true });
+    await mkdir(extraDir, { recursive: true });
+    const userPatchPath = path.join(root, 'user.patch.yml');
+    await writeFile(userPatchPath, '[]\n', 'utf8');
+    const scriptPath = path.join(root, 'fake-dsh.mjs');
+    await writeFile(scriptPath, buildFakeDshScript(), 'utf8');
+    const logPath = path.join(root, 'launch.log');
+    const cfg: AgentConfig = {
+      id: 'dsh',
+      name: 'Fake DSH',
+      protocol: 'acp',
+      command: scriptPath,
+      args: ['--patch', userPatchPath],
+      enabled: true,
+      builtin: true,
+      env: { FAKE_DSH_LOG: logPath },
+    };
+    const adapter = new AcpAdapter(cfg, undefined, dataDir);
+    try {
+      const fullRes = await adapter.runTurn(
+        {
+          cwd: workspaceDir,
+          prompt: 'full access turn',
+          permission: 'full-access',
+          additionalDirectories: [extraDir],
+        },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      const fullLaunch = JSON.parse(fullRes.outputText.trim()) as {
+        pid: number;
+        mode: string;
+        argv: string[];
+      };
+      expect(fullLaunch.mode).toBe('danger-full-access');
+      // Full-access must not attach a sandbox overlay patch.
+      expect(fullLaunch.argv.some((arg) => arg.includes('dsh-sandbox-overlay-'))).toBe(false);
+
+      const writeRes = await adapter.runTurn(
+        {
+          cwd: workspaceDir,
+          prompt: 'workspace write turn',
+          permission: 'workspace-write',
+          additionalDirectories: [extraDir],
+        },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      const writeLaunch = JSON.parse(writeRes.outputText.trim()) as {
+        pid: number;
+        mode: string;
+        argv: string[];
+      };
+      expect(writeLaunch.mode).toBe('workspace-write');
+      // A danger-full-access process must never be reused for workspace-write.
+      expect(writeLaunch.pid).not.toBe(fullLaunch.pid);
+      const patchArgs: string[] = [];
+      for (let i = 0; i < writeLaunch.argv.length; i += 1) {
+        if (writeLaunch.argv[i] === '--patch' && writeLaunch.argv[i + 1]) {
+          patchArgs.push(writeLaunch.argv[i + 1]!);
+        }
+      }
+      expect(patchArgs).toContain(userPatchPath);
+      expect(patchArgs).toHaveLength(2);
+      const overlayPath = patchArgs.find((p) => path.basename(p).startsWith('dsh-sandbox-overlay-'));
+      expect(overlayPath).toBeTruthy();
+      expect(existsSync(overlayPath!)).toBe(true);
+      const overlay = yaml.load(await readFile(overlayPath!, 'utf8')) as Array<{
+        id: string;
+        name: string;
+        config: {
+          mode: string;
+          workspaceRoot: string;
+          additionalWritableRoots: string[];
+        };
+      }>;
+      expect(overlay).toEqual([
+        {
+          id: 'sandbox-policy',
+          name: '@deepseek-ai/dsh-sandbox-policy',
+          config: {
+            mode: 'workspace-write',
+            workspaceRoot: path.resolve(workspaceDir),
+            additionalWritableRoots: [realpathSync.native(extraDir)],
+          },
+        },
+      ]);
+
+      // Same profile reuses the same pooled process.
+      const writeAgainRes = await adapter.runTurn(
+        {
+          cwd: workspaceDir,
+          prompt: 'workspace write turn 2',
+          permission: 'workspace-write',
+          additionalDirectories: [extraDir],
+        },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      const writeAgainLaunch = JSON.parse(writeAgainRes.outputText.trim()) as { pid: number };
+      expect(writeAgainLaunch.pid).toBe(writeLaunch.pid);
+
+      // read-only gets a distinct process with read-only sandbox env.
+      const readRes = await adapter.runTurn(
+        {
+          cwd: workspaceDir,
+          prompt: 'read only turn',
+          permission: 'read-only',
+        },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      const readLaunch = JSON.parse(readRes.outputText.trim()) as { pid: number; mode: string };
+      expect(readLaunch.mode).toBe('read-only');
+      expect(readLaunch.pid).not.toBe(fullLaunch.pid);
+      expect(readLaunch.pid).not.toBe(writeLaunch.pid);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it('keeps explicit config.env.DSH_PERMISSION_MODE over the launch profile mode', async () => {
+    const root = await makeTempDir('ac-dsh-env-');
+    const workspaceDir = path.join(root, 'workspace');
+    await mkdir(workspaceDir, { recursive: true });
+    const userPatchPath = path.join(root, 'user.patch.yml');
+    await writeFile(userPatchPath, '[]\n', 'utf8');
+    const scriptPath = path.join(root, 'fake-dsh.mjs');
+    await writeFile(scriptPath, buildFakeDshScript(), 'utf8');
+    const cfg: AgentConfig = {
+      id: 'dsh',
+      name: 'Fake DSH explicit env',
+      protocol: 'acp',
+      command: scriptPath,
+      args: ['--patch', userPatchPath],
+      enabled: true,
+      builtin: true,
+      env: { DSH_PERMISSION_MODE: 'read-only' },
+    };
+    const adapter = new AcpAdapter(cfg, undefined, path.join(root, 'data'));
+    try {
+      const res = await adapter.runTurn(
+        { cwd: workspaceDir, prompt: 'full access turn', permission: 'full-access' },
+        { onPermissionRequest: async () => 'allow' },
+      );
+      const launch = JSON.parse(res.outputText.trim()) as { mode: string };
+      expect(launch.mode).toBe('read-only');
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
   it('probes models and reasoning options, then closes probe session', async () => {
     const mock = createMockDshLikeAgent();
     const adapter = new AcpAdapter(MOCK_CFG, async () => ({ agentApp: mock.app }));
