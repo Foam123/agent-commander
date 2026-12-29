@@ -24,7 +24,7 @@ import {
   isDshAgentConfig,
   resolveDshTargetProfile,
 } from '../config/dsh-overlay.js';
-import { resolveSpawnSpec } from '../config/presets.js';
+import { prepareSpawnInvocation, resolveSpawnSpec } from '../config/presets.js';
 import type { AdapterImageArtifact, AdapterPermissionRequest } from './types.js';
 
 export interface SessionListener {
@@ -460,23 +460,24 @@ export class AcpClientManager {
       if (signal?.aborted) {
         throw createAbortError(abortMessage);
       }
-      const childEnv: NodeJS.ProcessEnv = {
-        ...process.env,
-        ...(this.config.env ?? {}),
-      };
       const explicitPermissionMode = this.config.env?.DSH_PERMISSION_MODE;
+      const permissionEnv: NodeJS.ProcessEnv = {};
       if (
         isDsh &&
         this.launchProfile?.dshPermissionMode &&
         (explicitPermissionMode === undefined || explicitPermissionMode === '')
       ) {
-        childEnv.DSH_PERMISSION_MODE = this.launchProfile.dshPermissionMode;
+        permissionEnv.DSH_PERMISSION_MODE = this.launchProfile.dshPermissionMode;
       }
-      const child = spawn(spec.executable, spec.args, {
+      const prepared = prepareSpawnInvocation(spec, {
+        env: { ...(this.config.env ?? {}), ...permissionEnv },
+      });
+      const child = spawn(prepared.executable, prepared.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
-        shell: false,
+        shell: prepared.shell,
         windowsHide: true,
-        env: childEnv,
+        env: prepared.env,
+        ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
       this.child = child;
 

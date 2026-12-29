@@ -1,4 +1,4 @@
-import { constants as fsConstants, existsSync } from 'node:fs';
+import { constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentConfig } from '../../shared/types.js';
@@ -952,12 +952,505 @@ export const BUILTIN_AGENT_PRESETS: AgentConfig[] = [
 export interface SpawnSpec {
   executable: string;
   args: string[];
+  env?: Record<string, string>;
   resolvedFrom?: string;
 }
 
 export interface CommandDetectionResult {
   installed: boolean;
   resolvedExecutable?: string;
+}
+
+export interface WindowsCmdShimParseOptions {
+  existsSync?: (path: string) => boolean;
+  isFile?: (path: string) => boolean;
+  nodeExecutable?: string;
+}
+
+export interface ParsedWindowsCmdShim {
+  kind: 'executable' | 'node-script';
+  executable: string;
+  prefixArgs: string[];
+  suffixArgs: string[];
+  env?: Record<string, string>;
+  scriptPath?: string;
+}
+
+export interface PrepareSpawnInvocationOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  comSpec?: string;
+}
+
+export interface PreparedSpawnInvocation {
+  executable: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  shell: false;
+  windowsVerbatimArguments?: boolean;
+}
+
+type CmdShimPathStyle = 'win32' | 'posix';
+
+const UNRESOLVED_BATCH_VAR_RE = /%[^%\r\n]+%/;
+const IGNORED_SHIM_ENV_KEYS = new Set(['dp0', '_prog', 'pathext', 'errorlevel', '_node']);
+const NODE_SCRIPT_EXT_RE = /\.(?:[cm]?js)$/i;
+const NODE_FLAGS_WITH_VALUE = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--env-file',
+  '--env-file-if-exists',
+  '--conditions',
+  '-C',
+  '--input-type',
+  '--inspect-port',
+  '--title',
+  '--watch-path',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--experimental-config-file',
+]);
+const CMD_FALLBACK_FORBIDDEN_CHAR_RE = /[\r\n\0]/;
+const CMD_FALLBACK_META_RE = /([()!%^&"`<>|])/g;
+
+function detectCmdShimPathStyle(dir: string): CmdShimPathStyle {
+  return /^[A-Za-z]:[\\/]/.test(dir) || dir.startsWith('\\\\') || dir.includes('\\')
+    ? 'win32'
+    : 'posix';
+}
+
+function cmdShimDirWithTrailingSeparator(dir: string, style: CmdShimPathStyle): string {
+  if (style === 'win32') {
+    const normalized = path.win32.normalize(dir);
+    return normalized.endsWith('\\') ? normalized : `${normalized}\\`;
+  }
+  const normalized = path.posix.normalize(dir.replace(/\\/g, '/'));
+  return normalized.endsWith('/') ? normalized : `${normalized}/`;
+}
+
+function isWindowsAbsolutePath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\');
+}
+
+function normalizeExpandedDp0Token(expanded: string, style: CmdShimPathStyle): string {
+  if (style === 'win32') {
+    const eqIndex = expanded.indexOf('=');
+    if (eqIndex >= 0) {
+      const prefix = expanded.slice(0, eqIndex + 1);
+      const value = expanded.slice(eqIndex + 1);
+      if (isWindowsAbsolutePath(value)) {
+        return `${prefix}${path.win32.normalize(value)}`;
+      }
+    }
+    if (isWindowsAbsolutePath(expanded)) {
+      return path.win32.normalize(expanded);
+    }
+    return expanded.replace(/\\{2,}/g, '\\');
+  }
+  const eqIndex = expanded.indexOf('=');
+  if (eqIndex >= 0) {
+    const prefix = expanded.slice(0, eqIndex + 1);
+    const value = expanded.slice(eqIndex + 1);
+    if (value.startsWith('/')) {
+      return `${prefix}${path.posix.normalize(value)}`;
+    }
+  }
+  if (expanded.startsWith('/')) {
+    return path.posix.normalize(expanded);
+  }
+  return expanded.replace(/\/{2,}/g, '/');
+}
+
+function expandCmdShimToken(raw: string, dp0: string, style: CmdShimPathStyle): string {
+  if (!/%~dp0|%dp0%/i.test(raw)) {
+    return raw;
+  }
+  let expanded = raw.replace(/%~dp0/gi, dp0).replace(/%dp0%/gi, dp0);
+  if (style === 'posix') {
+    expanded = expanded.replace(/\\/g, '/');
+  }
+  return normalizeExpandedDp0Token(expanded, style);
+}
+
+function resolveCmdShimPath(token: string, cmdDir: string, style: CmdShimPathStyle): string {
+  if (style === 'win32') {
+    return path.win32.resolve(cmdDir, token);
+  }
+  return path.posix.resolve(cmdDir, token.replace(/\\/g, '/'));
+}
+
+function splitCmdSegments(line: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if ((ch === '&' || ch === '|') && !inQuotes) {
+      segments.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  segments.push(current);
+  return segments;
+}
+
+function stripCmdPrefixes(segment: string): string {
+  let rest = segment.trim();
+  for (;;) {
+    const before = rest;
+    rest = rest.replace(/^@\s*/, '');
+    rest = rest.replace(/^call(?:\s+|$)/i, '');
+    if (rest === before) {
+      return rest.trim();
+    }
+  }
+}
+
+function tokenizeCmdShimLine(line: string): string[] | undefined {
+  const tokens: string[] = [];
+  let index = 0;
+  while (index < line.length) {
+    while (index < line.length && /\s/.test(line[index]!)) {
+      index += 1;
+    }
+    if (index >= line.length) {
+      break;
+    }
+    let token = '';
+    if (line[index] === '"') {
+      index += 1;
+      while (index < line.length && line[index] !== '"') {
+        token += line[index];
+        index += 1;
+      }
+      if (index >= line.length) {
+        return undefined;
+      }
+      index += 1;
+    } else {
+      while (index < line.length && !/\s/.test(line[index]!)) {
+        token += line[index];
+        index += 1;
+      }
+    }
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+function parseCmdShimSetCommand(
+  segment: string,
+  dp0: string,
+  style: CmdShimPathStyle,
+): { key: string; value: string } | undefined {
+  const trimmed = segment.trim();
+  if (!/^set(?=\s|$)/i.test(trimmed)) {
+    return undefined;
+  }
+  const rest = trimmed.slice(3).trimStart();
+  if (!rest || /^\/[a-z]/i.test(rest)) {
+    return undefined;
+  }
+  let assignment: string;
+  if (rest.startsWith('"')) {
+    const closing = rest.lastIndexOf('"');
+    if (closing <= 0) {
+      return undefined;
+    }
+    assignment = rest.slice(1, closing);
+  } else {
+    assignment = rest.trimEnd();
+  }
+  const eqIndex = assignment.indexOf('=');
+  if (eqIndex <= 0) {
+    return undefined;
+  }
+  const key = assignment.slice(0, eqIndex).trim();
+  if (!key || /[\s"%]/.test(key)) {
+    return undefined;
+  }
+  if (IGNORED_SHIM_ENV_KEYS.has(key.toLowerCase())) {
+    return undefined;
+  }
+  const expandedValue = expandCmdShimToken(assignment.slice(eqIndex + 1), dp0, style);
+  if (UNRESOLVED_BATCH_VAR_RE.test(expandedValue)) {
+    return undefined;
+  }
+  return { key, value: expandedValue };
+}
+
+interface CmdShimInvocationContext {
+  cmdDir: string;
+  dp0: string;
+  style: CmdShimPathStyle;
+  nodeExecutable: string;
+  fileExistsAsRegular: (filePath: string) => boolean;
+}
+
+function expandCmdShimArgs(
+  rawArgs: string[],
+  ctx: CmdShimInvocationContext,
+): string[] | undefined {
+  const expandedArgs: string[] = [];
+  for (const raw of rawArgs) {
+    const expanded = expandCmdShimToken(raw, ctx.dp0, ctx.style);
+    if (UNRESOLVED_BATCH_VAR_RE.test(expanded)) {
+      return undefined;
+    }
+    expandedArgs.push(expanded);
+  }
+  return expandedArgs;
+}
+
+function isGenericNodeShimCommand(rawExe: string): boolean {
+  const trimmed = rawExe.trim();
+  return /^%_prog%$/i.test(trimmed) || /^node(?:\.exe)?$/i.test(trimmed);
+}
+
+function parseNodeCmdShimInvocation(
+  rawExe: string,
+  expandedExe: string,
+  rawArgs: string[],
+  rawSuffix: string[],
+  ctx: CmdShimInvocationContext,
+): ParsedWindowsCmdShim | undefined {
+  if (
+    UNRESOLVED_BATCH_VAR_RE.test(expandedExe) &&
+    !/^%_prog%$/i.test(rawExe.trim())
+  ) {
+    return undefined;
+  }
+  const expandedArgs = expandCmdShimArgs(rawArgs, ctx);
+  const expandedSuffix = expandCmdShimArgs(rawSuffix, ctx);
+  if (!expandedArgs || !expandedSuffix) {
+    return undefined;
+  }
+
+  let scriptIndex = -1;
+  let skipNext = false;
+  for (let i = 0; i < expandedArgs.length; i += 1) {
+    const token = expandedArgs[i]!;
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      skipNext = NODE_FLAGS_WITH_VALUE.has(token);
+      continue;
+    }
+    if (NODE_SCRIPT_EXT_RE.test(token)) {
+      scriptIndex = i;
+      break;
+    }
+    return undefined;
+  }
+  if (scriptIndex < 0) {
+    return undefined;
+  }
+  const expandedScript = expandedArgs[scriptIndex]!;
+  const scriptPath = resolveCmdShimPath(expandedScript, ctx.cmdDir, ctx.style);
+  if (!NODE_SCRIPT_EXT_RE.test(scriptPath) || !ctx.fileExistsAsRegular(scriptPath)) {
+    return undefined;
+  }
+  return {
+    kind: 'node-script',
+    executable: ctx.nodeExecutable,
+    prefixArgs: [
+      ...expandedArgs.slice(0, scriptIndex),
+      scriptPath,
+      ...expandedArgs.slice(scriptIndex + 1),
+    ],
+    suffixArgs: expandedSuffix,
+    scriptPath,
+  };
+}
+
+function parseCmdShimInvocation(
+  segment: string,
+  ctx: CmdShimInvocationContext,
+): ParsedWindowsCmdShim | undefined {
+  const tokens = tokenizeCmdShimLine(segment);
+  if (!tokens || tokens.length === 0) {
+    return undefined;
+  }
+  const splatIndex = tokens.indexOf('%*');
+  if (splatIndex <= 0 || tokens.indexOf('%*', splatIndex + 1) !== -1) {
+    return undefined;
+  }
+  const rawExe = tokens[0]!;
+  const rawArgs = tokens.slice(1, splatIndex);
+  const rawSuffix = tokens.slice(splatIndex + 1);
+  const expandedExe = expandCmdShimToken(rawExe, ctx.dp0, ctx.style);
+
+  if (isGenericNodeShimCommand(rawExe)) {
+    return parseNodeCmdShimInvocation(rawExe, expandedExe, rawArgs, rawSuffix, ctx);
+  }
+  if (UNRESOLVED_BATCH_VAR_RE.test(expandedExe) || !/\.(?:exe|com)$/i.test(expandedExe)) {
+    return undefined;
+  }
+  const exePath = resolveCmdShimPath(expandedExe, ctx.cmdDir, ctx.style);
+  if (!/\.(?:exe|com)$/i.test(exePath) || !ctx.fileExistsAsRegular(exePath)) {
+    return undefined;
+  }
+  const prefixArgs = expandCmdShimArgs(rawArgs, ctx);
+  const suffixArgs = expandCmdShimArgs(rawSuffix, ctx);
+  if (!prefixArgs || !suffixArgs) {
+    return undefined;
+  }
+  return {
+    kind: 'executable',
+    executable: exePath,
+    prefixArgs,
+    suffixArgs,
+  };
+}
+
+function defaultIsRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function parseWindowsCmdShimContent(
+  content: string,
+  cmdDir: string,
+  options: WindowsCmdShimParseOptions = {},
+): ParsedWindowsCmdShim | undefined {
+  const style = detectCmdShimPathStyle(cmdDir);
+  const dp0 = cmdShimDirWithTrailingSeparator(cmdDir, style);
+  const checkExists = options.existsSync ?? existsSync;
+  const checkIsFile =
+    options.isFile ??
+    (options.existsSync ? () => true : defaultIsRegularFile);
+  const fileExistsAsRegular = (filePath: string): boolean =>
+    checkExists(filePath) && checkIsFile(filePath);
+  const ctx: CmdShimInvocationContext = {
+    cmdDir,
+    dp0,
+    style,
+    nodeExecutable: options.nodeExecutable ?? process.execPath,
+    fileExistsAsRegular,
+  };
+
+  const env: Record<string, string> = {};
+  for (const line of content.split(/\r\n|\n|\r/)) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || /^(?:rem\b|::)/i.test(trimmedLine)) {
+      continue;
+    }
+    for (const segment of splitCmdSegments(line)) {
+      const cleaned = stripCmdPrefixes(segment);
+      if (!cleaned) {
+        continue;
+      }
+      const envAssignment = parseCmdShimSetCommand(cleaned, dp0, style);
+      if (envAssignment) {
+        env[envAssignment.key] = envAssignment.value;
+        continue;
+      }
+      if (!cleaned.includes('%*')) {
+        continue;
+      }
+      const parsed = parseCmdShimInvocation(cleaned, ctx);
+      if (parsed) {
+        return {
+          ...parsed,
+          ...(Object.keys(env).length > 0 ? { env: { ...env } } : {}),
+        };
+      }
+    }
+  }
+  return undefined;
+}
+
+function dirnameForCmdShimPath(cmdPath: string): string {
+  if (/^[A-Za-z]:[\\/]/.test(cmdPath) || cmdPath.includes('\\')) {
+    return path.win32.dirname(cmdPath);
+  }
+  return path.dirname(cmdPath);
+}
+
+export async function resolveWindowsCmdShim(
+  cmdPath: string,
+): Promise<ParsedWindowsCmdShim | undefined> {
+  if (!/\.(?:cmd|bat)$/i.test(cmdPath)) {
+    return undefined;
+  }
+  try {
+    const content = await readFile(cmdPath, 'utf8');
+    return parseWindowsCmdShimContent(content, dirnameForCmdShimPath(cmdPath));
+  } catch {
+    return undefined;
+  }
+}
+
+function assertCmdFallbackTokenSafe(token: string): void {
+  if (CMD_FALLBACK_FORBIDDEN_CHAR_RE.test(token)) {
+    throw new Error(
+      'Refusing to spawn Windows .cmd/.bat fallback with raw CR/LF/NUL characters in command line.',
+    );
+  }
+}
+
+function quoteCmdFallbackExecutable(token: string): string {
+  assertCmdFallbackTokenSafe(token);
+  return `"${token}"`;
+}
+
+function quoteCmdFallbackArgument(arg: string): string {
+  assertCmdFallbackTokenSafe(arg);
+  // C-runtime backslash/quote escaping, then double caret-escape cmd.exe
+  // metacharacters because batch files parse %* a second time.
+  let quoted = arg
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1');
+  quoted = `"${quoted}"`;
+  quoted = quoted.replace(CMD_FALLBACK_META_RE, '^$1');
+  return quoted.replace(CMD_FALLBACK_META_RE, '^$1');
+}
+
+export function prepareSpawnInvocation(
+  spec: SpawnSpec,
+  options: PrepareSpawnInvocationOptions = {},
+): PreparedSpawnInvocation {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(spec.env ?? {}),
+    ...(options.env ?? {}),
+  };
+  const platform = options.platform ?? process.platform;
+  if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.executable)) {
+    const comSpec = options.comSpec || process.env.ComSpec || process.env.COMSPEC || 'cmd.exe';
+    const commandLine = [
+      quoteCmdFallbackExecutable(spec.executable),
+      ...spec.args.map((arg) => quoteCmdFallbackArgument(arg)),
+    ].join(' ');
+    return {
+      executable: comSpec,
+      args: ['/d', '/s', '/c', `"${commandLine}"`],
+      env,
+      shell: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+  return {
+    executable: spec.executable,
+    args: [...spec.args],
+    env,
+    shell: false,
+  };
 }
 
 async function isFileExecutable(filePath: string): Promise<boolean> {
@@ -1031,25 +1524,19 @@ export async function findExecutableOnPath(command: string): Promise<string | un
  * processes run without cmd.exe shell framing or orphan process leaks.
  */
 export async function resolveNpmCmdShim(cmdPath: string): Promise<string | undefined> {
-  if (process.platform !== 'win32' || !cmdPath.toLowerCase().endsWith('.cmd')) {
-    return undefined;
+  const parsed = await resolveWindowsCmdShim(cmdPath);
+  return parsed?.kind === 'node-script' ? parsed.scriptPath : undefined;
+}
+
+async function resolveDetectedCommandExecutable(found: string): Promise<string> {
+  const parsed = await resolveWindowsCmdShim(found);
+  if (!parsed) {
+    return found;
   }
-  try {
-    const content = await readFile(cmdPath, 'utf8');
-    const dp0 = path.dirname(cmdPath);
-    // Standard npm cmd shim invokes: "%_prog%"  "%dp0%\node_modules\...\bin.js" %*
-    const match = content.match(/"%dp0%\\([^"]+\.(?:[cm]?js))"/i);
-    if (!match || !match[1]) {
-      return undefined;
-    }
-    const target = path.resolve(dp0, match[1]);
-    if (existsSync(target)) {
-      return target;
-    }
-    return undefined;
-  } catch {
-    return undefined;
+  if (parsed.kind === 'node-script' && parsed.scriptPath) {
+    return parsed.scriptPath;
   }
+  return parsed.executable;
 }
 
 async function resolveFallbackExecutable(
@@ -1091,10 +1578,9 @@ export async function detectCommand(
 ): Promise<CommandDetectionResult> {
   const found = await findExecutableOnPath(command);
   if (found) {
-    const shimEntry = await resolveNpmCmdShim(found);
     return {
       installed: true,
-      resolvedExecutable: shimEntry ?? found,
+      resolvedExecutable: await resolveDetectedCommandExecutable(found),
     };
   }
 
@@ -1110,10 +1596,9 @@ export async function detectCommand(
 
   const fallback = await resolveFallbackExecutable(command, fallbackCommands);
   if (fallback) {
-    const shimEntry = await resolveNpmCmdShim(fallback);
     return {
       installed: true,
-      resolvedExecutable: shimEntry ?? fallback,
+      resolvedExecutable: await resolveDetectedCommandExecutable(fallback),
     };
   }
 
@@ -1154,11 +1639,12 @@ export async function resolveSpawnSpec(
       }`,
     );
   }
-  const shimEntry = await resolveNpmCmdShim(resolved);
-  if (shimEntry) {
+  const parsedShim = await resolveWindowsCmdShim(resolved);
+  if (parsedShim) {
     return {
-      executable: process.execPath,
-      args: [shimEntry, ...args],
+      executable: parsedShim.executable,
+      args: [...parsedShim.prefixArgs, ...args, ...parsedShim.suffixArgs],
+      ...(parsedShim.env ? { env: { ...parsedShim.env } } : {}),
       resolvedFrom: resolved,
     };
   }

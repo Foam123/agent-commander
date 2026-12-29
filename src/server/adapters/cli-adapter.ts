@@ -9,7 +9,11 @@ import type {
   CostInfo,
   UsageInfo,
 } from '../../shared/types.js';
-import { detectCommand, resolveSpawnSpec } from '../config/presets.js';
+import {
+  detectCommand,
+  prepareSpawnInvocation,
+  resolveSpawnSpec,
+} from '../config/presets.js';
 import type {
   AdapterProbeResult,
   AdapterTurnCallbacks,
@@ -1207,15 +1211,14 @@ export class CliAdapter implements ExternalAgentAdapter {
 
     callbacks.onSessionCreated?.(sessionId);
 
-    const child = spawn(spec.executable, spec.args, {
+    const prepared = prepareSpawnInvocation(spec, { env: this.config.env });
+    const child = spawn(prepared.executable, prepared.args, {
       cwd: absCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
+      shell: prepared.shell,
       windowsHide: true,
-      env: {
-        ...process.env,
-        ...(this.config.env ?? {}),
-      },
+      env: prepared.env,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
 
     this.activeProcesses.set(sessionId, child);
