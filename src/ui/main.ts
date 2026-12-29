@@ -18,6 +18,8 @@ import type {
   WorkflowMergeResult,
 } from '../shared/types.js';
 import {
+  buildAgentSavePayload,
+  buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
   isAttentionTask,
   isAttentionWorkflow,
@@ -1021,7 +1023,7 @@ function renderQuotaForm(item: AgentUsageSummary, state: DashboardState): string
         </div>
       </div>
       <div class="ac-control-group">
-        <button type="submit" class="ac-btn ac-btn--primary ac-btn--sm" ${busyAction ? 'disabled' : ''}>保存额度配置</button>
+        <button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-quota-form" ${busyAction ? 'disabled' : ''}>保存额度配置</button>
         <button type="button" class="ac-btn ac-btn--danger ac-btn--sm" data-action="delete-quota" data-id="${escapeHtml(item.agentId)}" ${busyAction ? 'disabled' : ''}>清除配置</button>
         <button type="button" class="ac-btn ac-btn--sm" data-action="cancel-quota-form" ${busyAction ? 'disabled' : ''}>取消</button>
       </div>
@@ -1641,6 +1643,89 @@ async function clearHistory(scope: 'all' | 'failed'): Promise<void> {
   });
 }
 
+const MANAGED_FORM_IDS = new Set(['agent-form', 'quota-form', 'scheduling-form']);
+const SUBMIT_ACTION_FORM_IDS: Record<string, string> = {
+  'submit-agent-form': 'agent-form',
+  'submit-quota-form': 'quota-form',
+  'submit-scheduling-form': 'scheduling-form',
+};
+const NON_SUBMITTING_INPUT_TYPES = new Set([
+  'button',
+  'submit',
+  'reset',
+  'checkbox',
+  'radio',
+  'file',
+]);
+
+function handleFormSubmit(form: HTMLFormElement): void {
+  if (busyAction) return;
+  const fd = new FormData(form);
+
+  if (form.id === 'quota-form') {
+    let payload: Record<string, unknown>;
+    try {
+      payload = buildQuotaUpdatePayload(fd);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err), true);
+      return;
+    }
+    const agentId = String(payload.agentId ?? '');
+    void runAction(async () => {
+      const sc = await callServer('app_save_agent_quota', { ...payload, ...usageQueryArgs() });
+      if (sc) {
+        editingQuotaAgentId = undefined;
+        await applyMutationState(sc);
+        setToast(`已保存 ${agentId} 的额度配置`);
+      }
+    });
+    return;
+  }
+
+  if (form.id === 'scheduling-form') {
+    let payload: Record<string, unknown>;
+    try {
+      payload = buildSchedulingUpdatePayload(fd);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : String(err), true);
+      return;
+    }
+    void runAction(async () => {
+      const sc = await callServer('app_update_scheduling', {
+        ...payload,
+        ...usageQueryArgs(),
+      });
+      if (sc) {
+        await applyMutationState(sc);
+        setToast('已保存调度并发与容错配置');
+      }
+    });
+    return;
+  }
+
+  if (form.id !== 'agent-form') return;
+
+  let payload: Record<string, unknown>;
+  try {
+    const id = String(fd.get('id') ?? '').trim();
+    const existing = currentState?.settings.agents.find((a) => a.id === id);
+    payload = buildAgentSavePayload(fd, existing);
+  } catch (err) {
+    setToast(err instanceof Error ? err.message : String(err), true);
+    return;
+  }
+  const agentId = String(payload.id ?? '');
+  void runAction(async () => {
+    const sc = await callServer('app_save_agent', { ...payload, ...usageQueryArgs() });
+    if (sc) {
+      showAgentForm = false;
+      editingAgentId = undefined;
+      applyPayload(sc);
+      setToast(`已保存 Agent: ${agentId}`);
+    }
+  });
+}
+
 document.addEventListener('click', (event) => {
   const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
   if (!target) {
@@ -1897,6 +1982,15 @@ document.addEventListener('click', (event) => {
         setToast(`已清除 ${id} 的额度配置`);
       }
     });
+    return;
+  }
+  const submitFormId = action ? SUBMIT_ACTION_FORM_IDS[action] : undefined;
+  if (submitFormId) {
+    if (busyAction) return;
+    const form =
+      target.closest<HTMLFormElement>('form') ??
+      (document.getElementById(submitFormId) as HTMLFormElement | null);
+    if (form) handleFormSubmit(form);
     return;
   }
   if (action === 'open-agent-form') {
@@ -2493,170 +2587,32 @@ document.addEventListener('change', (event) => {
   }
 });
 
+document.addEventListener('keydown', (event) => {
+  if (
+    event.key !== 'Enter' ||
+    event.isComposing ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    event.shiftKey
+  ) {
+    return;
+  }
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  if (NON_SUBMITTING_INPUT_TYPES.has(target.type)) return;
+  const form = target.closest<HTMLFormElement>('form');
+  if (!form || !MANAGED_FORM_IDS.has(form.id)) return;
+  if (busyAction) return;
+  event.preventDefault();
+  handleFormSubmit(form);
+});
+
 document.addEventListener('submit', (event) => {
   const form = event.target as HTMLFormElement | null;
-  if (!form) return;
-  if (form.id === 'quota-form') {
-    event.preventDefault();
-    const fd = new FormData(form);
-    const agentId = String(fd.get('agentId') ?? '').trim();
-    if (!agentId) return;
-    const readOptionalNumber = (name: string): number | undefined => {
-      const raw = String(fd.get(name) ?? '').trim();
-      if (!raw) return undefined;
-      const value = Number(raw);
-      if (!Number.isFinite(value) || value < 0) {
-        throw new Error(`字段 ${name} 必须是非负数字`);
-      }
-      return value;
-    };
-    let payload: Record<string, unknown>;
-    try {
-      const warnRaw = String(fd.get('warnThresholdPct') ?? '').trim();
-      const warnThresholdPct = warnRaw ? Number(warnRaw) : 80;
-      if (!Number.isFinite(warnThresholdPct) || warnThresholdPct < 1 || warnThresholdPct > 100) {
-        throw new Error('预警阈值必须在 1 到 100 之间');
-      }
-      const enforcement = String(fd.get('enforcement') ?? 'warn') === 'block' ? 'block' : 'warn';
-      const currency = String(fd.get('currency') ?? 'USD').trim() || 'USD';
-      const dailyTokenLimit = readOptionalNumber('dailyTokenLimit');
-      const monthlyTokenLimit = readOptionalNumber('monthlyTokenLimit');
-      const dailyCostLimit = readOptionalNumber('dailyCostLimit');
-      const monthlyCostLimit = readOptionalNumber('monthlyCostLimit');
-      const rpmLimit = readOptionalNumber('rpmLimit');
-      const tpmLimit = readOptionalNumber('tpmLimit');
-      const inputPerMillion = readOptionalNumber('inputPerMillion');
-      const outputPerMillion = readOptionalNumber('outputPerMillion');
-      const cachedInputPerMillion = readOptionalNumber('cachedInputPerMillion');
-      const pricing =
-        inputPerMillion !== undefined ||
-        outputPerMillion !== undefined ||
-        cachedInputPerMillion !== undefined
-          ? {
-              currency,
-              inputPerMillion: inputPerMillion ?? 0,
-              outputPerMillion: outputPerMillion ?? 0,
-              ...(cachedInputPerMillion !== undefined ? { cachedInputPerMillion } : {}),
-            }
-          : undefined;
-      payload = {
-        agentId,
-        ...(dailyTokenLimit !== undefined ? { dailyTokenLimit } : {}),
-        ...(monthlyTokenLimit !== undefined ? { monthlyTokenLimit } : {}),
-        ...(dailyCostLimit !== undefined ? { dailyCostLimit } : {}),
-        ...(monthlyCostLimit !== undefined ? { monthlyCostLimit } : {}),
-        ...(rpmLimit !== undefined ? { rpmLimit } : {}),
-        ...(tpmLimit !== undefined ? { tpmLimit } : {}),
-        warnThresholdPct,
-        enforcement,
-        ...(pricing ? { pricing } : {}),
-      };
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : String(err), true);
-      return;
-    }
-    void runAction(async () => {
-      const sc = await callServer('app_save_agent_quota', { ...payload, ...usageQueryArgs() });
-      if (sc) {
-        editingQuotaAgentId = undefined;
-        await applyMutationState(sc);
-        setToast(`已保存 ${agentId} 的额度配置`);
-      }
-    });
-    return;
-  }
-  if (form.id === 'scheduling-form') {
-    event.preventDefault();
-    let payload: Record<string, unknown>;
-    try {
-      payload = buildSchedulingUpdatePayload(new FormData(form));
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : String(err), true);
-      return;
-    }
-    void runAction(async () => {
-      const sc = await callServer('app_update_scheduling', {
-        ...payload,
-        ...usageQueryArgs(),
-      });
-      if (sc) {
-        await applyMutationState(sc);
-        setToast('已保存调度并发与容错配置');
-      }
-    });
-    return;
-  }
-  if (form.id !== 'agent-form') return;
+  if (!form || !MANAGED_FORM_IDS.has(form.id)) return;
   event.preventDefault();
-
-  const fd = new FormData(form);
-  const id = String(fd.get('id') ?? '').trim();
-  const name = String(fd.get('name') ?? '').trim();
-  const protocol = String(fd.get('protocol') ?? 'acp') as 'acp' | 'cli' | 'host';
-  const existing = currentState?.settings.agents.find((a) => a.id === id);
-  const command =
-    protocol === 'host'
-      ? existing?.command || 'host'
-      : String(fd.get('command') ?? '').trim();
-  const argsStr = protocol === 'host' ? '' : String(fd.get('args') ?? '').trim();
-  const args = argsStr ? argsStr.split(/\s+/) : [];
-  const fallbackRaw = protocol === 'host' ? '' : String(fd.get('fallbackCommands') ?? '').trim();
-  const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
-  const defaultModel = String(fd.get('defaultModel') ?? '').trim();
-  const defaultReasoningEffort = String(fd.get('defaultReasoningEffort') ?? '').trim();
-  const capabilities = fd
-    .getAll('capabilities')
-    .map((entry) => String(entry).trim())
-    .filter((entry): entry is 'computer-use' | 'vision' | 'browser' =>
-      entry === 'computer-use' || entry === 'vision' || entry === 'browser',
-    );
-
-  const payload: Record<string, unknown> = {
-    id,
-    name,
-    protocol,
-    command,
-    ...(fallbackCommands.length > 0 ? { fallbackCommands } : {}),
-    args,
-    enabled: existing?.enabled ?? true,
-    capabilities,
-    defaultModel: defaultModel || null,
-    defaultReasoningEffort: defaultReasoningEffort || null,
-    ...(existing?.description ? { description: existing.description } : {}),
-    ...(existing?.env ? { env: existing.env } : {}),
-  };
-
-  if (protocol === 'cli') {
-    const promptVia = String(fd.get('promptVia') ?? 'arg') as 'arg' | 'stdin';
-    const outputFormat = String(fd.get('outputFormat') ?? 'text') as 'text' | 'ndjson';
-    const ndjsonDialect = String(fd.get('ndjsonDialect') ?? 'dsh').trim();
-    const tplRaw = String(fd.get('argsTemplate') ?? '').trim();
-    const resumeRaw = String(fd.get('resumeArgsTemplate') ?? '').trim();
-    const resumeArgsTemplate = resumeRaw ? resumeRaw.split(/\s+/).filter(Boolean) : undefined;
-    payload.cliOptions = {
-      promptVia,
-      outputFormat,
-      ...(outputFormat === 'ndjson' && ndjsonDialect ? { ndjsonDialect } : {}),
-      argsTemplate: tplRaw ? tplRaw.split(/\s+/) : [],
-      ...(resumeArgsTemplate?.length ? { resumeArgsTemplate } : {}),
-      ...(existing?.cliOptions?.sessionIdField
-        ? { sessionIdField: existing.cliOptions.sessionIdField }
-        : {}),
-      ...(existing?.cliOptions?.permissionArgs
-        ? { permissionArgs: existing.cliOptions.permissionArgs }
-        : {}),
-    };
-  }
-
-  void runAction(async () => {
-    const sc = await callServer('app_save_agent', { ...payload, ...usageQueryArgs() });
-    if (sc) {
-      showAgentForm = false;
-      editingAgentId = undefined;
-      applyPayload(sc);
-      setToast(`已保存 Agent: ${id}`);
-    }
-  });
+  handleFormSubmit(form);
 });
 
 function handleWindowResize(): void {

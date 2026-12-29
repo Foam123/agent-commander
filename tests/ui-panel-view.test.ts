@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HOST_MODELS } from '../src/shared/host-models.js';
 import type {
@@ -11,6 +13,8 @@ import type {
   WorkflowRecord,
 } from '../src/shared/types.js';
 import {
+  buildAgentSavePayload,
+  buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
   isAttentionTask,
   isAttentionWorkflow,
@@ -958,5 +962,351 @@ describe('enforceSettingsPermission and timeout presets UI', () => {
     expect(() => buildSchedulingUpdatePayload(invalidFd)).toThrow(
       '默认任务超时不能大于最大任务超时上限',
     );
+  });
+});
+
+describe('sandbox-safe form submission (Issue #3)', () => {
+  it('renders type=button action buttons for agent and scheduling forms without native submit buttons', () => {
+    const agentHtml = renderAgentsTabView(makeState(), {
+      busyAction: false,
+      showAgentForm: true,
+    });
+    expect(agentHtml).toMatch(
+      /<button type="button" class="ac-btn ac-btn--primary" data-action="submit-agent-form"[^>]*>保存并探测<\/button>/,
+    );
+    expect(agentHtml).toContain(
+      '<button type="button" class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>',
+    );
+    expect(agentHtml).not.toContain('type="submit"');
+    const agentForm = agentHtml.match(/<form id="agent-form"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(agentForm).not.toBe('');
+    const agentButtons = agentForm.match(/<button\b[^>]*>/g) ?? [];
+    expect(agentButtons.length).toBeGreaterThan(0);
+    for (const tag of agentButtons) {
+      expect(tag).toContain('type="button"');
+    }
+
+    const schedulingHtml = renderSchedulingSettingsCard(makeState(), false);
+    expect(schedulingHtml).toMatch(
+      /<button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-scheduling-form"[^>]*>保存调度配置<\/button>/,
+    );
+    expect(schedulingHtml).not.toContain('type="submit"');
+    const schedulingForm =
+      schedulingHtml.match(/<form id="scheduling-form"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(schedulingForm).not.toBe('');
+    const schedulingButtons = schedulingForm.match(/<button\b[^>]*>/g) ?? [];
+    expect(schedulingButtons.length).toBeGreaterThan(0);
+    for (const tag of schedulingButtons) {
+      expect(tag).toContain('type="button"');
+    }
+
+    const busyAgentHtml = renderAgentsTabView(makeState(), {
+      busyAction: true,
+      showAgentForm: true,
+    });
+    expect(busyAgentHtml).toMatch(/data-action="submit-agent-form" disabled>保存并探测<\/button>/);
+    const busySchedulingHtml = renderSchedulingSettingsCard(makeState(), true);
+    expect(busySchedulingHtml).toMatch(
+      /data-action="submit-scheduling-form" disabled>保存调度配置<\/button>/,
+    );
+  });
+
+  it('keeps form elements in UI source and removes every native submit button', () => {
+    const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+    const workflowsSource = readFileSync(resolve('src/ui/workflows-view.ts'), 'utf8');
+    expect(mainSource).not.toMatch(/type\s*=\s*["']submit["']/i);
+    expect(workflowsSource).not.toMatch(/type\s*=\s*["']submit["']/i);
+
+    expect(mainSource).toMatch(
+      /<button type="button"[^>]*data-action="submit-quota-form"[^>]*>保存额度配置<\/button>/,
+    );
+    const quotaStart = mainSource.indexOf('<form id="quota-form"');
+    const quotaEnd = mainSource.indexOf('</form>', quotaStart);
+    const quotaForm = mainSource.slice(quotaStart, quotaEnd);
+    expect(quotaForm).not.toBe('');
+    expect(quotaForm).toContain('data-action="submit-quota-form"');
+    for (const tag of quotaForm.match(/<button\b[^>]*>/g) ?? []) {
+      expect(tag).toContain('type="button"');
+    }
+
+    expect(workflowsSource).toContain('<form id="agent-form"');
+    expect(workflowsSource).toContain('<form id="scheduling-form"');
+    expect(mainSource).toContain('handleFormSubmit(form)');
+    expect(mainSource).toContain("document.addEventListener('keydown'");
+    expect(mainSource).toContain("document.addEventListener('submit'");
+  });
+});
+
+describe('buildAgentSavePayload', () => {
+  it('builds ACP payload and preserves existing metadata while dropping unknown capabilities', () => {
+    const fd = new FormData();
+    fd.set('id', 'my-acp-agent');
+    fd.set('name', 'My ACP Agent');
+    fd.set('protocol', 'acp');
+    fd.set('command', 'my-acp');
+    fd.set('args', '--profile acp  --verbose');
+    fd.set('fallbackCommands', 'agent, alt-agent');
+    fd.set('defaultModel', 'deepseek-reasoner');
+    fd.set('defaultReasoningEffort', 'high');
+    fd.append('capabilities', 'computer-use');
+    fd.append('capabilities', 'vision');
+    fd.append('capabilities', 'unknown');
+
+    const payload = buildAgentSavePayload(
+      fd,
+      makeAgentConfig({
+        id: 'my-acp-agent',
+        name: 'Old Name',
+        enabled: false,
+        description: 'Custom ACP agent',
+        env: { API_MODE: 'test' },
+      }),
+    );
+    expect(payload).toEqual({
+      id: 'my-acp-agent',
+      name: 'My ACP Agent',
+      protocol: 'acp',
+      command: 'my-acp',
+      fallbackCommands: ['agent', 'alt-agent'],
+      args: ['--profile', 'acp', '--verbose'],
+      enabled: false,
+      capabilities: ['computer-use', 'vision'],
+      defaultModel: 'deepseek-reasoner',
+      defaultReasoningEffort: 'high',
+      description: 'Custom ACP agent',
+      env: { API_MODE: 'test' },
+    });
+    expect(payload).not.toHaveProperty('cliOptions');
+
+    const minimalFd = new FormData();
+    minimalFd.set('id', 'fresh-agent');
+    minimalFd.set('name', 'Fresh Agent');
+    minimalFd.set('protocol', 'acp');
+    minimalFd.set('command', 'fresh');
+    const minimal = buildAgentSavePayload(minimalFd);
+    expect(minimal).toEqual({
+      id: 'fresh-agent',
+      name: 'Fresh Agent',
+      protocol: 'acp',
+      command: 'fresh',
+      args: [],
+      enabled: true,
+      capabilities: [],
+      defaultModel: null,
+      defaultReasoningEffort: null,
+    });
+  });
+
+  it('builds CLI payload with cliOptions and preserves existing sessionIdField and permissionArgs', () => {
+    const fd = new FormData();
+    fd.set('id', 'claude-cli');
+    fd.set('name', 'Claude CLI');
+    fd.set('protocol', 'cli');
+    fd.set('command', 'claude');
+    fd.set('promptVia', 'stdin');
+    fd.set('outputFormat', 'ndjson');
+    fd.set('ndjsonDialect', 'claude');
+    fd.set('argsTemplate', '-p --output-format stream-json');
+    fd.set('resumeArgsTemplate', '-p --resume {{sessionId}} --output-format stream-json');
+
+    const existing = makeAgentConfig({
+      id: 'claude-cli',
+      name: 'Claude CLI',
+      protocol: 'cli',
+      command: 'claude',
+      cliOptions: {
+        promptVia: 'arg',
+        argsTemplate: ['-p', '{{prompt}}'],
+        outputFormat: 'ndjson',
+        ndjsonDialect: 'claude',
+        sessionIdField: 'session_id',
+        permissionArgs: { 'read-only': ['--permission-mode', 'plan'] },
+      },
+    });
+    const payload = buildAgentSavePayload(fd, existing);
+    expect(payload.cliOptions).toEqual({
+      promptVia: 'stdin',
+      outputFormat: 'ndjson',
+      ndjsonDialect: 'claude',
+      argsTemplate: ['-p', '--output-format', 'stream-json'],
+      resumeArgsTemplate: ['-p', '--resume', '{{sessionId}}', '--output-format', 'stream-json'],
+      sessionIdField: 'session_id',
+      permissionArgs: { 'read-only': ['--permission-mode', 'plan'] },
+    });
+
+    const textFd = new FormData();
+    textFd.set('id', 'plain-cli');
+    textFd.set('name', 'Plain CLI');
+    textFd.set('protocol', 'cli');
+    textFd.set('command', 'plain');
+    textFd.set('outputFormat', 'text');
+    textFd.set('ndjsonDialect', 'claude');
+    textFd.set('argsTemplate', '');
+    const textPayload = buildAgentSavePayload(textFd);
+    expect(textPayload.cliOptions).toEqual({
+      promptVia: 'arg',
+      outputFormat: 'text',
+      argsTemplate: [],
+    });
+  });
+
+  it('builds host payload with empty command fallback and ignores args and fallback commands', () => {
+    const fd = new FormData();
+    fd.set('id', 'antigravity-subagent');
+    fd.set('name', 'Antigravity Subagent');
+    fd.set('protocol', 'host');
+    fd.set('args', 'ignored args');
+    fd.set('fallbackCommands', 'ignored, aliases');
+
+    const fresh = buildAgentSavePayload(fd);
+    expect(fresh).toEqual({
+      id: 'antigravity-subagent',
+      name: 'Antigravity Subagent',
+      protocol: 'host',
+      command: 'host',
+      args: [],
+      enabled: true,
+      capabilities: [],
+      defaultModel: null,
+      defaultReasoningEffort: null,
+    });
+
+    const existing = makeAgentConfig({
+      id: 'antigravity-subagent',
+      name: 'Antigravity Subagent',
+      protocol: 'host',
+      command: 'custom-host-bin',
+      args: ['old-arg'],
+    });
+    const preserved = buildAgentSavePayload(fd, existing);
+    expect(preserved.command).toBe('custom-host-bin');
+    expect(preserved.args).toEqual([]);
+    expect(preserved).not.toHaveProperty('fallbackCommands');
+    expect(preserved).not.toHaveProperty('cliOptions');
+  });
+
+  it('rejects empty id, invalid id characters, empty name, and empty non-host command', () => {
+    const makeFd = (overrides: Record<string, string>): FormData => {
+      const fd = new FormData();
+      fd.set('id', 'valid-agent_1');
+      fd.set('name', 'Valid Agent');
+      fd.set('protocol', 'acp');
+      fd.set('command', 'valid-cmd');
+      for (const [key, value] of Object.entries(overrides)) {
+        fd.set(key, value);
+      }
+      return fd;
+    };
+
+    expect(() => buildAgentSavePayload(makeFd({ id: '   ' }))).toThrow('Agent ID 不能为空');
+    expect(() => buildAgentSavePayload(makeFd({ id: 'bad id' }))).toThrow(
+      'Agent ID 仅支持字母、数字、下划线和连字符',
+    );
+    expect(() => buildAgentSavePayload(makeFd({ id: 'bad.id' }))).toThrow(
+      'Agent ID 仅支持字母、数字、下划线和连字符',
+    );
+    expect(() => buildAgentSavePayload(makeFd({ name: '   ' }))).toThrow('显示名称不能为空');
+    expect(() => buildAgentSavePayload(makeFd({ command: '   ' }))).toThrow('可执行命令不能为空');
+    expect(() => buildAgentSavePayload(makeFd({ protocol: 'cli', command: '' }))).toThrow(
+      '可执行命令不能为空',
+    );
+    expect(() => buildAgentSavePayload(makeFd({ protocol: 'host', command: '' }))).not.toThrow();
+  });
+});
+
+describe('buildQuotaUpdatePayload', () => {
+  it('builds a full quota payload including pricing fields', () => {
+    const fd = new FormData();
+    fd.set('agentId', 'dsh');
+    fd.set('dailyTokenLimit', '2000000');
+    fd.set('monthlyTokenLimit', '30000000');
+    fd.set('dailyCostLimit', '5.5');
+    fd.set('monthlyCostLimit', '100');
+    fd.set('rpmLimit', '60');
+    fd.set('tpmLimit', '50000');
+    fd.set('warnThresholdPct', '85');
+    fd.set('enforcement', 'block');
+    fd.set('currency', 'CNY');
+    fd.set('inputPerMillion', '2');
+    fd.set('outputPerMillion', '8');
+    fd.set('cachedInputPerMillion', '0.5');
+
+    expect(buildQuotaUpdatePayload(fd)).toEqual({
+      agentId: 'dsh',
+      dailyTokenLimit: 2_000_000,
+      monthlyTokenLimit: 30_000_000,
+      dailyCostLimit: 5.5,
+      monthlyCostLimit: 100,
+      rpmLimit: 60,
+      tpmLimit: 50_000,
+      warnThresholdPct: 85,
+      enforcement: 'block',
+      pricing: {
+        currency: 'CNY',
+        inputPerMillion: 2,
+        outputPerMillion: 8,
+        cachedInputPerMillion: 0.5,
+      },
+    });
+  });
+
+  it('applies defaults and omits empty optional fields', () => {
+    const fd = new FormData();
+    fd.set('agentId', 'dsh');
+    fd.set('dailyTokenLimit', '');
+    fd.set('monthlyTokenLimit', ' ');
+    fd.set('dailyCostLimit', '');
+    fd.set('monthlyCostLimit', '');
+    fd.set('rpmLimit', '');
+    fd.set('tpmLimit', '');
+    fd.set('warnThresholdPct', '');
+    fd.set('enforcement', '');
+    fd.set('currency', '');
+    fd.set('inputPerMillion', '');
+    fd.set('outputPerMillion', '');
+    fd.set('cachedInputPerMillion', '');
+
+    expect(buildQuotaUpdatePayload(fd)).toEqual({
+      agentId: 'dsh',
+      warnThresholdPct: 80,
+      enforcement: 'warn',
+    });
+
+    const pricingFd = new FormData();
+    pricingFd.set('agentId', 'dsh');
+    pricingFd.set('inputPerMillion', '1.5');
+    expect(buildQuotaUpdatePayload(pricingFd)).toEqual({
+      agentId: 'dsh',
+      warnThresholdPct: 80,
+      enforcement: 'warn',
+      pricing: {
+        currency: 'USD',
+        inputPerMillion: 1.5,
+        outputPerMillion: 0,
+      },
+    });
+  });
+
+  it('rejects negative or non-numeric quota numbers and invalid warnThresholdPct', () => {
+    const negativeFd = new FormData();
+    negativeFd.set('agentId', 'dsh');
+    negativeFd.set('dailyTokenLimit', '-1');
+    expect(() => buildQuotaUpdatePayload(negativeFd)).toThrow('字段 dailyTokenLimit 必须是非负数字');
+
+    const negativePricingFd = new FormData();
+    negativePricingFd.set('agentId', 'dsh');
+    negativePricingFd.set('inputPerMillion', '-0.1');
+    expect(() => buildQuotaUpdatePayload(negativePricingFd)).toThrow(
+      '字段 inputPerMillion 必须是非负数字',
+    );
+
+    for (const badWarn of ['0', '101', 'abc']) {
+      const fd = new FormData();
+      fd.set('agentId', 'dsh');
+      fd.set('warnThresholdPct', badWarn);
+      expect(() => buildQuotaUpdatePayload(fd)).toThrow('预警阈值必须在 1 到 100 之间');
+    }
+
+    expect(() => buildQuotaUpdatePayload(new FormData())).toThrow('Agent ID 不能为空');
   });
 });

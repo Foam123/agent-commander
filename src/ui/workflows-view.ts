@@ -1741,7 +1741,7 @@ export function renderAgentForm(options: {
     <div class="ac-card" style="border-color: var(--ac-accent);">
       <div class="ac-card-row">
         <strong>${isEdit ? `编辑 Agent: ${escapeHtml(editing!.id)}` : '注册自定义外部 Agent'}</strong>
-        <button class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>
+        <button type="button" class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>
       </div>
       <form id="agent-form" class="ac-list" style="gap:8px;">
         <div class="ac-grid">
@@ -1847,7 +1847,7 @@ export function renderAgentForm(options: {
           </div>
         </div>
         <div class="ac-control-group">
-          <button type="submit" class="ac-btn ac-btn--primary" ${busyAction ? 'disabled' : ''}>保存并探测</button>
+          <button type="button" class="ac-btn ac-btn--primary" data-action="submit-agent-form" ${busyAction ? 'disabled' : ''}>保存并探测</button>
         </div>
       </form>
     </div>
@@ -2390,7 +2390,7 @@ export function renderSchedulingSettingsCard(
             <div class="ac-sched-agent-grid">${agentRows || '<div class="ac-muted">暂无已配置 Agent。</div>'}</div>
           </div>
           <div class="ac-control-group">
-            <button type="submit" class="ac-btn ac-btn--primary ac-btn--sm" ${busyAction ? 'disabled' : ''}>保存调度配置</button>
+            <button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-scheduling-form" ${busyAction ? 'disabled' : ''}>保存调度配置</button>
             <span class="ac-muted">保存后立即生效并持久化到调度配置 (app_update_scheduling)</span>
           </div>
         </form>
@@ -2484,5 +2484,137 @@ export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unkno
     defaultIdleTimeoutMs,
     ...(Object.keys(perAgentIdleTimeoutMs).length > 0 ? { perAgentIdleTimeoutMs } : {}),
     fallbackChains,
+  };
+}
+
+export function buildAgentSavePayload(
+  fd: FormData,
+  existing?: AgentConfig,
+): Record<string, unknown> {
+  const id = String(fd.get('id') ?? '').trim();
+  if (!id) {
+    throw new Error('Agent ID 不能为空');
+  }
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    throw new Error('Agent ID 仅支持字母、数字、下划线和连字符');
+  }
+  const name = String(fd.get('name') ?? '').trim();
+  if (!name) {
+    throw new Error('显示名称不能为空');
+  }
+  const protocol = String(fd.get('protocol') ?? 'acp') as 'acp' | 'cli' | 'host';
+  const command =
+    protocol === 'host'
+      ? existing?.command || 'host'
+      : String(fd.get('command') ?? '').trim();
+  if (protocol !== 'host' && !command) {
+    throw new Error('可执行命令不能为空');
+  }
+  const argsStr = protocol === 'host' ? '' : String(fd.get('args') ?? '').trim();
+  const args = argsStr ? argsStr.split(/\s+/) : [];
+  const fallbackRaw = protocol === 'host' ? '' : String(fd.get('fallbackCommands') ?? '').trim();
+  const fallbackCommands = fallbackRaw ? fallbackRaw.split(/[\s,]+/).filter(Boolean) : [];
+  const defaultModel = String(fd.get('defaultModel') ?? '').trim();
+  const defaultReasoningEffort = String(fd.get('defaultReasoningEffort') ?? '').trim();
+  const capabilities = fd
+    .getAll('capabilities')
+    .map((entry) => String(entry).trim())
+    .filter(
+      (entry): entry is AgentCapability =>
+        entry === 'computer-use' || entry === 'vision' || entry === 'browser',
+    );
+
+  const payload: Record<string, unknown> = {
+    id,
+    name,
+    protocol,
+    command,
+    ...(fallbackCommands.length > 0 ? { fallbackCommands } : {}),
+    args,
+    enabled: existing?.enabled ?? true,
+    capabilities,
+    defaultModel: defaultModel || null,
+    defaultReasoningEffort: defaultReasoningEffort || null,
+    ...(existing?.description ? { description: existing.description } : {}),
+    ...(existing?.env ? { env: existing.env } : {}),
+  };
+
+  if (protocol === 'cli') {
+    const promptVia = String(fd.get('promptVia') ?? 'arg') as 'arg' | 'stdin';
+    const outputFormat = String(fd.get('outputFormat') ?? 'text') as 'text' | 'ndjson';
+    const ndjsonDialect = String(fd.get('ndjsonDialect') ?? 'dsh').trim();
+    const tplRaw = String(fd.get('argsTemplate') ?? '').trim();
+    const resumeRaw = String(fd.get('resumeArgsTemplate') ?? '').trim();
+    const resumeArgsTemplate = resumeRaw ? resumeRaw.split(/\s+/).filter(Boolean) : undefined;
+    payload.cliOptions = {
+      promptVia,
+      outputFormat,
+      ...(outputFormat === 'ndjson' && ndjsonDialect ? { ndjsonDialect } : {}),
+      argsTemplate: tplRaw ? tplRaw.split(/\s+/) : [],
+      ...(resumeArgsTemplate?.length ? { resumeArgsTemplate } : {}),
+      ...(existing?.cliOptions?.sessionIdField
+        ? { sessionIdField: existing.cliOptions.sessionIdField }
+        : {}),
+      ...(existing?.cliOptions?.permissionArgs
+        ? { permissionArgs: existing.cliOptions.permissionArgs }
+        : {}),
+    };
+  }
+
+  return payload;
+}
+
+export function buildQuotaUpdatePayload(fd: FormData): Record<string, unknown> {
+  const agentId = String(fd.get('agentId') ?? '').trim();
+  if (!agentId) {
+    throw new Error('Agent ID 不能为空');
+  }
+  const readOptionalNumber = (name: string): number | undefined => {
+    const raw = String(fd.get(name) ?? '').trim();
+    if (!raw) return undefined;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(`字段 ${name} 必须是非负数字`);
+    }
+    return value;
+  };
+  const warnRaw = String(fd.get('warnThresholdPct') ?? '').trim();
+  const warnThresholdPct = warnRaw ? Number(warnRaw) : 80;
+  if (!Number.isFinite(warnThresholdPct) || warnThresholdPct < 1 || warnThresholdPct > 100) {
+    throw new Error('预警阈值必须在 1 到 100 之间');
+  }
+  const enforcement = String(fd.get('enforcement') ?? 'warn') === 'block' ? 'block' : 'warn';
+  const currency = String(fd.get('currency') ?? 'USD').trim() || 'USD';
+  const dailyTokenLimit = readOptionalNumber('dailyTokenLimit');
+  const monthlyTokenLimit = readOptionalNumber('monthlyTokenLimit');
+  const dailyCostLimit = readOptionalNumber('dailyCostLimit');
+  const monthlyCostLimit = readOptionalNumber('monthlyCostLimit');
+  const rpmLimit = readOptionalNumber('rpmLimit');
+  const tpmLimit = readOptionalNumber('tpmLimit');
+  const inputPerMillion = readOptionalNumber('inputPerMillion');
+  const outputPerMillion = readOptionalNumber('outputPerMillion');
+  const cachedInputPerMillion = readOptionalNumber('cachedInputPerMillion');
+  const pricing =
+    inputPerMillion !== undefined ||
+    outputPerMillion !== undefined ||
+    cachedInputPerMillion !== undefined
+      ? {
+          currency,
+          inputPerMillion: inputPerMillion ?? 0,
+          outputPerMillion: outputPerMillion ?? 0,
+          ...(cachedInputPerMillion !== undefined ? { cachedInputPerMillion } : {}),
+        }
+      : undefined;
+  return {
+    agentId,
+    ...(dailyTokenLimit !== undefined ? { dailyTokenLimit } : {}),
+    ...(monthlyTokenLimit !== undefined ? { monthlyTokenLimit } : {}),
+    ...(dailyCostLimit !== undefined ? { dailyCostLimit } : {}),
+    ...(monthlyCostLimit !== undefined ? { monthlyCostLimit } : {}),
+    ...(rpmLimit !== undefined ? { rpmLimit } : {}),
+    ...(tpmLimit !== undefined ? { tpmLimit } : {}),
+    warnThresholdPct,
+    enforcement,
+    ...(pricing ? { pricing } : {}),
   };
 }
