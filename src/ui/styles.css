@@ -177,6 +177,45 @@ body {
   white-space: nowrap;
 }
 
+.ac-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ac-border-secondary);
+  background: var(--ac-bg-tertiary);
+  color: var(--ac-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ac-version-badge--warn {
+  border-color: var(--ac-warning-border);
+  background: var(--ac-warning-bg);
+  color: var(--ac-warning);
+}
+
+.ac-panel-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  padding: 0 4px 2px;
+  color: var(--ac-text-tertiary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.ac-panel-footer-warn {
+  color: var(--ac-warning);
+  font-weight: 600;
+}
+
 .ac-commander-toggle {
   padding: 3px 9px;
   border-radius: 999px;
@@ -437,6 +476,9 @@ body {
 }
 
 .ac-toast {
+  position: sticky;
+  top: 8px;
+  z-index: 30;
   padding: 8px 12px;
   border-radius: 8px;
   font-size: 12px;
@@ -453,6 +495,22 @@ body {
   border-color: var(--ac-danger-border);
   background: var(--ac-danger-bg);
   color: var(--ac-danger);
+}
+
+.ac-form-error {
+  flex: 1 1 100%;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ac-danger-border);
+  background: var(--ac-danger-bg);
+  color: var(--ac-danger);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ac-form-busy {
+  white-space: nowrap;
 }
 
 .ac-approvals {
@@ -1908,7 +1966,7 @@ body {
   font-weight: 600;
 }
 
-.ac-sched-settings form {
+.ac-sched-settings [data-form-container] {
   margin-top: 10px;
 }
 

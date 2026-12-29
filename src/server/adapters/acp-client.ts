@@ -16,6 +16,7 @@ import {
   PROTOCOL_VERSION,
 } from '@agentclientprotocol/sdk';
 import type { AgentConfig, ModelOption, ReasoningOption, ToolActivity, UsageInfo } from '../../shared/types.js';
+import { APP_VERSION } from '../../shared/version.js';
 import {
   buildDshLlmOverlay,
   buildDshSandboxOverlay,
@@ -547,7 +548,7 @@ export class AcpClientManager {
         {
           protocolVersion: PROTOCOL_VERSION,
           clientCapabilities: {},
-          clientInfo: { name: 'agent-commander', version: '0.11.2' },
+          clientInfo: { name: 'agent-commander', version: APP_VERSION },
         },
         signal ? { cancellationSignal: signal } : undefined,
       );

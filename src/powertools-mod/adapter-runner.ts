@@ -15,6 +15,7 @@ import type {
   UsageLedgerEntry,
   UsageTimeRange,
 } from '../shared/types.js';
+import { APP_VERSION } from '../shared/version.js';
 import { AcpAdapter } from '../server/adapters/acp-adapter.js';
 import { CliAdapter } from '../server/adapters/cli-adapter.js';
 import type { AdapterProbeResult, ExternalAgentAdapter } from '../server/adapters/types.js';
@@ -646,7 +647,7 @@ export async function runProbeAction(
 
   return {
     available: true,
-    version: sanitizeCompanionLabel(deps.version ?? '0.11.2', 48),
+    version: sanitizeCompanionLabel(deps.version ?? APP_VERSION, 48),
     defaultModel: encodeAgentDefaultSlug(preferredAgent.id),
     models,
   };

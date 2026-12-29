@@ -17,10 +17,12 @@ import type {
   UsageTimeRange,
   WorkflowMergeResult,
 } from '../shared/types.js';
+import { APP_VERSION } from '../shared/version.js';
 import {
   buildAgentSavePayload,
   buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
+  collectFormFields,
   isAttentionTask,
   isAttentionWorkflow,
   isTerminalTaskStatus,
@@ -46,6 +48,8 @@ interface WebBridgeConfig {
   initialTab?: WebBridgeInitialTab;
 }
 
+type ManagedFormId = 'agent-form' | 'quota-form' | 'scheduling-form';
+
 declare global {
   interface Window {
     __AC_WEB_BRIDGE__?: WebBridgeConfig;
@@ -62,7 +66,7 @@ const passthroughErrorSchema = {
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.11.2' },
+  { name: 'Agent Commander', version: APP_VERSION },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
@@ -108,6 +112,8 @@ let sizeReportRaf: number | undefined;
 let resizeTimer: number | undefined;
 let lastReportedHeight = 0;
 let usageFetchInFlight = false;
+let schedulingFormResetSeq = 0;
+const formErrors: Partial<Record<ManagedFormId, string>> = {};
 let standalonePreview = false;
 let webBridge: WebBridgeConfig | undefined;
 let webBridgeThemeCleanup: (() => void) | undefined;
@@ -118,6 +124,7 @@ interface ShellSlots {
   approvals: HTMLElement;
   tabs: HTMLElement;
   main: HTMLElement;
+  footer: HTMLElement;
   diffModal: HTMLElement;
   exportModal: HTMLElement;
   artifactModal: HTMLElement;
@@ -134,6 +141,7 @@ const SHELL_SKELETON_HTML = `
     <div id="ac-approvals-slot" class="ac-slot"></div>
     <div id="ac-tabs-slot" class="ac-slot"></div>
     <div id="ac-main-slot" class="ac-slot"></div>
+    <div id="ac-footer-slot" class="ac-slot"></div>
   </div>
   <div id="ac-diff-modal-slot" class="ac-slot"></div>
   <div id="ac-export-modal-slot" class="ac-slot"></div>
@@ -159,6 +167,10 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function formatDuration(ms: number): string {
@@ -517,8 +529,21 @@ function handleVisibilityChange(): void {
   }
 }
 
-async function callServer(name: string, args: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+interface CallServerOptions {
+  onError?: (message: string) => void;
+}
+
+async function callServer(
+  name: string,
+  args: Record<string, unknown>,
+  options?: CallServerOptions,
+): Promise<Record<string, unknown> | undefined> {
   if (closed) return undefined;
+  const reportError = (message: string): undefined => {
+    options?.onError?.(message);
+    setToast(message, true);
+    return undefined;
+  };
   if (webBridge) {
     let response: Response;
     try {
@@ -531,8 +556,7 @@ async function callServer(name: string, args: Record<string, unknown>): Promise<
         body: JSON.stringify({ name, arguments: args }),
       });
     } catch (err) {
-      setToast(err instanceof Error ? err.message : String(err), true);
-      return undefined;
+      return reportError(errorMessage(err));
     }
     let payload:
       | {
@@ -551,30 +575,25 @@ async function callServer(name: string, args: Record<string, unknown>): Promise<
       const contentText = payload?.content
         ?.map((c) => (typeof c?.text === 'string' ? c.text : ''))
         .join(' ');
-      setToast(
+      return reportError(
         payload?.error || contentText || `请求失败 (HTTP ${response.status})`,
-        true,
       );
-      return undefined;
     }
     if (!payload) {
-      setToast('服务端返回了无效响应。', true);
-      return undefined;
+      return reportError('服务端返回了无效响应。');
     }
     if (payload.isError) {
       const errText =
         payload.content
           ?.map((c) => (typeof c?.text === 'string' ? c.text : ''))
           .join(' ') || '操作失败';
-      setToast(errText, true);
-      return undefined;
+      return reportError(errText);
     }
     return payload.structuredContent as Record<string, unknown> | undefined;
   }
   const caps = app.getHostCapabilities();
   if (!caps?.serverTools) {
-    setToast('当前视图不支持服务端工具调用。', true);
-    return undefined;
+    return reportError('当前视图不支持服务端工具调用。');
   }
   const result = await app.callServerTool({ name, arguments: args });
   if (result.isError) {
@@ -582,8 +601,7 @@ async function callServer(name: string, args: Record<string, unknown>): Promise<
       result.content
         ?.map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
         .join(' ') || '操作失败';
-    setToast(errText, true);
-    return undefined;
+    return reportError(errText);
   }
   return result.structuredContent as Record<string, unknown> | undefined;
 }
@@ -630,14 +648,19 @@ async function refreshState(forceProbe = false): Promise<void> {
   }
 }
 
-async function runAction(fn: () => Promise<void>): Promise<void> {
+async function runAction(
+  fn: () => Promise<void>,
+  onError?: (message: string) => void,
+): Promise<void> {
   if (closed || busyAction) return;
   busyAction = true;
   render();
   try {
     await fn();
   } catch (err) {
-    setToast(err instanceof Error ? err.message : String(err), true);
+    const message = errorMessage(err);
+    onError?.(message);
+    setToast(message, true);
   } finally {
     busyAction = false;
     render();
@@ -930,6 +953,13 @@ function renderAgentsTab(state: DashboardState): string {
     editingAgentId,
     searchQuery: agentSearchQuery,
     experimentalExpanded: experimentalAgentsExpanded,
+    schedulingFormKey: schedulingFormResetSeq,
+    ...(formErrors['agent-form'] !== undefined
+      ? { agentFormError: formErrors['agent-form'] }
+      : {}),
+    ...(formErrors['scheduling-form'] !== undefined
+      ? { schedulingFormError: formErrors['scheduling-form'] }
+      : {}),
   });
 }
 
@@ -937,6 +967,7 @@ function renderQuotaForm(item: AgentUsageSummary, state: DashboardState): string
   const quota = state.settings.quotas?.[item.agentId];
   const pricing = quota?.pricing;
   const status = item.quotaStatus;
+  const formError = formErrors['quota-form'];
   const currency = pricing?.currency ?? status.currency ?? 'USD';
   const currencyOptions = ['USD', 'CNY'];
   if (!currencyOptions.includes(currency)) currencyOptions.push(currency);
@@ -947,7 +978,7 @@ function renderQuotaForm(item: AgentUsageSummary, state: DashboardState): string
     quota?.warnThresholdPct !== undefined ? String(quota.warnThresholdPct) : '80';
 
   return `
-    <form id="quota-form" class="ac-quota-form" data-agent-id="${escapeHtml(item.agentId)}">
+    <div id="quota-form" class="ac-quota-form" data-agent-id="${escapeHtml(item.agentId)}" data-form-container="quota-form" data-preserve-inputs data-key="quota-form:${escapeHtml(item.agentId)}" role="region">
       <input type="hidden" name="agentId" value="${escapeHtml(item.agentId)}" />
       <div class="ac-card-row">
         <strong>额度与单价配置 · ${escapeHtml(item.agentName)}</strong>
@@ -1024,10 +1055,12 @@ function renderQuotaForm(item: AgentUsageSummary, state: DashboardState): string
       </div>
       <div class="ac-control-group">
         <button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-quota-form" ${busyAction ? 'disabled' : ''}>保存额度配置</button>
+        ${busyAction ? '<span class="ac-muted ac-form-busy">保存中…</span>' : ''}
         <button type="button" class="ac-btn ac-btn--danger ac-btn--sm" data-action="delete-quota" data-id="${escapeHtml(item.agentId)}" ${busyAction ? 'disabled' : ''}>清除配置</button>
         <button type="button" class="ac-btn ac-btn--sm" data-action="cancel-quota-form" ${busyAction ? 'disabled' : ''}>取消</button>
+        ${formError ? `<div class="ac-form-error" role="alert">${escapeHtml(formError)}</div>` : ''}
       </div>
-    </form>
+    </div>
   `;
 }
 
@@ -1381,6 +1414,13 @@ function renderHeaderSlot(state: DashboardState): string {
   return renderHeaderView(state, busyAction);
 }
 
+function renderPanelFooter(state: DashboardState): string {
+  const uiVersion = APP_VERSION;
+  const serverVersion = state.serverVersion;
+  const mismatch = Boolean(serverVersion && serverVersion !== uiVersion);
+  return `<footer class="ac-panel-footer"><span data-ui-version="${escapeHtml(uiVersion)}">UI v${escapeHtml(uiVersion)}</span>${mismatch ? `<span class="ac-panel-footer-warn" data-server-version="${escapeHtml(serverVersion ?? '')}">Server v${escapeHtml(serverVersion ?? '')}</span>` : ''}</footer>`;
+}
+
 function renderToastSlot(): string {
   if (!toastMessage) return '';
   return `<div class="ac-toast ${toastMessage.isError ? 'ac-toast--error' : ''}"><span>${escapeHtml(toastMessage.text)}</span><button class="ac-btn ac-btn--sm" data-action="dismiss-toast">×</button></div>`;
@@ -1443,6 +1483,7 @@ function ensureShell(root: HTMLElement): ShellSlots {
     approvals: getSlot('ac-approvals-slot'),
     tabs: getSlot('ac-tabs-slot'),
     main: getSlot('ac-main-slot'),
+    footer: getSlot('ac-footer-slot'),
     diffModal: getSlot('ac-diff-modal-slot'),
     exportModal: getSlot('ac-export-modal-slot'),
     artifactModal: getSlot('ac-artifact-modal-slot'),
@@ -1468,6 +1509,7 @@ function render(): void {
   patchElementHtml(slots.approvals, renderPendingApprovals(state.pendingApprovals));
   patchElementHtml(slots.tabs, renderTabsSlot(state));
   patchElementHtml(slots.main, renderMainSlot(state));
+  patchElementHtml(slots.footer, renderPanelFooter(state));
   patchElementHtml(slots.diffModal, renderDiffModal());
   patchElementHtml(slots.exportModal, renderExportModal());
   patchElementHtml(slots.artifactModal, renderArtifactModal());
@@ -1477,10 +1519,12 @@ function render(): void {
 
 function applyPricingPreset(presetKey: string): void {
   const preset = PRICING_PRESETS.find((item) => item.key === presetKey);
-  const form = document.getElementById('quota-form') as HTMLFormElement | null;
-  if (!preset || !form) return;
+  const container = document.getElementById('quota-form');
+  if (!preset || !container) return;
   const setValue = (name: string, value: string): void => {
-    const field = form.elements.namedItem(name) as HTMLInputElement | HTMLSelectElement | null;
+    const field = container.querySelector<HTMLInputElement | HTMLSelectElement>(
+      `[name="${CSS.escape(name)}"]`,
+    );
     if (field) field.value = value;
   };
   setValue('currency', preset.currency);
@@ -1643,8 +1687,8 @@ async function clearHistory(scope: 'all' | 'failed'): Promise<void> {
   });
 }
 
-const MANAGED_FORM_IDS = new Set(['agent-form', 'quota-form', 'scheduling-form']);
-const SUBMIT_ACTION_FORM_IDS: Record<string, string> = {
+const MANAGED_FORM_IDS = new Set<string>(['agent-form', 'quota-form', 'scheduling-form']);
+const SUBMIT_ACTION_FORM_IDS: Record<string, ManagedFormId> = {
   'submit-agent-form': 'agent-form',
   'submit-quota-form': 'quota-form',
   'submit-scheduling-form': 'scheduling-form',
@@ -1658,72 +1702,120 @@ const NON_SUBMITTING_INPUT_TYPES = new Set([
   'file',
 ]);
 
-function handleFormSubmit(form: HTMLFormElement): void {
-  if (busyAction) return;
-  const fd = new FormData(form);
+function isManagedFormId(value: string): value is ManagedFormId {
+  return MANAGED_FORM_IDS.has(value);
+}
 
-  if (form.id === 'quota-form') {
-    let payload: Record<string, unknown>;
-    try {
-      payload = buildQuotaUpdatePayload(fd);
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : String(err), true);
-      return;
-    }
-    const agentId = String(payload.agentId ?? '');
-    void runAction(async () => {
-      const sc = await callServer('app_save_agent_quota', { ...payload, ...usageQueryArgs() });
-      if (sc) {
-        editingQuotaAgentId = undefined;
-        await applyMutationState(sc);
-        setToast(`已保存 ${agentId} 的额度配置`);
-      }
-    });
-    return;
-  }
+function setFormError(formId: ManagedFormId, message: string): void {
+  formErrors[formId] = message;
+  setToast(message, true);
+}
 
-  if (form.id === 'scheduling-form') {
-    let payload: Record<string, unknown>;
-    try {
-      payload = buildSchedulingUpdatePayload(fd);
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : String(err), true);
-      return;
-    }
-    void runAction(async () => {
-      const sc = await callServer('app_update_scheduling', {
-        ...payload,
-        ...usageQueryArgs(),
-      });
-      if (sc) {
-        await applyMutationState(sc);
-        setToast('已保存调度并发与容错配置');
-      }
-    });
-    return;
-  }
+function clearFormErrorFromEventTarget(target: EventTarget | null): void {
+  const element = target as HTMLElement | null;
+  if (!element || typeof element.closest !== 'function') return;
+  const container = element.closest<HTMLElement>('[data-form-container]');
+  if (!container) return;
+  const formId = container.dataset.formContainer || container.id;
+  if (!isManagedFormId(formId)) return;
+  if (formErrors[formId] === undefined) return;
+  delete formErrors[formId];
+  render();
+}
 
-  if (form.id !== 'agent-form') return;
-
-  let payload: Record<string, unknown>;
-  try {
-    const id = String(fd.get('id') ?? '').trim();
-    const existing = currentState?.settings.agents.find((a) => a.id === id);
-    payload = buildAgentSavePayload(fd, existing);
-  } catch (err) {
-    setToast(err instanceof Error ? err.message : String(err), true);
-    return;
-  }
-  const agentId = String(payload.id ?? '');
-  void runAction(async () => {
-    const sc = await callServer('app_save_agent', { ...payload, ...usageQueryArgs() });
-    if (sc) {
-      showAgentForm = false;
-      editingAgentId = undefined;
-      applyPayload(sc);
-      setToast(`已保存 Agent: ${agentId}`);
-    }
+async function callFormServer(
+  formId: ManagedFormId,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown> | undefined> {
+  let serverError: string | undefined;
+  const sc = await callServer(name, args, {
+    onError: (message) => {
+      serverError = message;
+      formErrors[formId] = message;
+    },
   });
+  if (!sc && !serverError && !closed) {
+    setFormError(formId, '服务端未返回保存结果，请重试');
+  }
+  return sc;
+}
+
+function handleFormSubmit(formId: string, container: HTMLElement): void {
+  if (!isManagedFormId(formId)) return;
+  const managedFormId = formId;
+  try {
+    if (busyAction) return;
+    delete formErrors[managedFormId];
+    const fields = collectFormFields(container);
+
+    if (managedFormId === 'quota-form') {
+      const payload = buildQuotaUpdatePayload(fields);
+      const agentId = String(payload.agentId ?? '');
+      void runAction(
+        async () => {
+          const sc = await callFormServer(managedFormId, 'app_save_agent_quota', {
+            ...payload,
+            ...usageQueryArgs(),
+          });
+          if (!sc) return;
+          delete formErrors[managedFormId];
+          editingQuotaAgentId = undefined;
+          await applyMutationState(sc);
+          setToast(`已保存 ${agentId} 的额度配置`);
+        },
+        (message) => {
+          formErrors[managedFormId] = message;
+        },
+      );
+      return;
+    }
+
+    if (managedFormId === 'scheduling-form') {
+      const payload = buildSchedulingUpdatePayload(fields);
+      void runAction(
+        async () => {
+          const sc = await callFormServer(managedFormId, 'app_update_scheduling', {
+            ...payload,
+            ...usageQueryArgs(),
+          });
+          if (!sc) return;
+          delete formErrors[managedFormId];
+          schedulingFormResetSeq += 1;
+          await applyMutationState(sc);
+          setToast('已保存调度并发与容错配置');
+        },
+        (message) => {
+          formErrors[managedFormId] = message;
+        },
+      );
+      return;
+    }
+
+    const id = String(fields.get('id') ?? '').trim();
+    const existing = currentState?.settings.agents.find((a) => a.id === id);
+    const payload = buildAgentSavePayload(fields, existing);
+    const agentId = String(payload.id ?? '');
+    void runAction(
+      async () => {
+        const sc = await callFormServer(managedFormId, 'app_save_agent', {
+          ...payload,
+          ...usageQueryArgs(),
+        });
+        if (!sc) return;
+        delete formErrors[managedFormId];
+        showAgentForm = false;
+        editingAgentId = undefined;
+        applyPayload(sc);
+        setToast(`已保存 Agent: ${agentId}`);
+      },
+      (message) => {
+        formErrors[managedFormId] = message;
+      },
+    );
+  } catch (err) {
+    setFormError(managedFormId, errorMessage(err));
+  }
 }
 
 document.addEventListener('click', (event) => {
@@ -1955,11 +2047,13 @@ document.addEventListener('click', (event) => {
   }
   if (action === 'edit-quota' || action === 'open-quota-form') {
     if (!id) return;
+    delete formErrors['quota-form'];
     editingQuotaAgentId = id;
     render();
     return;
   }
   if (action === 'cancel-quota-form') {
+    delete formErrors['quota-form'];
     editingQuotaAgentId = undefined;
     render();
     return;
@@ -1977,6 +2071,7 @@ document.addEventListener('click', (event) => {
         ...usageQueryArgs(),
       });
       if (sc) {
+        delete formErrors['quota-form'];
         editingQuotaAgentId = undefined;
         await applyMutationState(sc);
         setToast(`已清除 ${id} 的额度配置`);
@@ -1987,25 +2082,34 @@ document.addEventListener('click', (event) => {
   const submitFormId = action ? SUBMIT_ACTION_FORM_IDS[action] : undefined;
   if (submitFormId) {
     if (busyAction) return;
-    const form =
-      target.closest<HTMLFormElement>('form') ??
-      (document.getElementById(submitFormId) as HTMLFormElement | null);
-    if (form) handleFormSubmit(form);
+    const container =
+      target.closest<HTMLElement>('[data-form-container]') ??
+      document.getElementById(submitFormId);
+    if (!container) {
+      const message = `未找到表单容器 (${submitFormId})`;
+      formErrors[submitFormId] = message;
+      setToast(message, true);
+      return;
+    }
+    handleFormSubmit(submitFormId, container);
     return;
   }
   if (action === 'open-agent-form') {
+    delete formErrors['agent-form'];
     editingAgentId = undefined;
     showAgentForm = true;
     render();
     return;
   }
   if (action === 'edit-agent') {
+    delete formErrors['agent-form'];
     editingAgentId = id;
     showAgentForm = true;
     render();
     return;
   }
   if (action === 'close-agent-form') {
+    delete formErrors['agent-form'];
     showAgentForm = false;
     editingAgentId = undefined;
     render();
@@ -2110,9 +2214,13 @@ document.addEventListener('click', (event) => {
     const fieldName = target.dataset.field;
     const presetValue = target.dataset.value ?? '';
     if (!fieldName) return;
-    const form = target.closest('form');
-    if (!form) return;
-    const input = form.querySelector<HTMLInputElement>(`input[name="${CSS.escape(fieldName)}"]`);
+    const container =
+      target.closest<HTMLElement>('[data-form-container]') ??
+      document.getElementById('scheduling-form');
+    if (!container) return;
+    const input = container.querySelector<HTMLInputElement>(
+      `input[name="${CSS.escape(fieldName)}"]`,
+    );
     if (input) {
       input.value = presetValue;
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -2467,6 +2575,7 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  clearFormErrorFromEventTarget(event.target);
   const el = event.target as HTMLInputElement | null;
   if (!el || el.id !== 'agent-search-input') return;
   if (agentSearchQuery === el.value) return;
@@ -2490,6 +2599,7 @@ document.addEventListener(
 );
 
 document.addEventListener('change', (event) => {
+  clearFormErrorFromEventTarget(event.target);
   const el = event.target as HTMLSelectElement | null;
   if (!el) return;
 
@@ -2601,18 +2711,22 @@ document.addEventListener('keydown', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement)) return;
   if (NON_SUBMITTING_INPUT_TYPES.has(target.type)) return;
-  const form = target.closest<HTMLFormElement>('form');
-  if (!form || !MANAGED_FORM_IDS.has(form.id)) return;
+  const container = target.closest<HTMLElement>('[data-form-container]');
+  if (!container) return;
+  const formId = container.dataset.formContainer || container.id;
+  if (!isManagedFormId(formId)) return;
   event.preventDefault();
   if (busyAction) return;
-  handleFormSubmit(form);
+  handleFormSubmit(formId, container);
 });
 
 document.addEventListener('submit', (event) => {
-  const form = event.target as HTMLFormElement | null;
-  if (!form || !MANAGED_FORM_IDS.has(form.id)) return;
+  const target = event.target as HTMLElement | null;
+  const container = target?.closest<HTMLElement>('[data-form-container]');
+  if (!container) return;
+  const formId = container.dataset.formContainer || container.id;
+  if (!isManagedFormId(formId)) return;
   event.preventDefault();
-  handleFormSubmit(form);
 });
 
 function handleWindowResize(): void {

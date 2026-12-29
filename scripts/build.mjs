@@ -15,6 +15,8 @@ async function main() {
   if (existsSync(distDir)) {
     await rm(distDir, { recursive: true, force: true });
   }
+  const pkg = JSON.parse(await readFile(path.join(rootDir, 'package.json'), 'utf8'));
+  const define = { __APP_VERSION__: JSON.stringify(String(pkg.version ?? '0.11.3')) };
   await mkdir(path.dirname(serverOut), { recursive: true });
   await mkdir(path.dirname(uiOut), { recursive: true });
   await mkdir(path.dirname(powertoolsAdapterOut), { recursive: true });
@@ -29,6 +31,7 @@ async function main() {
     target: 'node22',
     format: 'esm',
     minify: false,
+    define,
     sourcemap: false,
     logLevel: 'info',
     banner: {
@@ -44,6 +47,7 @@ async function main() {
     target: 'es2022',
     format: 'esm',
     minify: true,
+    define,
     write: false,
     logLevel: 'info',
   });
@@ -79,6 +83,7 @@ async function main() {
     target: 'node22',
     format: 'esm',
     minify: false,
+    define,
     sourcemap: false,
     logLevel: 'info',
     banner: {
@@ -96,6 +101,7 @@ async function main() {
     target: 'node22',
     format: 'esm',
     minify: false,
+    define,
     sourcemap: false,
     logLevel: 'info',
   });

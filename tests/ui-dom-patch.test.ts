@@ -682,4 +682,130 @@ describe('patchElementHtml / morphChildren', () => {
     resetPatchCache(container);
     expect(patchElementHtml(container, html)).toBe(true);
   });
+
+  it('preserves unfocused user edits inside data-preserve-inputs containers across re-renders', () => {
+    const containerHtml = (
+      inputValue: string,
+      options?: {
+        class?: string;
+        disabled?: boolean;
+        checkbox?: boolean;
+        selected?: 'a' | 'b';
+        notes?: string;
+      },
+    ) =>
+      `<div data-key="agent-form:new"><div id="agent-form" class="ac-list${options?.class ? ` ${options.class}` : ''}" data-form-container="agent-form" data-preserve-inputs data-key="agent-form:new" role="region"><input class="ac-input" name="name" value="${inputValue}"${options?.disabled ? ' disabled' : ''} /><input type="checkbox" name="capabilities" value="vision"${options?.checkbox ? ' checked' : ''} /><select name="protocol"><option value="a"${options?.selected === 'a' ? ' selected' : ''}>A</option><option value="b"${options?.selected === 'b' ? ' selected' : ''}>B</option></select><textarea name="notes">${options?.notes ?? 'initial-notes'}</textarea></div></div>`;
+
+    const container = createContainer(
+      containerHtml('initial', { checkbox: true, selected: 'a', notes: 'initial-notes' }),
+    );
+    const wrapper = childElements(mockOf(container))[0]!;
+    const form = childElements(wrapper)[0]!;
+    const input = childElements(form)[0]!;
+    const checkbox = childElements(form)[1]!;
+    const select = childElements(form)[2]!;
+    const [optionA, optionB] = childElements(select);
+    const textarea = childElements(form)[3]!;
+    expect(optionA && optionB).toBeTruthy();
+    expect(input.value).toBe('initial');
+    expect(checkbox.checked).toBe(true);
+    select.selectedIndex = 0;
+    textarea.value = 'initial-notes';
+    expect(optionA!.selected).toBe(true);
+    expect(textarea.value).toBe('initial-notes');
+
+    // Simulate unfocused user edits across every control type.
+    mockDocument.activeElement = null;
+    input.value = 'typed-by-user';
+    checkbox.checked = false;
+    optionA!.selected = false;
+    optionB!.selected = true;
+    select.selectedIndex = 1;
+    textarea.value = 'user notes';
+
+    expect(
+      patchElementHtml(
+        container,
+        containerHtml('server-default', {
+          class: 'is-busy',
+          disabled: true,
+          checkbox: false,
+          selected: 'a',
+          notes: 'server notes',
+        }),
+      ),
+    ).toBe(true);
+
+    expect(childElements(mockOf(container))[0]).toBe(wrapper);
+    expect(childElements(wrapper)[0]).toBe(form);
+    expect(childElements(form)[0]).toBe(input);
+    expect(input.value).toBe('typed-by-user');
+    expect(input.getAttribute('value')).toBe('initial');
+    expect(input.hasAttribute('disabled')).toBe(true);
+    expect(checkbox.checked).toBe(false);
+    expect(optionA!.selected).toBe(false);
+    expect(optionB!.selected).toBe(true);
+    expect(select.selectedIndex).toBe(1);
+    expect(textarea.value).toBe('user notes');
+    // Non-control attributes still sync while inputs are preserved.
+    expect(form.getAttribute('class')).toBe('ac-list is-busy');
+  });
+
+  it('resets preserved inputs when the form data-key changes', () => {
+    const formHtml = (key: string, value: string) =>
+      `<div id="agent-form" class="ac-list" data-form-container="agent-form" data-preserve-inputs data-key="${key}" role="region"><input class="ac-input" name="name" value="${value}" /></div>`;
+
+    const container = createContainer(formHtml('agent-form:new', 'initial'));
+    const form = childElements(mockOf(container))[0]!;
+    const input = childElements(form)[0]!;
+    mockDocument.activeElement = null;
+    input.value = 'user-edit';
+
+    expect(patchElementHtml(container, formHtml('agent-form:other', 'other-default'))).toBe(true);
+    const nextForm = childElements(mockOf(container))[0]!;
+    expect(nextForm).not.toBe(form);
+    expect(nextForm.getAttribute('data-key')).toBe('agent-form:other');
+    const nextInput = childElements(nextForm)[0]!;
+    expect(nextInput).not.toBe(input);
+    expect(nextInput.value).toBe('other-default');
+
+    const schedulingHtml = (key: string) =>
+      `<div id="scheduling-form" class="ac-list" data-form-container="scheduling-form" data-preserve-inputs data-key="${key}" role="region"><input name="maxConcurrentTasks" value="4" /></div>`;
+    const schedulingContainer = createContainer(schedulingHtml('scheduling-form:0'));
+    const schedulingForm = childElements(mockOf(schedulingContainer))[0]!;
+    const schedulingInput = childElements(schedulingForm)[0]!;
+    mockDocument.activeElement = null;
+    schedulingInput.value = '99';
+
+    expect(patchElementHtml(schedulingContainer, schedulingHtml('scheduling-form:1'))).toBe(true);
+    const nextSchedulingForm = childElements(mockOf(schedulingContainer))[0]!;
+    expect(nextSchedulingForm).not.toBe(schedulingForm);
+    expect(childElements(nextSchedulingForm)[0]!.value).toBe('4');
+  });
+
+  it('does not preserve unfocused edits for controls outside data-preserve-inputs', () => {
+    const html = (searchValue: string, selected: 'a' | 'b') =>
+      `<div data-key="agent-group"><div id="agent-form" data-form-container="agent-form" data-preserve-inputs data-key="agent-form:new" role="region"><input name="name" value="form-initial" /></div><select data-action="set-agent-model"><option value="a"${selected === 'a' ? ' selected' : ''}>A</option><option value="b"${selected === 'b' ? ' selected' : ''}>B</option></select><input id="agent-search-input" value="${searchValue}" /></div>`;
+
+    const container = createContainer(html('search-initial', 'a'));
+    const group = childElements(mockOf(container))[0]!;
+    const form = childElements(group)[0]!;
+    const formInput = childElements(form)[0]!;
+    const externalSelect = childElements(group)[1]!;
+    const [optionA, optionB] = childElements(externalSelect);
+    const searchInput = childElements(group)[2]!;
+    expect(optionA && optionB).toBeTruthy();
+
+    mockDocument.activeElement = null;
+    formInput.value = 'form-user-edit';
+    searchInput.value = 'search-user-edit';
+    optionA!.selected = true;
+    optionB!.selected = false;
+
+    expect(patchElementHtml(container, html('search-server', 'b'))).toBe(true);
+    expect(formInput.value).toBe('form-user-edit');
+    expect(searchInput.value).toBe('search-server');
+    expect(optionA!.selected).toBe(false);
+    expect(optionB!.selected).toBe(true);
+  });
 });

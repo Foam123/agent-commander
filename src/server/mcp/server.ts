@@ -17,6 +17,7 @@ import type {
   ToolProfile,
   UsageDashboardSummary,
 } from '../../shared/types.js';
+import { APP_VERSION } from '../../shared/version.js';
 import { isTransientProbeTimeoutError } from '../adapters/acp-adapter.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import {
@@ -721,7 +722,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
 
   const server = new McpServer({
     name: 'agent-commander',
-    version: '0.11.2',
+    version: APP_VERSION,
   });
   installAppToolCapture(server, appToolRegistry);
 

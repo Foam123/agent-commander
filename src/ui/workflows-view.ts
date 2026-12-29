@@ -22,6 +22,7 @@ import type {
   WorkflowRecord,
   WorkflowStatus,
 } from '../shared/types.js';
+import { APP_VERSION } from '../shared/version.js';
 
 const DAG_NODE_WIDTH = 196;
 const DAG_NODE_HEIGHT = 68;
@@ -1649,10 +1650,18 @@ export function renderHeaderView(state: DashboardState, busyAction: boolean): st
   const commanderEnabled = settings.commanderEnabled;
   const permissionSuffix = settings.enforceSettingsPermission ? '(强制)' : '';
   const permissionText = `${permissionTierLabel(settings.defaultPermission)}${permissionSuffix} · Worktree ${settings.autoWorktree ? '开' : '关'}`;
+  const uiVersion = APP_VERSION;
+  const serverVersion = state.serverVersion;
+  const versionMismatch =
+    typeof serverVersion === 'string' &&
+    serverVersion.length > 0 &&
+    serverVersion !== uiVersion;
   return `
     <header class="ac-header">
       <div class="ac-brand">
         <span class="ac-brand-title">Agent Commander</span>
+        <span class="ac-version-badge" data-ui-version="${escapeHtml(uiVersion)}" title="前端面板版本">v${escapeHtml(uiVersion)}</span>
+        ${versionMismatch ? `<span class="ac-version-badge ac-version-badge--warn" data-server-version="${escapeHtml(serverVersion ?? '')}" title="服务端版本与当前前端面板不一致，请刷新面板">服务端 v${escapeHtml(serverVersion ?? '')} · 请刷新面板</span>` : ''}
         <button class="ac-toggle ac-commander-toggle ${commanderEnabled ? 'is-on' : 'is-off'}" data-action="toggle-commander" aria-pressed="${commanderEnabled ? 'true' : 'false'}" title="点击切换指挥模式" ${disabled}>
           <span class="ac-dot ${commanderEnabled ? 'ac-dot--on' : ''}"></span>
           <span>${commanderEnabled ? '指挥中' : '已暂停'}</span>
@@ -1705,11 +1714,14 @@ export function renderAgentForm(options: {
   editing?: AgentConfig | undefined;
   runtimeInfo?: AgentRuntimeInfo | undefined;
   busyAction: boolean;
+  formError?: string | undefined;
 }): string {
   if (!options.show) return '';
   const editing = options.editing;
   const busyAction = options.busyAction;
+  const formError = options.formError;
   const isEdit = Boolean(editing);
+  const formKeySuffix = escapeHtml(editing?.id ?? 'new');
   const protocol = editing?.protocol ?? 'acp';
   const fallbackCommands = editing?.fallbackCommands?.join(', ') ?? '';
   const cliArgs = editing?.cliOptions?.argsTemplate?.join(' ') ?? '-p {{prompt}}';
@@ -1738,12 +1750,12 @@ export function renderAgentForm(options: {
     : undefined;
 
   return `
-    <div class="ac-card" style="border-color: var(--ac-accent);">
+    <div class="ac-card" style="border-color: var(--ac-accent);" data-key="agent-form-card:${formKeySuffix}">
       <div class="ac-card-row">
         <strong>${isEdit ? `编辑 Agent: ${escapeHtml(editing!.id)}` : '注册自定义外部 Agent'}</strong>
         <button type="button" class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>
       </div>
-      <form id="agent-form" class="ac-list" style="gap:8px;">
+      <div id="agent-form" class="ac-list" style="gap:8px;" data-form-container="agent-form" data-preserve-inputs data-key="agent-form:${formKeySuffix}" role="region">
         <div class="ac-grid">
           <div class="ac-field">
             <label class="ac-label">ID (唯一标识)</label>
@@ -1848,8 +1860,10 @@ export function renderAgentForm(options: {
         </div>
         <div class="ac-control-group">
           <button type="button" class="ac-btn ac-btn--primary" data-action="submit-agent-form" ${busyAction ? 'disabled' : ''}>保存并探测</button>
+          ${busyAction ? '<span class="ac-muted ac-form-busy">保存中…</span>' : ''}
+          ${formError ? `<div class="ac-form-error" role="alert">${escapeHtml(formError)}</div>` : ''}
         </div>
-      </form>
+      </div>
     </div>
   `;
 }
@@ -1944,6 +1958,9 @@ export interface AgentsTabViewOptions {
   editingAgentId?: string | undefined;
   searchQuery?: string | undefined;
   experimentalExpanded?: boolean | undefined;
+  schedulingFormKey?: number | undefined;
+  agentFormError?: string | undefined;
+  schedulingFormError?: string | undefined;
 }
 
 export function renderAgentsTabView(
@@ -2123,7 +2140,7 @@ export function renderAgentsTabView(
   const groupsHtml =
     !showTopGroup && !uninstalledDetailsHtml && !experimentalDetailsHtml
       ? `<div class="ac-empty ac-empty--compact">未找到匹配 “${escapeHtml(searchQuery)}” 的 Agent。可尝试搜索 ID、名称、命令、协议、描述或等级 (Tier 1 / Tier 2 / Community)。</div>`
-      : `<div class="ac-agent-group">
+      : `<div class="ac-agent-group" data-key="agent-group">
           ${
             showTopGroup
               ? `<div class="ac-group-label">已检测 / 自定义 Agent (${visibleAgents.length})</div>
@@ -2140,7 +2157,7 @@ export function renderAgentsTabView(
 
   return `
     <div class="ac-list">
-      <div class="ac-card ac-runtime-config">
+      <div class="ac-card ac-runtime-config" data-key="runtime-config">
         <div class="ac-card-row">
           <strong>运行配置与默认路由</strong>
           <button class="ac-btn ac-btn--sm" data-action="open-agent-form" ${disabled}>+ 注册外部 Agent</button>
@@ -2204,13 +2221,19 @@ export function renderAgentsTabView(
         </div>
       </div>
 
-      ${renderSchedulingSettingsCard(state, busyAction)}
+      ${renderSchedulingSettingsCard(state, busyAction, {
+        schedulingFormKey: options.schedulingFormKey ?? 0,
+        ...(options.schedulingFormError !== undefined
+          ? { schedulingFormError: options.schedulingFormError }
+          : {}),
+      })}
 
       ${renderAgentForm({
         show: Boolean(options.showAgentForm),
         editing: editingAgent,
         runtimeInfo: editingAgentRuntime,
         busyAction,
+        ...(options.agentFormError !== undefined ? { formError: options.agentFormError } : {}),
       })}
 
       <div class="ac-agent-search" data-key="agent-search">
@@ -2279,12 +2302,20 @@ function renderTimeoutPresetBar(
   </div>`;
 }
 
+export interface SchedulingSettingsCardOptions {
+  schedulingFormKey?: number | undefined;
+  schedulingFormError?: string | undefined;
+}
+
 export function renderSchedulingSettingsCard(
   state: DashboardState,
   busyAction: boolean,
+  options: SchedulingSettingsCardOptions = {},
 ): string {
   const schedulingSettings = state.settings.scheduling;
   const snapshot = state.scheduling;
+  const schedulingFormKey = options.schedulingFormKey ?? 0;
+  const schedulingFormError = options.schedulingFormError;
   const maxConcurrentTasks =
     schedulingSettings?.maxConcurrentTasks ?? snapshot?.maxConcurrentTasks ?? 4;
   const perAgentMap: Record<string, number> = {
@@ -2347,13 +2378,13 @@ export function renderSchedulingSettingsCard(
   }
 
   return `
-    <div class="ac-card ac-sched-settings-card">
+    <div class="ac-card ac-sched-settings-card" data-key="sched-settings-card">
       <details class="ac-sched-settings" data-preserve-open data-key="sched-settings">
         <summary class="ac-sched-settings-summary">
           <strong>调度并发与容错配置</strong>
           <span class="ac-muted ac-mono">${escapeHtml(summaryParts.join(' · '))}</span>
         </summary>
-        <form id="scheduling-form" class="ac-list" style="gap:8px;">
+        <div id="scheduling-form" class="ac-list" style="gap:8px;" data-form-container="scheduling-form" data-preserve-inputs data-key="scheduling-form:${escapeHtml(String(schedulingFormKey))}" role="region">
           <input type="hidden" name="__agentIds" value="${escapeHtml(agentIds.join(','))}" />
           <div class="ac-grid">
             <div class="ac-field">
@@ -2393,15 +2424,89 @@ export function renderSchedulingSettingsCard(
           </div>
           <div class="ac-control-group">
             <button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-scheduling-form" ${busyAction ? 'disabled' : ''}>保存调度配置</button>
+            ${busyAction ? '<span class="ac-muted ac-form-busy">保存中…</span>' : ''}
             <span class="ac-muted">保存后立即生效并持久化到调度配置 (app_update_scheduling)</span>
+            ${schedulingFormError ? `<div class="ac-form-error" role="alert">${escapeHtml(schedulingFormError)}</div>` : ''}
           </div>
-        </form>
+        </div>
       </details>
     </div>
   `;
 }
 
-export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unknown> {
+export interface FormFieldReader {
+  get(name: string): unknown;
+  getAll(name: string): unknown[];
+  has(name: string): boolean;
+}
+
+const SKIPPED_FORM_INPUT_TYPES = new Set(['button', 'submit', 'reset', 'image', 'file']);
+
+export function collectFormFields(container: ParentNode): FormFieldReader {
+  const values = new Map<string, unknown[]>();
+  const append = (name: string, value: unknown): void => {
+    const existing = values.get(name);
+    if (existing) existing.push(value);
+    else values.set(name, [value]);
+  };
+  const controls = container.querySelectorAll<HTMLElement>(
+    'input[name], select[name], textarea[name]',
+  );
+  for (const element of Array.from(controls)) {
+    const name = String(
+      (element as { name?: unknown }).name ?? element.getAttribute('name') ?? '',
+    );
+    if (!name) continue;
+    if ((element as HTMLInputElement).disabled === true) continue;
+    const tag = element.tagName.toUpperCase();
+    if (tag === 'INPUT') {
+      const input = element as HTMLInputElement;
+      const type = (input.type || 'text').toLowerCase();
+      if (SKIPPED_FORM_INPUT_TYPES.has(type)) continue;
+      if (type === 'checkbox' || type === 'radio') {
+        if (input.checked !== true) continue;
+        append(name, input.value || 'on');
+        continue;
+      }
+      append(name, input.value);
+      continue;
+    }
+    if (tag === 'SELECT') {
+      const select = element as HTMLSelectElement;
+      if (select.multiple) {
+        if (select.selectedOptions) {
+          for (const option of Array.from(select.selectedOptions)) {
+            append(name, option.value);
+          }
+        } else if (select.options) {
+          for (const option of Array.from(select.options)) {
+            if (option.selected) append(name, option.value);
+          }
+        }
+      } else {
+        append(name, select.value);
+      }
+      continue;
+    }
+    if (tag === 'TEXTAREA') {
+      append(name, (element as HTMLTextAreaElement).value);
+    }
+  }
+  return {
+    get(name: string): unknown {
+      const entries = values.get(name);
+      return entries && entries.length > 0 ? entries[0] : null;
+    },
+    getAll(name: string): unknown[] {
+      return values.get(name) ?? [];
+    },
+    has(name: string): boolean {
+      return values.has(name);
+    },
+  };
+}
+
+export function buildSchedulingUpdatePayload(fd: FormFieldReader): Record<string, unknown> {
   const maxConcurrentRaw = String(fd.get('maxConcurrentTasks') ?? '').trim();
   const maxConcurrentTasks = Number(maxConcurrentRaw);
   if (!maxConcurrentRaw || !Number.isInteger(maxConcurrentTasks) || maxConcurrentTasks < 1) {
@@ -2490,7 +2595,7 @@ export function buildSchedulingUpdatePayload(fd: FormData): Record<string, unkno
 }
 
 export function buildAgentSavePayload(
-  fd: FormData,
+  fd: FormFieldReader,
   existing?: AgentConfig,
 ): Record<string, unknown> {
   const id = String(fd.get('id') ?? '').trim();
@@ -2566,7 +2671,7 @@ export function buildAgentSavePayload(
   return payload;
 }
 
-export function buildQuotaUpdatePayload(fd: FormData): Record<string, unknown> {
+export function buildQuotaUpdatePayload(fd: FormFieldReader): Record<string, unknown> {
   const agentId = String(fd.get('agentId') ?? '').trim();
   if (!agentId) {
     throw new Error('Agent ID 不能为空');

@@ -12,10 +12,12 @@ import type {
   WorkflowNode,
   WorkflowRecord,
 } from '../src/shared/types.js';
+import { APP_VERSION } from '../src/shared/version.js';
 import {
   buildAgentSavePayload,
   buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
+  collectFormFields,
   isAttentionTask,
   isAttentionWorkflow,
   renderAgentsTabView,
@@ -966,7 +968,7 @@ describe('enforceSettingsPermission and timeout presets UI', () => {
 });
 
 describe('sandbox-safe form submission (Issue #3)', () => {
-  it('renders type=button action buttons for agent and scheduling forms without native submit buttons', () => {
+  it('renders div form containers with type=button action buttons and no native form elements', () => {
     const agentHtml = renderAgentsTabView(makeState(), {
       busyAction: false,
       showAgentForm: true,
@@ -977,8 +979,16 @@ describe('sandbox-safe form submission (Issue #3)', () => {
     expect(agentHtml).toContain(
       '<button type="button" class="ac-btn ac-btn--sm" data-action="close-agent-form">取消</button>',
     );
+    expect(agentHtml).not.toContain('<form');
     expect(agentHtml).not.toContain('type="submit"');
-    const agentForm = agentHtml.match(/<form id="agent-form"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(agentHtml).toContain(
+      '<div id="agent-form" class="ac-list" style="gap:8px;" data-form-container="agent-form" data-preserve-inputs data-key="agent-form:new" role="region">',
+    );
+    const agentFormStart = agentHtml.indexOf('<div id="agent-form"');
+    const agentFormEnd = agentHtml.indexOf('id="agent-search-input"', agentFormStart);
+    expect(agentFormStart).toBeGreaterThan(-1);
+    expect(agentFormEnd).toBeGreaterThan(agentFormStart);
+    const agentForm = agentHtml.slice(agentFormStart, agentFormEnd);
     expect(agentForm).not.toBe('');
     const agentButtons = agentForm.match(/<button\b[^>]*>/g) ?? [];
     expect(agentButtons.length).toBeGreaterThan(0);
@@ -990,9 +1000,14 @@ describe('sandbox-safe form submission (Issue #3)', () => {
     expect(schedulingHtml).toMatch(
       /<button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-scheduling-form"[^>]*>保存调度配置<\/button>/,
     );
+    expect(schedulingHtml).not.toContain('<form');
     expect(schedulingHtml).not.toContain('type="submit"');
-    const schedulingForm =
-      schedulingHtml.match(/<form id="scheduling-form"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(schedulingHtml).toContain(
+      '<div id="scheduling-form" class="ac-list" style="gap:8px;" data-form-container="scheduling-form" data-preserve-inputs data-key="scheduling-form:0" role="region">',
+    );
+    const schedulingFormStart = schedulingHtml.indexOf('<div id="scheduling-form"');
+    expect(schedulingFormStart).toBeGreaterThan(-1);
+    const schedulingForm = schedulingHtml.slice(schedulingFormStart);
     expect(schedulingForm).not.toBe('');
     const schedulingButtons = schedulingForm.match(/<button\b[^>]*>/g) ?? [];
     expect(schedulingButtons.length).toBeGreaterThan(0);
@@ -1005,35 +1020,62 @@ describe('sandbox-safe form submission (Issue #3)', () => {
       showAgentForm: true,
     });
     expect(busyAgentHtml).toMatch(/data-action="submit-agent-form" disabled>保存并探测<\/button>/);
+    expect(busyAgentHtml).toContain('<span class="ac-muted ac-form-busy">保存中…</span>');
     const busySchedulingHtml = renderSchedulingSettingsCard(makeState(), true);
     expect(busySchedulingHtml).toMatch(
       /data-action="submit-scheduling-form" disabled>保存调度配置<\/button>/,
     );
+    expect(busySchedulingHtml).toContain('<span class="ac-muted ac-form-busy">保存中…</span>');
   });
 
-  it('keeps form elements in UI source and removes every native submit button', () => {
+  it('keeps stable data-key anchors and supports scheduling form reset keys', () => {
+    const html = renderAgentsTabView(makeState(), { busyAction: false });
+    expect(html).toContain('data-key="runtime-config"');
+    expect(html).toContain('data-key="sched-settings-card"');
+    expect(html).toContain('data-key="agent-group"');
+    expect(html).toContain('data-key="scheduling-form:0"');
+
+    const resetHtml = renderAgentsTabView(makeState(), {
+      busyAction: false,
+      schedulingFormKey: 3,
+    });
+    expect(resetHtml).toContain('data-key="scheduling-form:3"');
+
+    const editHtml = renderAgentsTabView(makeState(), {
+      busyAction: false,
+      showAgentForm: true,
+      editingAgentId: 'dsh',
+    });
+    expect(editHtml).toContain('data-key="agent-form-card:dsh"');
+    expect(editHtml).toContain('data-key="agent-form:dsh"');
+  });
+
+  it('eliminates form tags, submit buttons, and FormData from panel UI sources', () => {
     const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
     const workflowsSource = readFileSync(resolve('src/ui/workflows-view.ts'), 'utf8');
-    expect(mainSource).not.toMatch(/type\s*=\s*["']submit["']/i);
-    expect(workflowsSource).not.toMatch(/type\s*=\s*["']submit["']/i);
+
+    for (const source of [mainSource, workflowsSource]) {
+      expect(source).not.toMatch(/<form\b/i);
+      expect(source).not.toContain('</form>');
+      expect(source).not.toMatch(/type\s*=\s*["']submit["']/i);
+      expect(source).not.toMatch(/new\s+FormData\s*\(/);
+    }
 
     expect(mainSource).toMatch(
       /<button type="button"[^>]*data-action="submit-quota-form"[^>]*>保存额度配置<\/button>/,
     );
-    const quotaStart = mainSource.indexOf('<form id="quota-form"');
-    const quotaEnd = mainSource.indexOf('</form>', quotaStart);
-    const quotaForm = mainSource.slice(quotaStart, quotaEnd);
-    expect(quotaForm).not.toBe('');
-    expect(quotaForm).toContain('data-action="submit-quota-form"');
-    for (const tag of quotaForm.match(/<button\b[^>]*>/g) ?? []) {
-      expect(tag).toContain('type="button"');
-    }
-
-    expect(workflowsSource).toContain('<form id="agent-form"');
-    expect(workflowsSource).toContain('<form id="scheduling-form"');
-    expect(mainSource).toContain('handleFormSubmit(form)');
+    expect(mainSource).toContain('<div id="quota-form"');
+    expect(mainSource).toContain('data-form-container="quota-form"');
+    expect(mainSource).toContain('data-preserve-inputs');
+    expect(mainSource).toContain('data-key="quota-form:${escapeHtml(item.agentId)}"');
+    expect(mainSource).toContain('collectFormFields(container)');
+    expect(mainSource).toContain('handleFormSubmit(submitFormId, container)');
+    expect(mainSource).toContain('schedulingFormResetSeq += 1');
     expect(mainSource).toContain("document.addEventListener('keydown'");
     expect(mainSource).toContain("document.addEventListener('submit'");
+
+    expect(workflowsSource).toContain('<div id="agent-form"');
+    expect(workflowsSource).toContain('<div id="scheduling-form"');
   });
 
   it('prevents default on Enter keydown before the busy guard in managed forms', () => {
@@ -1043,11 +1085,233 @@ describe('sandbox-safe form submission (Issue #3)', () => {
     expect(keydownStart).toBeGreaterThanOrEqual(0);
     expect(keydownEnd).toBeGreaterThan(keydownStart);
     const keydownHandler = mainSource.slice(keydownStart, keydownEnd);
+    expect(keydownHandler).toContain("closest<HTMLElement>('[data-form-container]')");
+    expect(keydownHandler).toContain('container.dataset.formContainer || container.id');
     const preventDefaultIndex = keydownHandler.indexOf('event.preventDefault();');
     const busyGuardIndex = keydownHandler.indexOf('if (busyAction) return;');
     expect(preventDefaultIndex).toBeGreaterThanOrEqual(0);
     expect(busyGuardIndex).toBeGreaterThanOrEqual(0);
     expect(preventDefaultIndex).toBeLessThan(busyGuardIndex);
+  });
+});
+
+describe('collectFormFields', () => {
+  interface MockFormControl {
+    tagName: string;
+    name: string;
+    type?: string;
+    value?: string;
+    checked?: boolean;
+    disabled?: boolean;
+    readOnly?: boolean;
+    multiple?: boolean;
+    selectedOptions?: ReadonlyArray<{ value: string }>;
+  }
+
+  function makeMockFormContainer(controls: MockFormControl[]): ParentNode {
+    return {
+      querySelectorAll: () => controls as unknown as NodeListOf<Element>,
+    } as unknown as ParentNode;
+  }
+
+  it('reads inputs, readonly id, checkboxes/radios, single/multiple selects, and textareas', () => {
+    const container = makeMockFormContainer([
+      { tagName: 'INPUT', name: 'id', value: 'readonly-agent', readOnly: true },
+      { tagName: 'INPUT', name: 'name', value: 'Readonly Agent' },
+      { tagName: 'INPUT', name: 'disabledField', value: 'skip-me', disabled: true },
+      {
+        tagName: 'INPUT',
+        name: 'capabilities',
+        type: 'checkbox',
+        value: 'computer-use',
+        checked: true,
+      },
+      { tagName: 'INPUT', name: 'capabilities', type: 'checkbox', value: 'vision', checked: false },
+      {
+        tagName: 'INPUT',
+        name: 'capabilities',
+        type: 'checkbox',
+        value: 'browser',
+        checked: true,
+      },
+      { tagName: 'INPUT', name: 'fallbackFlag', type: 'checkbox', checked: true },
+      { tagName: 'INPUT', name: 'mode', type: 'radio', value: 'first', checked: false },
+      { tagName: 'INPUT', name: 'mode', type: 'radio', checked: true },
+      { tagName: 'INPUT', name: 'ignoredSubmit', type: 'submit', value: 'go' },
+      { tagName: 'INPUT', name: 'ignoredFile', type: 'file', value: 'x.txt' },
+      { tagName: 'SELECT', name: 'enforcement', value: 'block' },
+      {
+        tagName: 'SELECT',
+        name: 'multi',
+        multiple: true,
+        selectedOptions: [{ value: 'x' }, { value: 'z' }],
+      },
+      { tagName: 'TEXTAREA', name: 'notes', value: 'line1\nline2' },
+    ]);
+    const fields = collectFormFields(container);
+    expect(fields.get('id')).toBe('readonly-agent');
+    expect(fields.has('disabledField')).toBe(false);
+    expect(fields.get('disabledField')).toBeNull();
+    expect(fields.getAll('capabilities')).toEqual(['computer-use', 'browser']);
+    expect(fields.getAll('fallbackFlag')).toEqual(['on']);
+    expect(fields.getAll('mode')).toEqual(['on']);
+    expect(fields.has('ignoredSubmit')).toBe(false);
+    expect(fields.getAll('ignoredFile')).toEqual([]);
+    expect(fields.get('enforcement')).toBe('block');
+    expect(fields.getAll('multi')).toEqual(['x', 'z']);
+    expect(fields.get('notes')).toBe('line1\nline2');
+  });
+
+  it('feeds collected fields directly into agent, quota, and scheduling payload builders', () => {
+    const agentFields = collectFormFields(
+      makeMockFormContainer([
+        { tagName: 'INPUT', name: 'id', value: 'mock-acp' },
+        { tagName: 'INPUT', name: 'name', value: 'Mock ACP' },
+        { tagName: 'SELECT', name: 'protocol', value: 'acp' },
+        { tagName: 'INPUT', name: 'command', value: 'mock-acp-bin' },
+        { tagName: 'INPUT', name: 'args', value: '--profile acp --verbose' },
+        {
+          tagName: 'INPUT',
+          name: 'capabilities',
+          type: 'checkbox',
+          value: 'vision',
+          checked: true,
+        },
+        {
+          tagName: 'INPUT',
+          name: 'capabilities',
+          type: 'checkbox',
+          value: 'browser',
+          checked: false,
+        },
+        { tagName: 'INPUT', name: 'defaultModel', value: 'deepseek-reasoner' },
+        { tagName: 'INPUT', name: 'defaultReasoningEffort', value: 'high' },
+      ]),
+    );
+    expect(buildAgentSavePayload(agentFields)).toEqual({
+      id: 'mock-acp',
+      name: 'Mock ACP',
+      protocol: 'acp',
+      command: 'mock-acp-bin',
+      args: ['--profile', 'acp', '--verbose'],
+      enabled: true,
+      capabilities: ['vision'],
+      defaultModel: 'deepseek-reasoner',
+      defaultReasoningEffort: 'high',
+    });
+
+    const quotaFields = collectFormFields(
+      makeMockFormContainer([
+        { tagName: 'INPUT', name: 'agentId', type: 'hidden', value: 'dsh' },
+        { tagName: 'INPUT', name: 'dailyTokenLimit', type: 'number', value: '2000000' },
+        { tagName: 'INPUT', name: 'warnThresholdPct', type: 'number', value: '85' },
+        { tagName: 'SELECT', name: 'enforcement', value: 'block' },
+        { tagName: 'SELECT', name: 'currency', value: 'CNY' },
+        { tagName: 'INPUT', name: 'inputPerMillion', type: 'number', value: '2' },
+        { tagName: 'INPUT', name: 'outputPerMillion', type: 'number', value: '8' },
+      ]),
+    );
+    expect(buildQuotaUpdatePayload(quotaFields)).toEqual({
+      agentId: 'dsh',
+      dailyTokenLimit: 2_000_000,
+      warnThresholdPct: 85,
+      enforcement: 'block',
+      pricing: {
+        currency: 'CNY',
+        inputPerMillion: 2,
+        outputPerMillion: 8,
+      },
+    });
+
+    const schedulingFields = collectFormFields(
+      makeMockFormContainer([
+        { tagName: 'INPUT', name: '__agentIds', type: 'hidden', value: 'dsh,claude-cli' },
+        { tagName: 'INPUT', name: 'maxConcurrentTasks', type: 'number', value: '4' },
+        { tagName: 'INPUT', name: 'rpmBackoffMaxWaitMs', type: 'number', value: '65000' },
+        { tagName: 'INPUT', name: 'rpmBackoffEnabled', type: 'checkbox', checked: true },
+        { tagName: 'INPUT', name: 'defaultTaskTimeoutMs', type: 'number', value: '7200000' },
+        { tagName: 'INPUT', name: 'maxTaskTimeoutMs', type: 'number', value: '14400000' },
+        { tagName: 'INPUT', name: 'defaultIdleTimeoutMs', type: 'number', value: '900000' },
+        { tagName: 'INPUT', name: 'perAgentIdleTimeout:dsh', type: 'number', value: '0' },
+        { tagName: 'INPUT', name: 'perAgentIdleTimeout:claude-cli', type: 'number', value: '' },
+        {
+          tagName: 'INPUT',
+          name: 'fallbackChain:dsh',
+          type: 'text',
+          value: 'kimi-acp, dsh:deepseek-reasoner',
+        },
+      ]),
+    );
+    expect(buildSchedulingUpdatePayload(schedulingFields)).toMatchObject({
+      maxConcurrentTasks: 4,
+      rpmBackoffEnabled: true,
+      rpmBackoffMaxWaitMs: 65000,
+      defaultTaskTimeoutMs: 7_200_000,
+      maxTaskTimeoutMs: 14_400_000,
+      defaultIdleTimeoutMs: 900_000,
+      perAgentIdleTimeoutMs: { dsh: 0, 'claude-cli': null },
+      fallbackChains: {
+        dsh: [
+          { agentId: 'kimi-acp' },
+          { agentId: 'dsh', model: 'deepseek-reasoner' },
+        ],
+        'claude-cli': [],
+      },
+    });
+  });
+});
+
+describe('inline form feedback', () => {
+  it('renders inline form errors and busy indicators near submit controls', () => {
+    const agentHtml = renderAgentsTabView(makeState(), {
+      busyAction: false,
+      showAgentForm: true,
+      agentFormError: '显示名称不能为空',
+    });
+    expect(agentHtml).toContain('<div class="ac-form-error" role="alert">显示名称不能为空</div>');
+
+    const schedulingHtml = renderSchedulingSettingsCard(makeState(), false, {
+      schedulingFormError: '默认任务超时不能大于最大任务超时上限',
+    });
+    expect(schedulingHtml).toContain(
+      '<div class="ac-form-error" role="alert">默认任务超时不能大于最大任务超时上限</div>',
+    );
+
+    const noErrorHtml = renderAgentsTabView(makeState(), {
+      busyAction: false,
+      showAgentForm: true,
+    });
+    expect(noErrorHtml).not.toContain('ac-form-error');
+    expect(noErrorHtml).not.toContain('ac-form-busy');
+
+    const busySchedulingHtml = renderSchedulingSettingsCard(makeState(), true);
+    expect(busySchedulingHtml).toContain('<span class="ac-muted ac-form-busy">保存中…</span>');
+
+    const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+    expect(mainSource).toContain("const formError = formErrors['quota-form']");
+    expect(mainSource).toContain('class="ac-form-error"');
+    expect(mainSource).toContain('class="ac-muted ac-form-busy"');
+  });
+});
+
+describe('panel version badge', () => {
+  it('renders UI version badge and server version mismatch warning', () => {
+    const html = renderHeaderView(makeState(), false);
+    expect(html).toContain(`data-ui-version="${APP_VERSION}"`);
+    expect(html).toContain(`>v${APP_VERSION}</span>`);
+    expect(html).not.toContain('请刷新面板');
+
+    const sameVersionHtml = renderHeaderView(makeState({ serverVersion: APP_VERSION }), false);
+    expect(sameVersionHtml).not.toContain('请刷新面板');
+
+    const staleVersion = `${APP_VERSION}-stale`;
+    const mismatchHtml = renderHeaderView(makeState({ serverVersion: staleVersion }), false);
+    expect(mismatchHtml).toContain(`服务端 v${staleVersion} · 请刷新面板`);
+    expect(mismatchHtml).toContain('ac-version-badge--warn');
+
+    const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+    expect(mainSource).toContain('ac-panel-footer');
+    expect(mainSource).toContain('version: APP_VERSION');
   });
 });
 

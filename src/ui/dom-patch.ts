@@ -1,5 +1,7 @@
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const FOCUS_PRESERVE_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
+const PRESERVE_INPUT_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
+const PRESERVED_CONTROL_ATTRIBUTES = new Set(['value', 'checked', 'selected']);
 const SCROLL_PRESERVE_CLASSES = new Set(['ac-dag-wrap', 'ac-pre', 'ac-modal-body']);
 
 const patchCache = new WeakMap<HTMLElement, string>();
@@ -28,6 +30,24 @@ function shouldPreserveDetailsOpen(existing: Element, next: Element): boolean {
 function isFocusedFormControl(element: Element): boolean {
   if (!FOCUS_PRESERVE_TAGS.has(element.tagName.toUpperCase())) return false;
   return typeof document !== 'undefined' && document.activeElement === element;
+}
+
+function isInsidePreservedForm(element: Element): boolean {
+  let current: Node | null = element.parentNode;
+  while (current) {
+    if (isElementNode(current) && current.hasAttribute('data-preserve-inputs')) {
+      return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+function isPreservedFormControl(element: Element): boolean {
+  return (
+    PRESERVE_INPUT_TAGS.has(element.tagName.toUpperCase()) &&
+    isInsidePreservedForm(element)
+  );
 }
 
 function shouldPreserveScroll(element: Element): boolean {
@@ -124,10 +144,12 @@ function restoreControlState(element: Element, state: SavedControlState): void {
 function syncAttributes(existing: Element, next: Element): void {
   const preserveOpen = shouldPreserveDetailsOpen(existing, next);
   const focusedControl = isFocusedFormControl(existing);
+  const preservedControl = isPreservedFormControl(existing);
 
   for (const attr of Array.from(existing.attributes)) {
     const name = attr.name;
     if (preserveOpen && name === 'open') continue;
+    if (preservedControl && PRESERVED_CONTROL_ATTRIBUTES.has(name)) continue;
     if (!next.hasAttribute(name)) {
       existing.removeAttribute(name);
     }
@@ -138,6 +160,8 @@ function syncAttributes(existing: Element, next: Element): void {
     if (preserveOpen && name === 'open') continue;
     // Never clobber what the user is currently typing/selecting.
     if (focusedControl && (name === 'value' || name === 'checked')) continue;
+    // Open forms keep live control state; server defaults must not overwrite user edits.
+    if (preservedControl && PRESERVED_CONTROL_ATTRIBUTES.has(name)) continue;
     const value = attr.value;
     if (existing.getAttribute(name) !== value) {
       existing.setAttribute(name, value);
@@ -185,14 +209,16 @@ function morphNode(existing: Node, next: Node): void {
   const scrollTop = preserveScroll ? existing.scrollTop : 0;
   const scrollLeft = preserveScroll ? existing.scrollLeft : 0;
   const focusedControl = isFocusedFormControl(existing);
-  const savedControlState = focusedControl ? captureControlState(existing) : undefined;
+  const preservedControl = isPreservedFormControl(existing);
+  const savedControlState =
+    focusedControl || preservedControl ? captureControlState(existing) : undefined;
 
   syncAttributes(existing, next);
   morphChildren(existing, next);
 
   if (savedControlState) {
     restoreControlState(existing, savedControlState);
-  } else if (!focusedControl) {
+  } else if (!focusedControl && !preservedControl) {
     syncFormControlProperties(existing, next);
   }
   if (preserveScroll) {

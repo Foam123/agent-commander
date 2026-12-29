@@ -516,6 +516,7 @@ export interface DashboardState {
   usageSummary?: UsageDashboardSummary;
   worktrees?: ManagedWorktreeSummary[];
   serverTime: number;
+  serverVersion?: string;
   stateVersion?: string;
   probingAgents?: boolean;
   scheduling?: SchedulingSnapshot;

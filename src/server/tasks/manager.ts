@@ -29,6 +29,7 @@ import type {
   WorktreeInfo,
   WorktreeMergeStrategy,
 } from '../../shared/types.js';
+import { APP_VERSION } from '../../shared/version.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import { HostBridge, type HostTurnOutcome } from '../adapters/host-bridge.js';
 import {
@@ -677,6 +678,7 @@ export class TaskManager {
       pendingApprovals,
       ...(usageSummary !== undefined ? { usageSummary } : {}),
       serverTime: Date.now(),
+      serverVersion: APP_VERSION,
       scheduling,
       stateVersion,
       probingAgents,
