@@ -176,6 +176,101 @@ describe('parseWindowsCmdShimContent', () => {
     });
   });
 
+  it('rejects unquoted redirection on invocation lines while allowing quoted redirection characters', () => {
+    const cmdDir = String.raw`C:\Apps\bin`;
+    const exePath = String.raw`C:\Apps\bin\Tool.exe`;
+    const stub = createStubFs([exePath]);
+    const parse = (content: string) => parseWindowsCmdShimContent(content, cmdDir, stub);
+
+    for (const invocation of [
+      String.raw`"%~dp0\Tool.exe" %* 2>NUL`,
+      String.raw`"%~dp0\Tool.exe" %* 2>&1`,
+      String.raw`"%~dp0\Tool.exe" <NUL %*`,
+      String.raw`"%~dp0\Tool.exe" %* > out.log`,
+    ]) {
+      expect(parse(`@echo off\r\n${invocation}\r\n`), invocation).toBeUndefined();
+    }
+
+    const quoted = parse('@echo off\r\n"%~dp0\\Tool.exe" "--expr=a>b" --cmp="x<y" %*\r\n');
+    expect(quoted).toEqual({
+      kind: 'executable',
+      executable: exePath,
+      prefixArgs: ['--expr=a>b', '--cmp=x<y'],
+      suffixArgs: [],
+    });
+  });
+
+  it('keeps standard npm shims parseable when 2>NUL appears in an earlier segment', () => {
+    const cmdDir = String.raw`C:\npm\bin`;
+    const entry = String.raw`C:\npm\bin\node_modules\my-cli\bin.js`;
+    const parsed = parseWindowsCmdShimContent(NPM_SHIM_CONTENT, cmdDir, createStubFs([entry]));
+    expect(parsed).toEqual({
+      kind: 'node-script',
+      executable: process.execPath,
+      prefixArgs: [entry],
+      suffixArgs: [],
+      scriptPath: entry,
+    });
+  });
+
+  it('tokenizes mid-token quoted segments without splitting on spaces inside quotes', () => {
+    const cmdDir = String.raw`C:\Program Files\My Tool\bin`;
+    const exePath = String.raw`C:\Program Files\My Tool\Tool.exe`;
+    const content =
+      [
+        '@echo off',
+        String.raw`"%~dp0\..\Tool.exe" --config="%~dp0\my dir\cfg.json" --label=pre"mid dle"post %*`,
+      ].join('\r\n') + '\r\n';
+
+    const parsed = parseWindowsCmdShimContent(content, cmdDir, createStubFs([exePath]));
+    expect(parsed).toEqual({
+      kind: 'executable',
+      executable: exePath,
+      prefixArgs: [
+        String.raw`--config=C:\Program Files\My Tool\bin\my dir\cfg.json`,
+        '--label=premid dlepost',
+      ],
+      suffixArgs: [],
+    });
+
+    expect(
+      parseWindowsCmdShimContent(
+        '@echo off\r\n"%~dp0\\..\\Tool.exe" --config="unterminated %*\r\n',
+        cmdDir,
+        createStubFs([exePath]),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('skips set commands inside parenthesized conditional blocks while collecting top-level set', () => {
+    const cmdDir = String.raw`C:\Apps\bin`;
+    const exePath = String.raw`C:\Apps\bin\Tool.exe`;
+    const content =
+      [
+        '@echo off',
+        'set "TOP_LEVEL_BEFORE=1"',
+        'set "QUOTED_PAREN=(test)"',
+        'IF EXIST "%~dp0\\Tool.exe" (',
+        '  set "CONDITIONAL_THEN=1"',
+        '  set "CONDITIONAL_THEN_TWO=2"',
+        ') ELSE (',
+        '  set "CONDITIONAL_ELSE=1"',
+        ')',
+        'IF EXIST x (echo hi & set "CONDITIONAL_INLINE=1")',
+        'set "TOP_LEVEL_AFTER=2"',
+        '"%~dp0\\Tool.exe" %*',
+      ].join('\r\n') + '\r\n';
+
+    const parsed = parseWindowsCmdShimContent(content, cmdDir, createStubFs([exePath]));
+
+    expect(parsed?.kind).toBe('executable');
+    expect(parsed?.env).toEqual({
+      TOP_LEVEL_BEFORE: '1',
+      QUOTED_PAREN: '(test)',
+      TOP_LEVEL_AFTER: '2',
+    });
+  });
+
   it('expands %~dp0\\..., %~dp0..\\..., and %dp0%\\... without losing drive or base dirs', () => {
     const cmdDir = String.raw`C:\Program Files\My Tool\bin`;
     const exePath = String.raw`C:\Program Files\My Tool\Tool.exe`;
@@ -413,6 +508,30 @@ describe('prepareSpawnInvocation', () => {
     expect(prepared.env.AC_CALLER_ENV_TEST).toBe('from-caller');
     expect(prepared.env.AC_SPEC_ONLY).toBe('spec');
     expect(prepared.env.PATH).toBe(process.env.PATH);
+  });
+
+  it('merges env case-insensitively on win32 without duplicate differently-cased keys', () => {
+    setEnv('AC_WIN_CASE_TEST', 'from-process');
+    setEnv('AC_WIN_CASE_SPEC', 'from-process');
+
+    const prepared = prepareSpawnInvocation(
+      {
+        executable: 'fake-tool',
+        args: [],
+        env: { ac_win_case_test: 'from-spec', Ac_Win_Case_Spec: 'from-spec' },
+      },
+      {
+        platform: 'win32',
+        env: { AC_WIN_CASE_TEST: 'from-caller' },
+      },
+    );
+
+    const keysFor = (name: string) =>
+      Object.keys(prepared.env).filter((key) => key.toLowerCase() === name);
+    expect(keysFor('ac_win_case_test')).toEqual(['AC_WIN_CASE_TEST']);
+    expect(keysFor('ac_win_case_spec')).toEqual(['Ac_Win_Case_Spec']);
+    expect(prepared.env.AC_WIN_CASE_TEST).toBe('from-caller');
+    expect(prepared.env.Ac_Win_Case_Spec).toBe('from-spec');
   });
 
   it('does not use the Windows .cmd fallback on non-Windows platforms', () => {
@@ -734,6 +853,68 @@ describe.skipIf(process.platform !== 'win32')('Windows .cmd integration', () => 
     expect(lines).toHaveLength(1);
     expect(lines[0]).not.toBe('INJECTED');
     expect(JSON.parse(lines[0]!)).toEqual(args);
+    expect(result.stderr).toBe('');
+  });
+
+  it('passes percent variables, pipes, and parentheses literally through the .cmd fallback', async () => {
+    const dir = tempDir('ac cmd metachar ');
+    const scriptPath = path.join(dir, 'echo-args.cjs');
+    writeFileSync(
+      scriptPath,
+      'process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), os: process.env.OS ?? null }) + "\\n");\n',
+      'utf8',
+    );
+    const cmdPath = path.join(dir, 'my tool.cmd');
+    const cmdContent =
+      [
+        '@echo off',
+        'setlocal DisableDelayedExpansion',
+        'set "SCRIPT=%~dp0\\echo-args.cjs"',
+        '"%AC_NODE_EXE%" "%SCRIPT%" %*',
+      ].join('\r\n') + '\r\n';
+    writeFileSync(cmdPath, cmdContent, 'utf8');
+
+    expect(await resolveWindowsCmdShim(cmdPath)).toBeUndefined();
+    const args = ['%OS%', '100%', 'a|b', '(test)'];
+    const spec = await resolveSpawnSpec(cmdPath, args);
+    expect(spec).toEqual({ executable: cmdPath, args });
+
+    const prepared = prepareSpawnInvocation(
+      { ...spec, env: { AC_NODE_EXE: process.execPath } },
+      { env: {} },
+    );
+    expect(prepared.shell).toBe(false);
+    expect(prepared.windowsVerbatimArguments).toBe(true);
+
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const child = spawn(prepared.executable, prepared.args, {
+          cwd: dir,
+          shell: prepared.shell,
+          windowsHide: true,
+          ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          env: prepared.env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+          stderr += chunk;
+        });
+        child.on('error', reject);
+        child.on('close', (code) => resolve({ code, stdout, stderr }));
+      },
+    );
+
+    expect(result.code, result.stderr).toBe(0);
+    const lines = result.stdout.split(/\r?\n/).filter((line) => line.length > 0);
+    expect(lines).toHaveLength(1);
+    const payload = JSON.parse(lines[0]!) as { argv: string[]; os: string | null };
+    expect(payload.argv).toEqual(args);
+    expect(payload.os).toBe(process.env.OS ?? null);
     expect(result.stderr).toBe('');
   });
 });

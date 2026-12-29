@@ -1127,25 +1127,61 @@ function tokenizeCmdShimLine(line: string): string[] | undefined {
       break;
     }
     let token = '';
-    if (line[index] === '"') {
-      index += 1;
-      while (index < line.length && line[index] !== '"') {
-        token += line[index];
+    let hasToken = false;
+    while (index < line.length && !/\s/.test(line[index]!)) {
+      if (line[index] === '"') {
         index += 1;
-      }
-      if (index >= line.length) {
-        return undefined;
-      }
-      index += 1;
-    } else {
-      while (index < line.length && !/\s/.test(line[index]!)) {
-        token += line[index];
+        while (index < line.length && line[index] !== '"') {
+          token += line[index];
+          index += 1;
+        }
+        if (index >= line.length) {
+          return undefined;
+        }
         index += 1;
+        hasToken = true;
+        continue;
       }
+      token += line[index];
+      index += 1;
+      hasToken = true;
     }
-    tokens.push(token);
+    if (hasToken) {
+      tokens.push(token);
+    }
   }
   return tokens;
+}
+
+function hasUnquotedCmdRedirection(segment: string): boolean {
+  let inQuotes = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && (ch === '<' || ch === '>')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function updateCmdParenDepth(segment: string, depth: number): number {
+  let inQuotes = false;
+  let next = depth;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === '(') {
+        next += 1;
+      } else if (ch === ')') {
+        next = Math.max(0, next - 1);
+      }
+    }
+  }
+  return next;
 }
 
 function parseCmdShimSetCommand(
@@ -1279,6 +1315,9 @@ function parseCmdShimInvocation(
   segment: string,
   ctx: CmdShimInvocationContext,
 ): ParsedWindowsCmdShim | undefined {
+  if (hasUnquotedCmdRedirection(segment)) {
+    return undefined;
+  }
   const tokens = tokenizeCmdShimLine(segment);
   if (!tokens || tokens.length === 0) {
     return undefined;
@@ -1345,31 +1384,32 @@ export function parseWindowsCmdShimContent(
   };
 
   const env: Record<string, string> = {};
+  let parenDepth = 0;
   for (const line of content.split(/\r\n|\n|\r/)) {
     const trimmedLine = line.trim();
     if (!trimmedLine || /^(?:rem\b|::)/i.test(trimmedLine)) {
       continue;
     }
     for (const segment of splitCmdSegments(line)) {
+      const topLevel = parenDepth === 0;
       const cleaned = stripCmdPrefixes(segment);
-      if (!cleaned) {
-        continue;
+      if (cleaned) {
+        const envAssignment = topLevel
+          ? parseCmdShimSetCommand(cleaned, dp0, style)
+          : undefined;
+        if (envAssignment) {
+          env[envAssignment.key] = envAssignment.value;
+        } else if (cleaned.includes('%*')) {
+          const parsed = parseCmdShimInvocation(cleaned, ctx);
+          if (parsed) {
+            return {
+              ...parsed,
+              ...(Object.keys(env).length > 0 ? { env: { ...env } } : {}),
+            };
+          }
+        }
       }
-      const envAssignment = parseCmdShimSetCommand(cleaned, dp0, style);
-      if (envAssignment) {
-        env[envAssignment.key] = envAssignment.value;
-        continue;
-      }
-      if (!cleaned.includes('%*')) {
-        continue;
-      }
-      const parsed = parseCmdShimInvocation(cleaned, ctx);
-      if (parsed) {
-        return {
-          ...parsed,
-          ...(Object.keys(env).length > 0 ? { env: { ...env } } : {}),
-        };
-      }
+      parenDepth = updateCmdParenDepth(segment, parenDepth);
     }
   }
   return undefined;
@@ -1421,16 +1461,42 @@ function quoteCmdFallbackArgument(arg: string): string {
   return quoted.replace(CMD_FALLBACK_META_RE, '^$1');
 }
 
+function mergeEnvCaseInsensitive(
+  target: NodeJS.ProcessEnv,
+  source: NodeJS.ProcessEnv | undefined,
+): void {
+  if (!source) {
+    return;
+  }
+  for (const [key, value] of Object.entries(source)) {
+    const lowerKey = key.toLowerCase();
+    for (const existingKey of Object.keys(target)) {
+      if (existingKey !== key && existingKey.toLowerCase() === lowerKey) {
+        delete target[existingKey];
+      }
+    }
+    target[key] = value;
+  }
+}
+
 export function prepareSpawnInvocation(
   spec: SpawnSpec,
   options: PrepareSpawnInvocationOptions = {},
 ): PreparedSpawnInvocation {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...(spec.env ?? {}),
-    ...(options.env ?? {}),
-  };
   const platform = options.platform ?? process.platform;
+  let env: NodeJS.ProcessEnv;
+  if (platform === 'win32') {
+    env = {};
+    mergeEnvCaseInsensitive(env, process.env);
+    mergeEnvCaseInsensitive(env, spec.env);
+    mergeEnvCaseInsensitive(env, options.env);
+  } else {
+    env = {
+      ...process.env,
+      ...(spec.env ?? {}),
+      ...(options.env ?? {}),
+    };
+  }
   if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.executable)) {
     const comSpec = options.comSpec || process.env.ComSpec || process.env.COMSPEC || 'cmd.exe';
     const commandLine = [

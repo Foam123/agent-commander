@@ -62,7 +62,7 @@ const passthroughErrorSchema = {
 
 // autoResize must stay off: Qoder only wants explicit size-changed notifications while inline.
 const app = new App(
-  { name: 'Agent Commander', version: '0.11.0' },
+  { name: 'Agent Commander', version: '0.11.2' },
   { availableDisplayModes: ['inline', 'fullscreen'] },
   { autoResize: false },
 );
@@ -2603,8 +2603,8 @@ document.addEventListener('keydown', (event) => {
   if (NON_SUBMITTING_INPUT_TYPES.has(target.type)) return;
   const form = target.closest<HTMLFormElement>('form');
   if (!form || !MANAGED_FORM_IDS.has(form.id)) return;
-  if (busyAction) return;
   event.preventDefault();
+  if (busyAction) return;
   handleFormSubmit(form);
 });
 

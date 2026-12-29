@@ -1035,6 +1035,20 @@ describe('sandbox-safe form submission (Issue #3)', () => {
     expect(mainSource).toContain("document.addEventListener('keydown'");
     expect(mainSource).toContain("document.addEventListener('submit'");
   });
+
+  it('prevents default on Enter keydown before the busy guard in managed forms', () => {
+    const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+    const keydownStart = mainSource.indexOf("document.addEventListener('keydown'");
+    const keydownEnd = mainSource.indexOf("document.addEventListener('submit'", keydownStart);
+    expect(keydownStart).toBeGreaterThanOrEqual(0);
+    expect(keydownEnd).toBeGreaterThan(keydownStart);
+    const keydownHandler = mainSource.slice(keydownStart, keydownEnd);
+    const preventDefaultIndex = keydownHandler.indexOf('event.preventDefault();');
+    const busyGuardIndex = keydownHandler.indexOf('if (busyAction) return;');
+    expect(preventDefaultIndex).toBeGreaterThanOrEqual(0);
+    expect(busyGuardIndex).toBeGreaterThanOrEqual(0);
+    expect(preventDefaultIndex).toBeLessThan(busyGuardIndex);
+  });
 });
 
 describe('buildAgentSavePayload', () => {
