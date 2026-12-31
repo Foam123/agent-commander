@@ -34,6 +34,7 @@ Welcome to join the Agent Commander QQ Group (Group ID: `172400725`) for usage t
 - **Antigravity CLI Presets (`agy`)**: `antigravity-acp` (`agy acp` over native ACP JSON-RPC stdio) and `antigravity-cli` (headless `agy -p` with `--model`, `--effort`, `--mode` / `--dangerously-skip-permissions` permission mapping, disabled by default). Both require a one-time interactive sign-in by running `agy` in a terminal first.
 - **43 built-in agent presets, grouped by real-runtime verification**: 5 verified (`verified`), 20 standard ACP adapters (`acp-standard`), and 18 unverified/Community (`experimental`) presets covering the internal host subagent, ACP, standalone headless CLI, and headless CLI fallbacks; see [Preset Verification Tiers](#preset-verification-tiers).
 - **Tiered Permission & Approval Policy**: Supports `read-only`, `workspace-write`, and `full-access` modes. Out-of-bounds writes or high-risk shell commands pause with `waiting_approval` for explicit `allow` or `deny` confirmation; pending approvals can be resolved individually or in batches by `approvalIds` or `workflowId`.
+- **Upstream Rate-Limit Cooldown & Additional-Directory Parity**: On transient upstream limits (`429` / `tpm_limited` / `resource_exhausted`), failed tasks expose `rateLimitKind: "transient_rate_limit"` and the agent enters an `rpm_backoff` cooldown so queued tasks and workflow retries wait automatically (resuming the same `sessionId` reuses the warm prompt cache); hard quotas (`hard_quota_exhausted`) map to `hard_quota_blocked` for immediate failover. `additionalDirectories` now has full shell/exec and file boundary parity (`cd`, redirects, recursive delete) while still protecting allowed roots themselves and sensitive targets such as `.git` and `.env`.
 - **Git Worktree Isolation & Diff Workflow**: Automatically creates per-task Git worktrees for write-capable tasks with configurable dirty policies (`dirtyPolicy`: `ask` / `snapshot-dirty` / `head` / `fail`), asset hydration (`copyFiles`, `symlinkDirs`, `setupCommands`), custom base refs/branches, and cross-task worktree reuse (`reuseFromTaskId`); supports parallel fan-out (`waitMs: 0`) with batch waiting (`wait_task({ taskIds, waitMode: "any" | "all" })`), unified diff inspection (`inspect_task_diff`), same-session rework (`sessionId`), multi-strategy integration (`merge_task`: `apply` / `merge_commit` / `squash` / `keep_branch`, selective `files`, `commitMessage`, `keepBranch`, `keepWorktree`), lifecycle governance (`manage_worktree`: `list` / `preflight` / `sync` / `prune`), and clean rollback (`discard_task`). `dispatch_task` also accepts optional `priority`, `timeoutMs`, and `worktreeOptions`.
 - **Multi-Task Workflow Orchestration**: Switch via `toolProfile` between the default compact profile (`compact`, 10 core model-visible tools) and the full profile (`full`, all 17 legacy model-visible tools: 12 existing single-task tools + `complete_host_task` + 4 workflow tools, 100% backward compatible) — see [MCP Tools](#mcp-tools):
   - `dispatch_workflow` — dynamic DAGs (`nodes` with `dependsOn`) or high-level patterns (`pattern`: `dag` / `maker_checker` / `best_of_n` / `map_reduce`). Supports per-node `workspaceMode` (`isolated` / `inherit` / `integrate` / `none`), dependency prompt templates (`{{deps.<nodeId>.output}}`, `{{deps.<nodeId>.diffStat}}`, `{{deps.<nodeId>.changedFiles}}`, `{{deps.<nodeId>.diff}}`, `{{item.*}}`), `onNodeError` (`continue_independent` / `fail_fast` / `pause_for_commander`), workflow `budget` (`maxTotalTokens`, `maxTotalCost`, `maxDurationMs`, `onExceed`: `pause` / `warn`), and per-node `timeoutMs`, `maxRetries`, `fallbackChain`, `priority`, plus human gate nodes.
@@ -330,17 +331,17 @@ If you use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`v2.2
 
 #### Option 1: Prebuilt Release ZIP (Recommended, zero `npm install`)
 
-1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.11.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
+1. Download `agy-powertools-mods-agent-commander-<version>.zip` and `agy-powertools-mods-agent-commander-<version>.zip.sha256` (e.g., `0.12.0`) from [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest).
 2. Verify the SHA-256 checksum:
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.11.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.11.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.12.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.12.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.11.0.zip.sha256
-   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.11.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.12.0.zip.sha256
+   # macOS fallback: shasum -a 256 -c agy-powertools-mods-agent-commander-0.12.0.zip.sha256
    ```
 3. The archive has a **flat root** (it directly contains `plugin.json`, `subagent-adapter.json`, `LICENSE`, and `dist/adapter.mjs`), so extract its contents directly **into** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (not loosely into `~/.gemini/config/plugins/`).
 4. Optional: pre-warm the ACP model probe cache:
@@ -499,6 +500,7 @@ The table below lists the 17 legacy model-visible tools preserved in the `full` 
 
 ```text
 .
+├── .github/workflows/ci.yml # GitHub Actions cross-platform CI (Ubuntu + Windows: version sync, typecheck, test, build, smoke)
 ├── plugin/                  # Antigravity plugin manifest, MCP config, rules, skill, and logo
 │   ├── assets/logo.svg
 │   ├── mcp_config.json
@@ -575,6 +577,7 @@ The table below lists the 17 legacy model-visible tools preserved in the `full` 
 
 ```bash
 npm install
+npm run check:version     # Verify all 10 version locations match package.json
 npm run typecheck         # Run TypeScript type checks (tsc --noEmit)
 npm test                  # Run unit tests (vitest run)
 npm run build             # Build dist/server/index.mjs, dist/ui/commander.html, and Powertools adapter bundle

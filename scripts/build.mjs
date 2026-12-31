@@ -16,7 +16,7 @@ async function main() {
     await rm(distDir, { recursive: true, force: true });
   }
   const pkg = JSON.parse(await readFile(path.join(rootDir, 'package.json'), 'utf8'));
-  const define = { __APP_VERSION__: JSON.stringify(String(pkg.version ?? '0.11.3')) };
+  const define = { __APP_VERSION__: JSON.stringify(String(pkg.version ?? '0.12.0')) };
   await mkdir(path.dirname(serverOut), { recursive: true });
   await mkdir(path.dirname(uiOut), { recursive: true });
   await mkdir(path.dirname(powertoolsAdapterOut), { recursive: true });

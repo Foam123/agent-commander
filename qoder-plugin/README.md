@@ -77,6 +77,8 @@ qoderclicn plugins install ./dist/qoder-plugin
 
 ## 多任务编排（Workflow）
 
+默认 `toolProfile: "compact"` 仅暴露 **10 个扁平模型可见工具**（`list_agents`、`dispatch_task`、`wait_task`、`manage_task`、`dispatch_workflow`、`wait_workflow`、`manage_workflow`、`manage_worktree`、`resolve_approval`、`open_commander_panel`）；在 `config.json` 或控制面板中设置 `toolProfile: "full"` 可恢复全部 **17 个旧版独立工具**（100% 向后兼容）。
+
 在保留全部既有单任务工具（含新增 `complete_host_task`，共 13 个，100% 向后兼容）的基础上，连同 4 个模型可见工作流工具，共 17 个模型可见工具，并附带若干向后兼容的批量能力扩展：
 
 | 工具 | 说明 |

@@ -1,5 +1,6 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import {
   type AgentApp,
   type ClientConnection,
@@ -26,6 +27,7 @@ import {
   resolveDshTargetProfile,
 } from '../config/dsh-overlay.js';
 import { prepareSpawnInvocation, resolveSpawnSpec } from '../config/presets.js';
+import { killChildProcessTree } from '../process/kill-tree.js';
 import type { AdapterImageArtifact, AdapterPermissionRequest } from './types.js';
 
 export interface SessionListener {
@@ -485,10 +487,13 @@ export class AcpClientManager {
       });
       this.child = child;
 
+      const stderrDecoder = new StringDecoder('utf8');
       let stderrCarry = '';
-      child.stderr.on('data', (chunk: Buffer) => {
-        const text = stderrCarry + chunk.toString('utf8');
-        const lines = text.split(/\r?\n/);
+      let stderrClosed = false;
+      const consumeStderrText = (text: string): void => {
+        if (!text) return;
+        const combined = stderrCarry + text;
+        const lines = combined.split(/\r?\n/);
         stderrCarry = lines.pop() ?? '';
         for (const line of lines) {
           if (!line.trim()) continue;
@@ -497,7 +502,26 @@ export class AcpClientManager {
             this.stderrLines.shift();
           }
         }
+      };
+      const flushStderr = (final: boolean): void => {
+        if (final) {
+          if (stderrClosed) return;
+          stderrClosed = true;
+        }
+        const remainder = stderrCarry + stderrDecoder.end();
+        stderrCarry = '';
+        const trimmed = remainder.replace(/\r$/, '');
+        if (!trimmed.trim()) return;
+        this.stderrLines.push(trimmed);
+        if (this.stderrLines.length > 80) {
+          this.stderrLines.shift();
+        }
+      };
+      child.stderr.on('data', (chunk: Buffer) => {
+        consumeStderrText(stderrDecoder.write(chunk));
       });
+      child.stderr.once('end', () => flushStderr(true));
+      child.once('close', () => flushStderr(true));
 
       child.on('exit', (code, sig) => {
         if (this.child === child) {
@@ -791,29 +815,13 @@ export class AcpClientManager {
         // ignore
       }
     }
-    if (child && !child.killed) {
+    if (child) {
       try {
         child.stdin.end();
       } catch {
         // ignore
       }
-      child.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
-          }
-          resolve();
-        }, 1200);
-        child.once('exit', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+      await killChildProcessTree(child, { graceMs: 1200 });
     }
   }
 

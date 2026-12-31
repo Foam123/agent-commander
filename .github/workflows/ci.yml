@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }}, Node 22)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      AGENT_COMMANDER_NO_OPEN_BROWSER: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Configure git user
+        run: |
+          git config --global user.name "Agent Commander CI"
+          git config --global user.email "ci@agent-commander.local"
+      - name: Install dependencies
+        run: npm ci
+      - name: Check version sync
+        run: npm run check:version
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build release
+        run: npm run build:release
+      - name: Smoke test Claude, Codex, and OpenCode packages
+        run: npm run smoke:hosts
+      - name: Smoke test Qoder package
+        run: npm run smoke:qoder
+      - name: Smoke test Powertools companion package
+        run: npm run smoke:powertools

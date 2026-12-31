@@ -130,6 +130,7 @@ function sendJson(
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
     ...(extraHeaders ?? {}),
   });
   res.end(body);
@@ -143,8 +144,30 @@ function sendText(res: ServerResponse, status: number, body: string): void {
   res.writeHead(status, {
     'Content-Type': 'text/plain; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(body);
+}
+
+function isLoopbackHostHeader(value: string): boolean {
+  let host = value.trim().toLowerCase();
+  if (!host) return false;
+  if (host.startsWith('[')) {
+    const closeIndex = host.indexOf(']');
+    if (closeIndex < 0) return false;
+    const bracketHost = host.slice(0, closeIndex + 1);
+    const rest = host.slice(closeIndex + 1);
+    if (rest !== '' && !/^:\d+$/.test(rest)) return false;
+    return bracketHost === '[::1]';
+  }
+  const colonIndex = host.lastIndexOf(':');
+  if (colonIndex >= 0) {
+    if (host.indexOf(':') !== colonIndex) return false;
+    const portPart = host.slice(colonIndex + 1);
+    if (!/^\d+$/.test(portPart)) return false;
+    host = host.slice(0, colonIndex);
+  }
+  return host === '127.0.0.1' || host === 'localhost';
 }
 
 function injectWebBridgeScript(html: string, payload: WebBridgePayload): string {
@@ -368,6 +391,16 @@ export class WebPanelServer {
       const method = (req.method ?? 'GET').toUpperCase();
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 
+      const hostHeader = req.headers.host;
+      if (hostHeader !== undefined && !isLoopbackHostHeader(hostHeader)) {
+        if (url.pathname === '/api/tool') {
+          sendJson(res, 403, { error: 'Forbidden: invalid host' });
+        } else {
+          sendText(res, 403, 'Forbidden: invalid host');
+        }
+        return;
+      }
+
       if (url.pathname === '/') {
         if (method !== 'GET') {
           sendJson(res, 405, { error: 'Method Not Allowed' }, { Allow: 'GET' });
@@ -423,6 +456,9 @@ export class WebPanelServer {
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
     });
     res.end(injectWebBridgeScript(html, payload));
   }
@@ -444,6 +480,7 @@ export class WebPanelServer {
       const allowedOrigins = new Set([
         `http://127.0.0.1:${port}`,
         `http://localhost:${port}`,
+        `http://[::1]:${port}`,
       ]);
       if (!origin || !allowedOrigins.has(origin)) {
         sendJson(res, 403, { error: 'Forbidden: invalid origin' });

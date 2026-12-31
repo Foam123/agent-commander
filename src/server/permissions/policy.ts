@@ -42,7 +42,7 @@ export interface PermissionEvaluationInput {
   toolName: string;
   toolKind?: string;
   rawInput?: unknown;
-  additionalDirectories?: string[];
+  additionalDirectories?: readonly string[];
 }
 
 export interface CompanionPermissionEvaluationInput {
@@ -473,6 +473,52 @@ export function isPathInsideRoot(root: string, target: string): boolean {
   const normTarget = normalizeForCompare(path.resolve(root, target));
   const rel = path.relative(normRoot, normTarget);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function normalizeAdditionalDirectories(additionalDirectories?: readonly string[]): string[] {
+  const dirs: string[] = [];
+  for (const dir of additionalDirectories ?? []) {
+    if (typeof dir === 'string' && dir.trim().length > 0) {
+      dirs.push(path.resolve(dir));
+    }
+  }
+  return dirs;
+}
+
+function buildAllowedRoots(
+  workspaceRoot: string,
+  additionalDirectories?: readonly string[],
+): string[] {
+  return [workspaceRoot, ...normalizeAdditionalDirectories(additionalDirectories)];
+}
+
+function findContainingAllowedRoot(
+  roots: readonly string[],
+  resolvedTarget: string,
+): string | undefined {
+  for (const root of roots) {
+    if (isPathInsideRoot(root, resolvedTarget)) {
+      return root;
+    }
+  }
+  return undefined;
+}
+
+function isAllowedRootEqual(roots: readonly string[], resolvedTarget: string): boolean {
+  const normalizedTarget = normalizeForCompare(resolvedTarget);
+  return roots.some((root) => normalizeForCompare(root) === normalizedTarget);
+}
+
+function findStrictAllowedRoot(
+  roots: readonly string[],
+  resolvedTarget: string,
+): string | undefined {
+  for (const root of roots) {
+    if (isStrictlyInsideWorkspace(root, resolvedTarget)) {
+      return root;
+    }
+  }
+  return undefined;
 }
 
 function isSensitivePath(root: string, target: string): string | undefined {
@@ -1076,6 +1122,7 @@ function containsUnsafeReadPathTokens(
   workspaceRoot: string,
   effectiveCwd: string | undefined,
   enforceWorkspaceBoundary: boolean,
+  additionalDirectories?: readonly string[],
 ): boolean {
   const cmd = tokens[0]!.toLowerCase();
   if (cmd === 'echo' || cmd === 'printf') {
@@ -1096,6 +1143,7 @@ function containsUnsafeReadPathTokens(
     skipIndexes.add(0);
   }
   const baseCwd = effectiveCwd ?? path.resolve(workspaceRoot);
+  const roots = buildAllowedRoots(workspaceRoot, additionalDirectories);
   for (const candidate of collectPathCandidates(args, skipIndexes)) {
     if (!candidate || isIgnoredPathToken(candidate)) {
       continue;
@@ -1104,10 +1152,11 @@ function containsUnsafeReadPathTokens(
       return true;
     }
     const resolved = path.resolve(baseCwd, expandHomeToken(candidate));
-    if (isCompanionSensitivePath(workspaceRoot, resolved)) {
+    const matchedRoot = findContainingAllowedRoot(roots, resolved) ?? workspaceRoot;
+    if (isCompanionSensitivePath(matchedRoot, resolved)) {
       return true;
     }
-    if (enforceWorkspaceBoundary && !isPathInsideRoot(workspaceRoot, resolved)) {
+    if (enforceWorkspaceBoundary && !roots.some((root) => isPathInsideRoot(root, resolved))) {
       return true;
     }
   }
@@ -1118,6 +1167,7 @@ function resolveSafeCdTarget(
   args: string[],
   effectiveCwd: string,
   workspaceRoot: string,
+  additionalDirectories?: readonly string[],
 ): string | undefined {
   const rest = [...args];
   if (rest.length > 1 && rest[0]!.toLowerCase() === '/d') {
@@ -1143,10 +1193,12 @@ function resolveSafeCdTarget(
     return undefined;
   }
   const resolved = path.resolve(effectiveCwd, target);
-  if (!isPathInsideRoot(workspaceRoot, resolved)) {
+  const roots = buildAllowedRoots(workspaceRoot, additionalDirectories);
+  const matchedRoot = findContainingAllowedRoot(roots, resolved);
+  if (!matchedRoot) {
     return undefined;
   }
-  if (isCompanionSensitivePath(workspaceRoot, resolved)) {
+  if (isCompanionSensitivePath(matchedRoot, resolved)) {
     return undefined;
   }
   return resolved;
@@ -1155,7 +1207,7 @@ function resolveSafeCdTarget(
 export function isSafeReadOnlyCommand(
   command: string,
   workspaceRoot?: string,
-  options?: { enforceWorkspaceBoundary?: boolean },
+  options?: { enforceWorkspaceBoundary?: boolean; additionalDirectories?: readonly string[] },
 ): boolean {
   if (/[\r\n]/.test(command)) {
     return false;
@@ -1180,7 +1232,12 @@ export function isSafeReadOnlyCommand(
       if (!workspaceRoot || !effectiveCwd) {
         return false;
       }
-      const nextCwd = resolveSafeCdTarget(tokens.slice(1), effectiveCwd, workspaceRoot);
+      const nextCwd = resolveSafeCdTarget(
+        tokens.slice(1),
+        effectiveCwd,
+        workspaceRoot,
+        options?.additionalDirectories,
+      );
       if (!nextCwd) {
         return false;
       }
@@ -1197,6 +1254,7 @@ export function isSafeReadOnlyCommand(
           workspaceRoot,
           effectiveCwd,
           enforceWorkspaceBoundary,
+          options?.additionalDirectories,
         )
       ) {
         return false;
@@ -1705,15 +1763,13 @@ function findOutsideWorkspaceTarget(
   rawTarget: string,
   workspaceRoot: string,
   baseCwd: string | undefined = workspaceRoot,
+  additionalDirectories?: readonly string[],
 ): string | undefined {
   const target = rawTarget.trim();
   if (!target || isIgnoredTarget(target)) {
     return undefined;
   }
   if (target.startsWith('~') || /[$`]/.test(target) || /%[^%\s]+%/.test(target)) {
-    return target;
-  }
-  if (isForeignWindowsDrivePath(target)) {
     return target;
   }
   if (baseCwd === undefined && !isAbsoluteLikePath(target)) {
@@ -1724,7 +1780,17 @@ function findOutsideWorkspaceTarget(
   if (isStandardTempPath(target, resolved)) {
     return undefined;
   }
-  if (!isPathInsideRoot(workspaceRoot, resolved)) {
+  const additionalRoots = normalizeAdditionalDirectories(additionalDirectories);
+  if (isForeignWindowsDrivePath(target)) {
+    // Check allowed additional roots first: on Windows a workspace may live on
+    // C:\ while an additionalDirectory is on D:\.
+    if (!additionalRoots.some((root) => isPathInsideRoot(root, resolved))) {
+      return target;
+    }
+    return undefined;
+  }
+  const roots = [workspaceRoot, ...additionalRoots];
+  if (!roots.some((root) => isPathInsideRoot(root, resolved))) {
     return target;
   }
   return undefined;
@@ -1767,6 +1833,7 @@ function evaluateDeleteTargetSafety(
   rawTarget: string,
   workspaceRoot: string,
   baseCwd: string = workspaceRoot,
+  additionalDirectories?: readonly string[],
 ): { safe: boolean; reason?: string } {
   const target = rawTarget.trim();
   if (!target) {
@@ -1776,9 +1843,19 @@ function evaluateDeleteTargetSafety(
     return { safe: false, reason: `递归删除目标包含动态路径 (${target})` };
   }
   const normalizedSlashes = target.replace(/\\/g, '/');
+  const additionalRoots = normalizeAdditionalDirectories(additionalDirectories);
   if (isForeignWindowsDrivePath(normalizedSlashes)) {
-    return { safe: false, reason: `递归删除目标越出当前工作区 (${target})` };
+    const normalizedTarget = normalizedSlashes.toLowerCase();
+    const matchesAdditional = additionalRoots.some((root) => {
+      if (!/^[a-zA-Z]:[\\/]/.test(root)) return false;
+      const normalizedRoot = root.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      return normalizedTarget === normalizedRoot || normalizedTarget.startsWith(`${normalizedRoot}/`);
+    });
+    if (!matchesAdditional) {
+      return { safe: false, reason: `递归删除目标越出当前工作区 (${target})` };
+    }
   }
+  const allowedRoots = [workspaceRoot, ...additionalRoots];
   const globIndex = findGlobIndex(normalizedSlashes);
   if (globIndex >= 0) {
     if (/(?:^|\/)\.\.(?:\/|$)/.test(normalizedSlashes)) {
@@ -1810,22 +1887,33 @@ function evaluateDeleteTargetSafety(
       return { safe: false, reason: `递归删除目标涉及敏感路径 (${target})` };
     }
     const resolvedDir = path.resolve(baseCwd, dirPart);
-    if (!isStrictlyInsideWorkspace(workspaceRoot, resolvedDir)) {
+    if (isAllowedRootEqual(allowedRoots, resolvedDir)) {
+      return {
+        safe: false,
+        reason: `拒绝在工作区根目录使用通配符递归删除 (${target})`,
+      };
+    }
+    const matchedRoot = findStrictAllowedRoot(allowedRoots, resolvedDir);
+    if (!matchedRoot) {
       return {
         safe: false,
         reason: `递归删除目标越出当前工作区 (${target})`,
       };
     }
-    if (isDeleteSensitivePath(workspaceRoot, resolvedDir)) {
+    if (isDeleteSensitivePath(matchedRoot, resolvedDir)) {
       return { safe: false, reason: `递归删除目标涉及敏感路径 (${target})` };
     }
     return { safe: true };
   }
   const resolved = path.resolve(baseCwd, normalizedSlashes);
-  if (!isStrictlyInsideWorkspace(workspaceRoot, resolved)) {
+  if (isAllowedRootEqual(allowedRoots, resolved)) {
     return { safe: false, reason: `递归删除目标越出当前工作区 (${target})` };
   }
-  if (isDeleteSensitivePath(workspaceRoot, resolved)) {
+  const matchedRoot = findStrictAllowedRoot(allowedRoots, resolved);
+  if (!matchedRoot) {
+    return { safe: false, reason: `递归删除目标越出当前工作区 (${target})` };
+  }
+  if (isDeleteSensitivePath(matchedRoot, resolved)) {
     return { safe: false, reason: `递归删除目标涉及敏感路径 (${target})` };
   }
   return { safe: true };
@@ -1835,6 +1923,7 @@ function evaluateRecursiveDeleteCommand(
   command: string,
   workspaceRoot: string,
   tier: CliPermissionTier,
+  additionalDirectories?: readonly string[],
 ): { allowed: boolean; reason?: string } {
   if (tier === 'read-only') {
     return { allowed: false };
@@ -1858,7 +1947,12 @@ function evaluateRecursiveDeleteCommand(
     }
     const verb = getCommandVerb(unwrapped[0]!);
     if (verb === 'cd' || verb === 'set-location' || verb === 'push-location') {
-      const nextCwd = resolveSafeCdTarget(unwrapped.slice(1), effectiveCwd, workspaceRoot);
+      const nextCwd = resolveSafeCdTarget(
+        unwrapped.slice(1),
+        effectiveCwd,
+        workspaceRoot,
+        additionalDirectories,
+      );
       if (!nextCwd) {
         return { allowed: false, reason: '递归删除命令包含越界目录切换' };
       }
@@ -1877,7 +1971,12 @@ function evaluateRecursiveDeleteCommand(
       if (isIgnoredTarget(target)) {
         continue;
       }
-      const safety = evaluateDeleteTargetSafety(target, workspaceRoot, effectiveCwd);
+      const safety = evaluateDeleteTargetSafety(
+        target,
+        workspaceRoot,
+        effectiveCwd,
+        additionalDirectories,
+      );
       if (!safety.safe) {
         return { allowed: false, reason: safety.reason };
       }
@@ -1893,6 +1992,7 @@ function getHighRiskCommandReason(
   command: string,
   workspaceRoot: string,
   tier: CliPermissionTier,
+  additionalDirectories?: readonly string[],
 ): string | undefined {
   for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
     if (!rule.pattern.test(command)) {
@@ -1902,7 +2002,12 @@ function getHighRiskCommandReason(
       if (tier === 'read-only') {
         return rule.reason;
       }
-      const result = evaluateRecursiveDeleteCommand(command, workspaceRoot, tier);
+      const result = evaluateRecursiveDeleteCommand(
+        command,
+        workspaceRoot,
+        tier,
+        additionalDirectories,
+      );
       if (!result.allowed) {
         return result.reason ?? rule.reason;
       }
@@ -1913,7 +2018,11 @@ function getHighRiskCommandReason(
   return undefined;
 }
 
-function findOutsideDestructivePath(command: string, workspaceRoot: string): string | undefined {
+function findOutsideDestructivePath(
+  command: string,
+  workspaceRoot: string,
+  additionalDirectories?: readonly string[],
+): string | undefined {
   const sanitized = stripHarmlessStderrRedirections(command);
   const segments = splitLogicalCommandSegments(sanitized) ?? [sanitized];
   let effectiveCwd: string | undefined = path.resolve(workspaceRoot);
@@ -1923,7 +2032,12 @@ function findOutsideDestructivePath(command: string, workspaceRoot: string): str
       if (!rawTarget) {
         continue;
       }
-      const outside = findOutsideWorkspaceTarget(rawTarget, workspaceRoot, effectiveCwd);
+      const outside = findOutsideWorkspaceTarget(
+        rawTarget,
+        workspaceRoot,
+        effectiveCwd,
+        additionalDirectories,
+      );
       if (outside) {
         return outside;
       }
@@ -1941,7 +2055,12 @@ function findOutsideDestructivePath(command: string, workspaceRoot: string): str
       effectiveCwd =
         effectiveCwd === undefined
           ? undefined
-          : resolveSafeCdTarget(unwrapped.slice(1), effectiveCwd, workspaceRoot);
+          : resolveSafeCdTarget(
+              unwrapped.slice(1),
+              effectiveCwd,
+              workspaceRoot,
+              additionalDirectories,
+            );
       continue;
     }
     if (!WRITE_DELETE_VERBS.has(verb)) {
@@ -1952,7 +2071,12 @@ function findOutsideDestructivePath(command: string, workspaceRoot: string): str
       if (!rawTarget) {
         continue;
       }
-      const outside = findOutsideWorkspaceTarget(rawTarget, workspaceRoot, effectiveCwd);
+      const outside = findOutsideWorkspaceTarget(
+        rawTarget,
+        workspaceRoot,
+        effectiveCwd,
+        additionalDirectories,
+      );
       if (outside) {
         return outside;
       }
@@ -2213,7 +2337,12 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
     const cmd = commandText ?? JSON.stringify(input.rawInput ?? '');
     const summary = `${tool}: ${truncateText(cmd)}`;
 
-    const highRiskReason = getHighRiskCommandReason(cmd, input.workspaceRoot, input.tier);
+    const highRiskReason = getHighRiskCommandReason(
+      cmd,
+      input.workspaceRoot,
+      input.tier,
+      input.additionalDirectories,
+    );
     if (highRiskReason) {
       return {
         action: 'ask',
@@ -2223,7 +2352,11 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
       };
     }
 
-    const outsidePath = findOutsideDestructivePath(cmd, input.workspaceRoot);
+    const outsidePath = findOutsideDestructivePath(
+      cmd,
+      input.workspaceRoot,
+      input.additionalDirectories,
+    );
     if (outsidePath) {
       return {
         action: 'ask',
@@ -2234,7 +2367,11 @@ export function evaluatePermission(input: PermissionEvaluationInput): Permission
     }
 
     if (input.tier === 'read-only') {
-      if (isSafeReadOnlyCommand(cmd, input.workspaceRoot)) {
+      if (
+        isSafeReadOnlyCommand(cmd, input.workspaceRoot, {
+          additionalDirectories: input.additionalDirectories,
+        })
+      ) {
         return {
           action: 'allow',
           riskLevel: 'low',

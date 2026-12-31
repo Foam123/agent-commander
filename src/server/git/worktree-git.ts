@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { ChangedFileEntry } from '../../shared/types.js';
+import { killChildProcessTree } from '../process/kill-tree.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -83,7 +84,7 @@ export async function runGitWithStdin(
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            child.kill();
+            void killChildProcessTree(child);
           }, timeoutMs)
         : undefined;
 

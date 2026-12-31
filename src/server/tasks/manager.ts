@@ -49,6 +49,7 @@ import {
   shouldPersistTaskImageArtifact,
 } from './artifacts.js';
 import { SchedulerCancelledError, SchedulerQueue } from './scheduler.js';
+import { classifyUpstreamRateLimit } from './rate-limit.js';
 import { resolveEffectiveTaskTimeouts } from './timeouts.js';
 import {
   indexEntryToSummaryTask,
@@ -411,6 +412,7 @@ export class TaskManager {
   private readonly runtimes = new Map<string, TaskRuntime>();
   private readonly resolvedApprovals = new Map<string, { decision: 'allow' | 'deny'; taskId: string }>();
   private readonly scheduler: SchedulerQueue;
+  private readonly rateLimitCooldownUntil = new Map<string, number>();
   private readonly taskListeners = new Set<(task: TaskRecord) => void>();
   private readonly pendingDeletedDetailIds = new Set<string>();
   private readonly pendingArchivedEntries: TaskIndexEntry[] = [];
@@ -454,8 +456,20 @@ export class TaskManager {
       getSettings: () => this.configStore.getSchedulingSettings(),
       getRpmDelayMs: (agentId, now) => {
         const q = this.configStore.getSettings().quotas?.[agentId];
-        if (!q || q.enforcement !== 'block' || !q.rpmLimit) return 0;
-        return this.usageLedger.getRpmBackoffDelayMs(agentId, q.rpmLimit, now);
+        const ledgerDelay =
+          q && q.enforcement === 'block' && q.rpmLimit
+            ? this.usageLedger.getRpmBackoffDelayMs(agentId, q.rpmLimit, now)
+            : 0;
+        const cooldownUntil = this.rateLimitCooldownUntil.get(agentId);
+        let cooldownDelay = 0;
+        if (cooldownUntil !== undefined) {
+          if (cooldownUntil <= now) {
+            this.rateLimitCooldownUntil.delete(agentId);
+          } else {
+            cooldownDelay = cooldownUntil - now;
+          }
+        }
+        return Math.max(ledgerDelay, cooldownDelay);
       },
       onQueueChange: (snapshot) => this.syncQueuePositions(snapshot),
     });
@@ -801,6 +815,7 @@ export class TaskManager {
     this.disposed = true;
     this.unsubscribeProbeUpdate?.();
     this.unsubscribeProbeUpdate = undefined;
+    this.rateLimitCooldownUntil.clear();
     this.scheduler.dispose();
     this.hostBridge.dispose();
   }
@@ -1391,6 +1406,7 @@ export class TaskManager {
         },
       );
 
+      this.rateLimitCooldownUntil.delete(rec.agentId);
       apiDurationMs = result.apiDurationMs;
       rec.sessionId = result.sessionId;
       if (result.outputText) {
@@ -1446,6 +1462,21 @@ export class TaskManager {
       if (!timedOut && rec.status !== 'cancelled') {
         rec.status = 'failed';
         rec.error = failureMessage;
+        const classification = classifyUpstreamRateLimit(failureMessage);
+        if (classification?.kind === 'transient_rate_limit') {
+          const scheduling = this.configStore.getSchedulingSettings();
+          if (scheduling.rpmBackoffEnabled && scheduling.rpmBackoffMaxWaitMs > 0) {
+            const cooldownMs = Math.min(
+              classification.retryAfterMs ?? 15_000,
+              scheduling.rpmBackoffMaxWaitMs,
+            );
+            const existingUntil = this.rateLimitCooldownUntil.get(rec.agentId) ?? 0;
+            this.rateLimitCooldownUntil.set(
+              rec.agentId,
+              Math.max(existingUntil, failedAt + cooldownMs),
+            );
+          }
+        }
       }
       rec.completedAt = failedAt;
       rec.updatedAt = failedAt;

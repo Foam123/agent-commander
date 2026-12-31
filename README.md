@@ -34,6 +34,7 @@
 - **Antigravity CLI 预设（`agy`）**：`antigravity-acp`（`agy acp`，原生 ACP JSON-RPC stdio）与 `antigravity-cli`（无头 `agy -p`，支持 `--model`、`--effort`、`--mode` / `--dangerously-skip-permissions` 权限映射，默认禁用）。二者均需先在终端交互式运行一次 `agy` 完成登录。
 - **内置 43 个 Agent 预设（按实机兼容度分级）**：包含 5 个实机验证（`verified`）、20 个标准 ACP 通用适配（`acp-standard`）与 18 个未实机验证 / Community（`experimental`）预设，覆盖内部宿主子代理、ACP、独立无头 CLI 与无头 CLI 回退；详见 [Preset 实机兼容分级说明](#preset-实机兼容分级说明)。
 - **分级权限与高危审批策略**：提供 `read-only`（只读）、`workspace-write`（工作区写入）与 `full-access`（完全权限）三档权限；越界写入或高危终端命令会暂停并进入 `waiting_approval` 状态，等待用户明确点击“允许一次”或“拒绝”；待审批项支持按单个 `approvalId`、`approvalIds` 批量或按 `workflowId` 整条工作流统一处理。
+- **上游限流冷却与附加目录边界对齐**：上游返回 `429` / `tpm_limited` / `resource_exhausted` 等瞬态限流时，任务会标记 `rateLimitKind: "transient_rate_limit"` 并让该 Agent 进入 `rpm_backoff` 冷却，排队任务与工作流重试自动等待（恢复同一 `sessionId` 可复用热 Prompt 缓存）；硬配额（`hard_quota_exhausted`）映射为 `hard_quota_blocked` 并立即故障切换。`additionalDirectories` 在文件写入与 Shell/Exec 命令（`cd`、重定向、递归删除）边界上完全一致，同时仍禁止删除允许根目录自身、`.git`、`.env` 等敏感目标。
 - **Git Worktree 隔离与 Diff 审查工作流**：写入型任务默认自动创建独立的 Git Worktree 与临时分支，支持可配置的脏工作区策略（`dirtyPolicy`：`ask` / `snapshot-dirty` / `head` / `fail`）、资源复制与链接（`copyFiles`、`symlinkDirs`、`setupCommands`）、自定义基准引用/分支与跨任务 Worktree 复用（`reuseFromTaskId`）；支持异步并行派发（`waitMs: 0`）并通过 `wait_task({ taskIds, waitMode: "any" | "all" })` 批量等待、统一 Diff 预览（`inspect_task_diff`）、同会话上下文返工（`sessionId`）、多策略整合（`merge_task`：`apply` / `merge_commit` / `squash` / `keep_branch`，支持选择性 `files`、`commitMessage`、`keepBranch`、`keepWorktree`）、Worktree 生命周期治理（`manage_worktree`：`list` / `preflight` / `sync` / `prune`）以及一键丢弃清理（`discard_task`）。`dispatch_task` 还支持可选 `priority`、`timeoutMs` 与 `worktreeOptions`。
 - **多任务工作流编排**：通过 `toolProfile` 在默认精简档（`compact`，10 个核心模型可见工具）与完整档（`full`，保留全部 17 个旧版模型可见工具：12 个既有单任务工具 + `complete_host_task` + 4 个工作流工具，100% 向后兼容）之间切换（详见 [MCP 工具一览](#mcp-工具一览)）：
   - `dispatch_workflow`：提交动态 DAG（`nodes` 通过 `dependsOn` 声明依赖）或高层协作模式（`pattern` 取 `dag` / `maker_checker` / `best_of_n` / `map_reduce`）。支持节点级 `workspaceMode`（`isolated` / `inherit` / `integrate` / `none`）、依赖提示词模板（`{{deps.<nodeId>.output}}`、`{{deps.<nodeId>.diffStat}}`、`{{deps.<nodeId>.changedFiles}}`、`{{deps.<nodeId>.diff}}` 与 `{{item.*}}`）、`onNodeError`（`continue_independent` / `fail_fast` / `pause_for_commander`）、工作流 `budget`（`maxTotalTokens`、`maxTotalCost`、`maxDurationMs`、`onExceed` 取 `pause` 或 `warn`），以及节点级 `timeoutMs`、`maxRetries`、`fallbackChain`、`priority` 和人工门禁节点。
@@ -330,17 +331,17 @@ npm run install:opencode  # 构建并调用 dist/opencode-plugin/scripts/install
 
 #### 方式一：下载预构建 Release ZIP（推荐，免 `npm install`）
 
-1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.11.0`）。
+1. 前往 [GitHub Releases](https://github.com/buguoshixc/agent-commander/releases/latest) 下载 `agy-powertools-mods-agent-commander-<version>.zip` 与对应的 `agy-powertools-mods-agent-commander-<version>.zip.sha256`（例如 `0.12.0`）。
 2. 校验 SHA-256 指纹：
    ```powershell
    # Windows PowerShell
-   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.11.0.zip
-   Get-Content .\agy-powertools-mods-agent-commander-0.11.0.zip.sha256
+   Get-FileHash -Algorithm SHA256 .\agy-powertools-mods-agent-commander-0.12.0.zip
+   Get-Content .\agy-powertools-mods-agent-commander-0.12.0.zip.sha256
    ```
    ```bash
    # Linux / macOS
-   sha256sum -c agy-powertools-mods-agent-commander-0.11.0.zip.sha256
-   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.11.0.zip.sha256
+   sha256sum -c agy-powertools-mods-agent-commander-0.12.0.zip.sha256
+   # macOS 也可用: shasum -a 256 -c agy-powertools-mods-agent-commander-0.12.0.zip.sha256
    ```
 3. 该 ZIP 压缩包根目录直接包含 `plugin.json`、`subagent-adapter.json`、`LICENSE` 与 `dist/adapter.mjs`（扁平结构），请将压缩包内容直接解压**到** `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` 目录内（注意不要直接解压到 `~/.gemini/config/plugins/` 散落存放）。
 4. 可选：预热 ACP 模型列表缓存（将冷启动探测结果写入伴生插件私有缓存）：
@@ -499,6 +500,7 @@ npm run smoke:hosts
 
 ```text
 .
+├── .github/workflows/ci.yml # GitHub Actions 跨平台 CI（Ubuntu + Windows，版本同步/类型检查/测试/构建/冒烟）
 ├── plugin/                  # Antigravity 插件清单、MCP 配置、规则、技能与图标
 │   ├── assets/logo.svg
 │   ├── mcp_config.json
@@ -575,6 +577,7 @@ npm run smoke:hosts
 
 ```bash
 npm install
+npm run check:version        # 校验 10 个版本位置与 package.json 版本同步
 npm run typecheck            # TypeScript 类型检查（tsc --noEmit）
 npm test                     # 运行单元测试（vitest run）
 npm run build                # 构建 dist/server/index.mjs、单文件 dist/ui/commander.html 与 Powertools 适配器包

@@ -77,7 +77,7 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 
 ## 2. Single Task & Long-Running Tasks
 
-1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, waitMs?, priority?, timeoutMs?, idleTimeoutMs?, ignoreQuota?, worktreeOptions? })`
+1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, additionalDirectories?, mode?, waitMs?, priority?, timeoutMs?, idleTimeoutMs?, ignoreQuota?, worktreeOptions? })`
    with an absolute `cwd` and explicit acceptance criteria (`timeoutMs` is bounded by
    `scheduling.maxTaskTimeoutMs` when set; `idleTimeoutMs` overrides the no-output watchdog and `0` disables it).
 2. Short tasks return `status: "completed"` with `outputText` and `changedFiles` within `waitMs`
@@ -87,6 +87,7 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
    `wait_task({ taskId })` to keep waiting, or `manage_task({ action: "status", taskId })` for a
    non-blocking check.
 4. For batch fan-out, call `wait_task({ taskIds: [id1, id2, ...], waitMode: "any" | "all", waitMs?, maxOutputChars? })`.
+5. `additionalDirectories` extends both file and shell/exec permission boundaries (`cd`, redirects, recursive delete) to those extra roots, and `mode` is `"default" | "computer-use"` (computer-use tasks use the desktop mutex and GUI approval policy). If a failed task reports `rateLimitKind === "transient_rate_limit"` (upstream `429` / `tpm_limited`), the agent enters an `rpm_backoff` cooldown; wait briefly and resume the same `sessionId` to reuse the warm prompt cache instead of starting fresh.
 
 ## 3. Parallel Fan-Out with Git Worktrees
 

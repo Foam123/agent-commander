@@ -152,11 +152,30 @@ async function writeJsonAtomic(filePath, data) {
   const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   try {
-    await rename(tempPath, filePath);
+    await renameWithRetry(tempPath, filePath);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+async function renameWithRetry(sourcePath, targetPath) {
+  let lastError;
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    try {
+      await rename(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!RENAME_RETRY_CODES.has(error?.code) || attempt === 6) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15 * attempt));
+    }
+  }
+  throw lastError;
 }
 
 async function readManifest(sourceDir) {

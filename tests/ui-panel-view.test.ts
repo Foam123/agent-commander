@@ -1588,3 +1588,71 @@ describe('buildQuotaUpdatePayload', () => {
     expect(() => buildQuotaUpdatePayload(new FormData())).toThrow('Agent ID 不能为空');
   });
 });
+
+describe('sandboxed panel UX and cache safeguards in main.ts', () => {
+  const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+
+  it('uses the shared clipboard fallback in openFileInPane for web and host fallback paths', () => {
+    const start = mainSource.indexOf('async function openFileInPane(');
+    const end = mainSource.indexOf('function renderPendingApprovals(', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const source = mainSource.slice(start, end);
+    expect(source).not.toContain('navigator.clipboard');
+    expect(source.match(/const copied = await copyTextToClipboard\(absPath\);/g)).toHaveLength(2);
+    expect(source).toContain('当前宿主不支持直接打开本地文件，已复制文件路径：${absPath}');
+    expect(source).toContain('当前宿主不支持在本次会话中打开本地文件，请在编辑器中直接打开：${absPath}');
+  });
+
+  it('dismisses modals and inline confirmations on Escape in priority order', () => {
+    const keydownStart = mainSource.indexOf("document.addEventListener('keydown'");
+    const keydownEnd = mainSource.indexOf("document.addEventListener('submit'", keydownStart);
+    expect(keydownStart).toBeGreaterThanOrEqual(0);
+    expect(keydownEnd).toBeGreaterThan(keydownStart);
+    const keydownHandler = mainSource.slice(keydownStart, keydownEnd);
+    const escapeStart = keydownHandler.indexOf("event.key === 'Escape'");
+    const enterStart = keydownHandler.indexOf("event.key !== 'Enter'");
+    expect(escapeStart).toBeGreaterThanOrEqual(0);
+    expect(enterStart).toBeGreaterThan(escapeStart);
+    const escapeBlock = keydownHandler.slice(escapeStart, enterStart);
+    expect(escapeBlock).toContain('!event.isComposing');
+    expect(escapeBlock).toContain('!busyAction');
+    expect(escapeBlock).toContain('event.preventDefault()');
+    expect(escapeBlock).toContain('render()');
+
+    const dismissOrder = [
+      'artifactModal',
+      'diffModal',
+      'exportModal',
+      'confirmDeleteTaskId',
+      'confirmDeleteWorkflowId',
+      'confirmResetUsage',
+    ];
+    const positions = dismissOrder.map((name) => escapeBlock.indexOf(name));
+    expect(positions.every((position) => position >= 0)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+
+  it('bounds taskDetailCache to 64 entries and refreshes LRU order on cache hits', () => {
+    expect(mainSource).toContain('MAX_TASK_DETAIL_CACHE_ENTRIES = 64');
+
+    const mergeStart = mainSource.indexOf('function mergeTaskWithCachedDetail(');
+    const mergeEnd = mainSource.indexOf('async function loadTaskDetail(', mergeStart);
+    expect(mergeStart).toBeGreaterThanOrEqual(0);
+    expect(mergeEnd).toBeGreaterThan(mergeStart);
+    const mergeSource = mainSource.slice(mergeStart, mergeEnd);
+    expect(mergeSource).toContain('taskDetailCache.delete(task.taskId);');
+    expect(mergeSource).toContain('taskDetailCache.set(task.taskId, cached);');
+    expect(mergeSource.indexOf('taskDetailCache.delete(task.taskId);')).toBeLessThan(
+      mergeSource.indexOf('taskDetailCache.set(task.taskId, cached);'),
+    );
+
+    const loadStart = mergeEnd;
+    const loadEnd = mainSource.indexOf('async function loadArtifactDataUrl(', loadStart);
+    expect(loadEnd).toBeGreaterThan(loadStart);
+    const loadSource = mainSource.slice(loadStart, loadEnd);
+    expect(loadSource).toContain('taskDetailCache.set(taskId, sc.task as TaskRecord);');
+    expect(loadSource).toContain('while (taskDetailCache.size > MAX_TASK_DETAIL_CACHE_ENTRIES)');
+    expect(loadSource).toContain('taskDetailCache.delete(oldestKey);');
+  });
+});

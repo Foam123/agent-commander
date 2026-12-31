@@ -6,6 +6,7 @@ import type {
   WorkflowRecord,
   WorkflowStatus,
 } from '../../shared/types.js';
+import { classifyUpstreamRateLimit } from '../tasks/rate-limit.js';
 
 export function validateDagNodes(nodes: Array<{ nodeId: string; dependsOn: string[] }>): void {
   const nodeIds = new Set<string>();
@@ -137,6 +138,7 @@ export type FailureKind =
   | 'approval_denied'
   | 'cancelled'
   | 'hard_quota_blocked'
+  | 'rate_limited'
   | 'timeout'
   | 'runtime_error';
 
@@ -145,9 +147,9 @@ export function classifyNodeFailure(task?: TaskRecord, errorMessage?: string): F
   if (task?.status === 'cancelled' || task?.stopReason === 'cancelled') return 'cancelled';
 
   const message = errorMessage ?? task?.error ?? '';
-  if (/Quota exceeded for agent/i.test(message) || /enforcement=block/i.test(message)) {
-    return 'hard_quota_blocked';
-  }
+  const rateLimit = classifyUpstreamRateLimit(message);
+  if (rateLimit?.kind === 'hard_quota_exhausted') return 'hard_quota_blocked';
+  if (rateLimit?.kind === 'transient_rate_limit') return 'rate_limited';
   if (/timed out after/i.test(message)) return 'timeout';
   return 'runtime_error';
 }
@@ -226,7 +228,11 @@ export function decideNextAttempt(options: DecideNextAttemptOptions): AttemptDec
   }
 
   const failureLabel =
-    failureKind === 'timeout' ? 'Timeout (timeout)' : 'Runtime error (runtime_error)';
+    failureKind === 'timeout'
+      ? 'Timeout (timeout)'
+      : failureKind === 'rate_limited'
+        ? 'Rate limit (rate_limited)'
+        : 'Runtime error (runtime_error)';
 
   if (currentAttempt <= maxRetries) {
     return {

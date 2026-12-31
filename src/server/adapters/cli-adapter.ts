@@ -1,6 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type {
   AgentConfig,
   CliAdapterOptions,
@@ -14,6 +15,7 @@ import {
   prepareSpawnInvocation,
   resolveSpawnSpec,
 } from '../config/presets.js';
+import { killChildProcessTree } from '../process/kill-tree.js';
 import type {
   AdapterProbeResult,
   AdapterTurnCallbacks,
@@ -24,6 +26,8 @@ import type {
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
 export const PROBE_CACHE_NEGATIVE_TTL_MS = 600_000;
+export const MAX_CLI_STDERR_CHARS = 64_000;
+const STDERR_TRUNCATED_MARKER = '...[stderr truncated]...\n';
 
 function resolvePermissionArgs(
   cliOptions: CliAdapterOptions,
@@ -1095,35 +1099,6 @@ function dispatchNdjsonEvent(evt: Record<string, unknown>, ctx: NdjsonDispatchCo
   }
 }
 
-async function killProcessTree(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) {
-    return;
-  }
-  if (process.platform === 'win32') {
-    await new Promise<void>((resolve) => {
-      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.on('close', () => resolve());
-      killer.on('error', () => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-        resolve();
-      });
-    });
-    return;
-  }
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    // ignore
-  }
-}
-
 export class CliAdapter implements ExternalAgentAdapter {
   readonly config: AgentConfig;
   private readonly activeProcesses = new Map<string, ChildProcessWithoutNullStreams>();
@@ -1259,6 +1234,16 @@ export class CliAdapter implements ExternalAgentAdapter {
     let stderrText = '';
     let stopReason = 'end_turn';
     let stdoutCarry = '';
+    const stderrDecoder = new StringDecoder('utf8');
+    const stdoutDecoder = new StringDecoder('utf8');
+    const appendStderr = (text: string): void => {
+      if (!text) return;
+      stderrText += text;
+      if (stderrText.length > MAX_CLI_STDERR_CHARS) {
+        const keep = MAX_CLI_STDERR_CHARS - STDERR_TRUNCATED_MARKER.length;
+        stderrText = `${STDERR_TRUNCATED_MARKER}${stderrText.slice(-keep)}`;
+      }
+    };
 
     const ndjsonCtx: NdjsonDispatchContext = {
       dialect: cliOptions.ndjsonDialect ?? 'dsh',
@@ -1286,7 +1271,7 @@ export class CliAdapter implements ExternalAgentAdapter {
     };
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrText += chunk.toString('utf8');
+      appendStderr(stderrDecoder.write(chunk));
     });
 
     const processLine = (line: string): void => {
@@ -1305,22 +1290,42 @@ export class CliAdapter implements ExternalAgentAdapter {
       }
     };
 
-    if (cliOptions.outputFormat === 'ndjson') {
-      child.stdout.on('data', (chunk: Buffer) => {
-        const text = stdoutCarry + chunk.toString('utf8');
-        const lines = text.split(/\r?\n/);
+    const handleStdoutText = (text: string): void => {
+      if (!text) return;
+      if (cliOptions.outputFormat === 'ndjson') {
+        const combined = stdoutCarry + text;
+        const lines = combined.split(/\r?\n/);
         stdoutCarry = lines.pop() ?? '';
         for (const line of lines) {
           processLine(line);
         }
-      });
-    } else {
-      child.stdout.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
+      } else {
         state.outputText += text;
         callbacks.onText?.(text);
-      });
-    }
+      }
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      handleStdoutText(stdoutDecoder.write(chunk));
+    });
+
+    let stdoutFlushed = false;
+    const flushStdout = (): void => {
+      if (stdoutFlushed) return;
+      stdoutFlushed = true;
+      const stdoutTail = stdoutDecoder.end();
+      if (stdoutTail) {
+        handleStdoutText(stdoutTail);
+      }
+    };
+    let stderrFlushed = false;
+    const flushStderr = (): void => {
+      if (stderrFlushed) return;
+      stderrFlushed = true;
+      appendStderr(stderrDecoder.end());
+    };
+    child.stdout.once('end', flushStdout);
+    child.stderr.once('end', flushStderr);
 
     const exitCode = await new Promise<number>((resolve, reject) => {
       child.on('error', reject);
@@ -1329,6 +1334,9 @@ export class CliAdapter implements ExternalAgentAdapter {
       this.activeProcesses.delete(sessionId);
       this.activeProcesses.delete(state.resolvedSessionId);
     });
+
+    flushStdout();
+    flushStderr();
 
     if (cliOptions.outputFormat === 'ndjson' && stdoutCarry.trim()) {
       processLine(stdoutCarry);
@@ -1364,7 +1372,7 @@ export class CliAdapter implements ExternalAgentAdapter {
     this.cancelledSessions.add(sessionId);
     const child = this.activeProcesses.get(sessionId);
     if (child) {
-      await killProcessTree(child);
+      await killChildProcessTree(child);
     }
   }
 
@@ -1375,6 +1383,6 @@ export class CliAdapter implements ExternalAgentAdapter {
   async dispose(): Promise<void> {
     const procs = [...new Set(this.activeProcesses.values())];
     this.activeProcesses.clear();
-    await Promise.all(procs.map((p) => killProcessTree(p)));
+    await Promise.all(procs.map((p) => killChildProcessTree(p)));
   }
 }

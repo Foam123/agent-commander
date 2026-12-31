@@ -15,6 +15,10 @@ import type {
 } from '../src/server/adapters/types.js';
 import { ConfigStore } from '../src/server/config/store.js';
 import { createCommanderMcpServer } from '../src/server/mcp/server.js';
+import {
+  evaluatePermission,
+  isSafeReadOnlyCommand,
+} from '../src/server/permissions/policy.js';
 import { TaskManager } from '../src/server/tasks/manager.js';
 import type { AgentConfig } from '../src/shared/types.js';
 
@@ -268,5 +272,124 @@ describe('additionalDirectories validation, persistence, adapter and policy wiri
     const finished = await manager.waitTask(pending.taskId, 5000);
     expect(finished.status).toBe('completed');
     expect(finished.outputText).toContain('decision=deny');
+  });
+});
+
+describe('additionalDirectories permission parity for shell / exec commands', () => {
+  const POLICY_WORKSPACE =
+    process.platform === 'win32' ? 'C:\\Projects\\DemoApp' : '/var/tmp/demo-app';
+  const EXTRA_DIR =
+    process.platform === 'win32' ? 'D:\\Projects\\SharedLib' : '/var/tmp/shared-lib';
+  const OUTSIDE_DIR =
+    process.platform === 'win32' ? 'C:\\Temp\\outside-lib' : '/var/tmp/outside-lib';
+  const SENSITIVE_EXTRA = path.join(os.homedir(), '.ssh');
+
+  function evalShell(
+    tier: 'read-only' | 'workspace-write' | 'full-access',
+    command: string,
+    additionalDirectories?: string[],
+  ) {
+    return evaluatePermission({
+      tier,
+      workspaceRoot: POLICY_WORKSPACE,
+      toolName: 'bash',
+      rawInput: { command },
+      ...(additionalDirectories ? { additionalDirectories } : {}),
+    });
+  }
+
+  it('allows cd into an additionalDirectory for safe read-only commands in read-only tier', () => {
+    const commands = [
+      `cd ${EXTRA_DIR} && git status`,
+      `cd "${EXTRA_DIR}" && rg TODO src`,
+      `cd /d ${EXTRA_DIR} && git status`,
+    ];
+    for (const command of commands) {
+      expect(isSafeReadOnlyCommand(command, POLICY_WORKSPACE, {
+        additionalDirectories: [EXTRA_DIR],
+      })).toBe(true);
+      expect(isSafeReadOnlyCommand(command, POLICY_WORKSPACE)).toBe(false);
+
+      const allowed = evalShell('read-only', command, [EXTRA_DIR]);
+      expect(allowed.action, command).toBe('allow');
+      expect(allowed.riskLevel, command).toBe('low');
+
+      expect(evalShell('read-only', command).action, command).toBe('ask');
+      expect(evalShell('read-only', command, [OUTSIDE_DIR]).action, command).toBe('ask');
+    }
+  });
+
+  it('still flags sensitive paths inside an additionalDirectory when used as cd target', () => {
+    const res = evalShell('read-only', `cd ${SENSITIVE_EXTRA} && git status`, [
+      SENSITIVE_EXTRA,
+    ]);
+    expect(res.action).toBe('ask');
+    expect(res.riskLevel).toBe('medium');
+  });
+
+  it('allows shell write/redirect targets inside an additionalDirectory and flags outside paths', () => {
+    const allowed = evalShell('workspace-write', `echo ok > ${EXTRA_DIR}/out.txt`, [EXTRA_DIR]);
+    expect(allowed.action).toBe('allow');
+    expect(allowed.riskLevel).toBe('low');
+
+    expect(evalShell('workspace-write', `echo ok > ${EXTRA_DIR}/out.txt`).action).toBe('ask');
+
+    const allowedCopy = evalShell(
+      'workspace-write',
+      `cp ./src.txt ${EXTRA_DIR}/dest.txt`,
+      [EXTRA_DIR],
+    );
+    expect(allowedCopy.action).toBe('allow');
+
+    const outsideRedirect = evalShell(
+      'workspace-write',
+      `echo ok > ${OUTSIDE_DIR}/out.txt`,
+      [EXTRA_DIR],
+    );
+    expect(outsideRedirect.action).toBe('ask');
+    expect(outsideRedirect.riskLevel).toBe('high');
+
+    const outsideCopy = evalShell(
+      'workspace-write',
+      `cp ./src.txt ${OUTSIDE_DIR}/dest.txt`,
+      [EXTRA_DIR],
+    );
+    expect(outsideCopy.action).toBe('ask');
+    expect(outsideCopy.riskLevel).toBe('high');
+  });
+
+  it('allows safe recursive deletes strictly inside an additionalDirectory but never its root, .git, or .env', () => {
+    const allowedCommands = [
+      `rm -rf ${EXTRA_DIR}/tmp`,
+      `rm -rf ${EXTRA_DIR}/tmp/*`,
+      `cd ${EXTRA_DIR} && rm -rf ./tmp`,
+      `cd ${EXTRA_DIR} && rm -rf ./tmp/*`,
+      `set-location ${EXTRA_DIR}; rm -rf ./dist`,
+    ];
+    for (const command of allowedCommands) {
+      const res = evalShell('workspace-write', command, [EXTRA_DIR]);
+      expect(res.action, command).toBe('allow');
+      expect(evalShell('read-only', command, [EXTRA_DIR]).action, command).toBe('ask');
+      expect(evalShell('workspace-write', command).action, command).toBe('ask');
+    }
+
+    const blockedCommands = [
+      `rm -rf ${EXTRA_DIR}`,
+      `rm -rf ${EXTRA_DIR}/`,
+      `rm -rf ${EXTRA_DIR}/*`,
+      `rm -rf ${EXTRA_DIR}/.git`,
+      `rm -rf ${EXTRA_DIR}/.git/hooks`,
+      `rm -rf ${EXTRA_DIR}/.env`,
+      `rm -rf ${EXTRA_DIR}/.env.local`,
+      `cd ${EXTRA_DIR} && rm -rf .`,
+      `cd ${EXTRA_DIR} && rm -rf .env`,
+      `cd ${EXTRA_DIR}/sub && rm -rf ../..`,
+      `rm -rf ${OUTSIDE_DIR}/tmp`,
+    ];
+    for (const command of blockedCommands) {
+      const res = evalShell('workspace-write', command, [EXTRA_DIR]);
+      expect(res.action, command).toBe('ask');
+      expect(res.riskLevel, command).toBe('high');
+    }
   });
 });

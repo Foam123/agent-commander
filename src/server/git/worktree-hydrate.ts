@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import type { WorktreeInfo } from '../../shared/types.js';
+import { killChildProcessTree } from '../process/kill-tree.js';
 import {
   assertPathInsideRoot,
   getGitPath,
@@ -334,7 +335,7 @@ async function runSingleSetupCommand(
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            child.kill();
+            void killChildProcessTree(child);
           }, timeoutMs)
         : undefined;
 

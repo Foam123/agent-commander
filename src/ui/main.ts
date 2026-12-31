@@ -101,6 +101,7 @@ const expandedTaskIds = new Set<string>();
 const collapsedTaskIds = new Set<string>();
 const expandedWorkflowIds = new Set<string>();
 const collapsedWorkflowIds = new Set<string>();
+export const MAX_TASK_DETAIL_CACHE_ENTRIES = 64;
 const taskDetailCache = new Map<string, TaskRecord>();
 const loadingTaskDetailIds = new Set<string>();
 const artifactDataUrlCache = new Map<string, string>();
@@ -671,15 +672,7 @@ async function openFileInPane(absPath: string): Promise<void> {
   if (closed) return;
 
   if (webBridge) {
-    let copied = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(absPath);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
+    const copied = await copyTextToClipboard(absPath);
     setToast(
       copied
         ? `已复制文件路径，请在编辑器中打开：${absPath}`
@@ -720,7 +713,12 @@ async function openFileInPane(absPath: string): Promise<void> {
     // Global view or unsupported host returns -32601 / isError
   }
 
-  setToast('当前宿主不支持在本次会话中打开本地文件，请在编辑器中直接打开该路径。');
+  const copied = await copyTextToClipboard(absPath);
+  setToast(
+    copied
+      ? `当前宿主不支持直接打开本地文件，已复制文件路径：${absPath}`
+      : `当前宿主不支持在本次会话中打开本地文件，请在编辑器中直接打开：${absPath}`,
+  );
 }
 
 function renderPendingApprovals(approvals: PendingApproval[]): string {
@@ -762,6 +760,8 @@ function mergeTaskWithCachedDetail(task: TaskRecord): TaskRecord {
   if (task.detailLoaded !== false) return task;
   const cached = taskDetailCache.get(task.taskId);
   if (!cached) return task;
+  taskDetailCache.delete(task.taskId);
+  taskDetailCache.set(task.taskId, cached);
   return {
     ...cached,
     status: task.status,
@@ -784,6 +784,11 @@ async function loadTaskDetail(taskId: string): Promise<void> {
     const sc = await callServer('app_get_task_detail', { taskId });
     if (sc && sc.task && typeof sc.task === 'object') {
       taskDetailCache.set(taskId, sc.task as TaskRecord);
+      while (taskDetailCache.size > MAX_TASK_DETAIL_CACHE_ENTRIES) {
+        const oldestKey = taskDetailCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        taskDetailCache.delete(oldestKey);
+      }
     }
   } catch {
     // Non-fatal: summary fields remain visible and user can retry via button.
@@ -2698,6 +2703,32 @@ document.addEventListener('change', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !event.isComposing && !busyAction) {
+    if (
+      artifactModal ||
+      diffModal ||
+      exportModal ||
+      confirmDeleteTaskId !== undefined ||
+      confirmDeleteWorkflowId !== undefined ||
+      confirmResetUsage
+    ) {
+      if (artifactModal) {
+        artifactModal = undefined;
+      } else if (diffModal) {
+        diffModal = undefined;
+      } else if (exportModal) {
+        exportModal = undefined;
+      } else if (confirmDeleteTaskId !== undefined || confirmDeleteWorkflowId !== undefined) {
+        confirmDeleteTaskId = undefined;
+        confirmDeleteWorkflowId = undefined;
+      } else {
+        confirmResetUsage = false;
+      }
+      event.preventDefault();
+      render();
+    }
+    return;
+  }
   if (
     event.key !== 'Enter' ||
     event.isComposing ||

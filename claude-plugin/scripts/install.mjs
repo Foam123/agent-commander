@@ -5,7 +5,7 @@
  * Zero dependencies: runs directly from an unzipped Release ZIP via
  * `node scripts/install.mjs`. Never touches `<configDir>/plugins/data/`.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -146,11 +146,30 @@ async function writeJsonAtomic(filePath, data) {
   const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   try {
-    await rename(tempPath, filePath);
+    await renameWithRetry(tempPath, filePath);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
+}
+
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+async function renameWithRetry(sourcePath, targetPath) {
+  let lastError;
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    try {
+      await rename(sourcePath, targetPath);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!RENAME_RETRY_CODES.has(error?.code) || attempt === 6) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15 * attempt));
+    }
+  }
+  throw lastError;
 }
 
 async function requirePackage(rootDir) {
@@ -219,13 +238,54 @@ function removeMcpCommander(existing, filePath) {
 }
 
 async function copyRuntimePackage(sourceRoot, targetDir) {
-  if (path.resolve(sourceRoot) === path.resolve(targetDir)) {
+  const normSource = resolveRealPathForCompare(sourceRoot);
+  const normTarget = resolveRealPathForCompare(targetDir);
+  if (normSource === normTarget) {
     return false;
+  }
+  const relative = path.relative(normSource, normTarget);
+  if (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  ) {
+    fail(`Refusing to install into a subdirectory of the extracted plugin package (${targetDir})`);
   }
   await rm(targetDir, { recursive: true, force: true });
   await mkdir(path.dirname(targetDir), { recursive: true });
   await cp(sourceRoot, targetDir, { recursive: true, force: true });
   return true;
+}
+
+function resolveRealPathForCompare(targetPath) {
+  let current = path.resolve(targetPath);
+  const trailing = [];
+  while (!existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    trailing.unshift(path.basename(current));
+    current = parent;
+  }
+  let realBase = current;
+  try {
+    realBase = realpathSync(current);
+  } catch {
+    realBase = current;
+  }
+  return normalizePathForCompare(trailing.length > 0 ? path.join(realBase, ...trailing) : realBase);
+}
+
+function normalizePathForCompare(targetPath) {
+  let normalized = path.resolve(targetPath);
+  if (process.platform === 'win32') {
+    normalized = normalized.toLowerCase();
+  }
+  const root = path.parse(normalized).root;
+  while (normalized.length > root.length && /[\\/]$/.test(normalized)) {
+    normalized = normalized.slice(0, -1);
+  }
+  return normalized;
 }
 
 async function installProject(options, { dryRun, uninstall }) {

@@ -49,11 +49,12 @@ By default (`toolProfile: "compact"`), the server exposes **10 flat model-visibl
 5. For token, cost, speed/TTFT, RPM/TPM, or quota breakdown, call `list_agents({ includeUsage: true, usageRange: "today" | "7d" | "30d" | "all", agentId? })` (or `get_usage_stats` in `full` profile).
 
 ## 2. Single Task & Long-Running Tasks
-1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, waitMs?, priority?, timeoutMs?, idleTimeoutMs?, ignoreQuota?, worktreeOptions? })` with an absolute `cwd` and clear acceptance criteria (`timeoutMs` is bounded by `scheduling.maxTaskTimeoutMs` when configured; `idleTimeoutMs` overrides the no-output watchdog and `0` disables it).
+1. Call `dispatch_task({ prompt, cwd, agentId?, model?, reasoningEffort?, sessionId?, permission?, isolation?, additionalDirectories?, mode?, waitMs?, priority?, timeoutMs?, idleTimeoutMs?, ignoreQuota?, worktreeOptions? })` with an absolute `cwd` and clear acceptance criteria (`timeoutMs` is bounded by `scheduling.maxTaskTimeoutMs` when configured; `idleTimeoutMs` overrides the no-output watchdog and `0` disables it). `mode` is `"default" | "computer-use"` (computer-use tasks use the desktop mutex and GUI approval policy below).
 2. **Short tasks** (< `waitMs`, default `120000`) return directly with `status: "completed"`, `outputText`, and `changedFiles`.
 3. **Long tasks** yield cleanly with `status: "running"` or `"queued"` (waiting for a concurrency slot, priority turn, or RPM soft backoff) and `taskId` before Antigravity's 180s MCP deadline. Call `wait_task({ taskId })` to continue waiting — never re-send the same prompt via `dispatch_task`.
 4. **Batch waiting** for parallel fan-out tasks: call `wait_task({ taskIds: [id1, id2, ...], waitMode: "any" | "all", waitMs?, maxOutputChars? })`. `any` returns on the first stop point; `all` (default) waits until every task finishes or any task pauses for approval.
-5. **Non-blocking check / cancel / discard**:
+5. **Extra roots & transient rate limits**: `additionalDirectories` extends both file and shell/exec permission boundaries (`cd`, redirects, recursive delete) to those extra roots. If a failed task reports `rateLimitKind === "transient_rate_limit"` (upstream `429` / `tpm_limited`), Agent Commander applies an `rpm_backoff` cooldown; wait briefly and resume the same `sessionId` to reuse the warm prompt cache instead of starting fresh.
+6. **Non-blocking check / cancel / discard**:
    - `manage_task({ action: "status", taskId? })` — omit `taskId` for a lightweight list of recent tasks and pending approvals; pass `taskId` to lazy-load full task detail.
    - `manage_task({ action: "cancel", taskId })` — stop an active task without deleting its worktree.
    - `manage_task({ action: "discard", taskId })` — cancel (if active) and delete a task's worktree and temporary branch.

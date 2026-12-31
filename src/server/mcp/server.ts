@@ -28,6 +28,10 @@ import {
 import type { ConfigStore } from '../config/store.js';
 import type { DashboardStateOrUnchangedOptions, TaskManager } from '../tasks/manager.js';
 import { isAutoInlineImageArtifact } from '../tasks/artifacts.js';
+import {
+  classifyUpstreamRateLimit,
+  type UpstreamRateLimitClassification,
+} from '../tasks/rate-limit.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
 import {
   AppCancelTaskInputSchema,
@@ -176,6 +180,21 @@ function buildTaskResumeHint(task: TaskRecord): string | undefined {
   return `Resume this session instead of restarting: call dispatch_task({ sessionId: ${JSON.stringify(task.sessionId)}, cwd: ${JSON.stringify(task.requestedCwd)}, prompt: "Continue from where you stopped..." })`;
 }
 
+function classifyTaskRateLimit(task: TaskRecord): UpstreamRateLimitClassification | undefined {
+  if (task.status !== 'failed') return undefined;
+  return classifyUpstreamRateLimit(task.error);
+}
+
+function buildRateLimitHint(task: TaskRecord, classification: UpstreamRateLimitClassification): string {
+  if (classification.kind === 'hard_quota_exhausted') {
+    return 'Rate limit hint: Upstream quota exhausted (hard_quota_exhausted). Switch to another agent or wait for the quota reset before retrying.';
+  }
+  if (task.sessionId) {
+    return `Rate limit hint: Upstream rate limit (transient_rate_limit). Wait briefly, then resume session ${task.sessionId} to reuse the warm prompt cache.`;
+  }
+  return 'Rate limit hint: Upstream rate limit (transient_rate_limit). Wait briefly before retrying.';
+}
+
 function compactTaskForModel(
   task: TaskRecord,
   maxOutputChars: number = MODEL_TASK_OUTPUT_STRUCTURED_LIMIT,
@@ -183,6 +202,7 @@ function compactTaskForModel(
   const outputTotalChars = task.outputTextLength ?? task.outputText.length;
   const outputTruncated = task.outputText.length > maxOutputChars || Boolean(task.outputTextTruncated);
   const timeoutKind = classifyTaskTimeout(task);
+  const rateLimit = classifyTaskRateLimit(task);
   const resumeHint =
     (task.status === 'failed' || task.status === 'cancelled') && task.sessionId
       ? buildTaskResumeHint(task)
@@ -250,6 +270,7 @@ function compactTaskForModel(
       : {}),
     error: task.error,
     ...(timeoutKind ? { timeoutKind } : {}),
+    ...(rateLimit ? { rateLimitKind: rateLimit.kind } : {}),
     ...(resumeHint ? { resumeHint } : {}),
     toolActivityCount: task.toolActivityCount ?? task.toolActivities.length,
     recentTools: task.toolActivities.slice(-15).map((t) => ({
@@ -472,6 +493,10 @@ function summarizeTaskText(
       lines.push(
         'Timeout kind: wall_clock_silent — wall-clock timeout hit with zero observed output/tool progress.',
       );
+    }
+    const rateLimit = classifyTaskRateLimit(task);
+    if (rateLimit) {
+      lines.push(buildRateLimitHint(task, rateLimit));
     }
 
     const totalTools = task.toolActivityCount ?? task.toolActivities.length;

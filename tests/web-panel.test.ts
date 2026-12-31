@@ -195,6 +195,106 @@ describe('WebPanelServer HTTP endpoints', () => {
     );
   });
 
+  it('rejects non-loopback Host headers to prevent DNS rebinding', async () => {
+    const invoked: string[] = [];
+    const panel = createPanel({
+      invokeAppTool: async (name) => {
+        invoked.push(name);
+        return { content: [{ type: 'text', text: 'ok' }], structuredContent: { name } };
+      },
+    });
+    await panel.ensureStarted();
+    const base = panel.getPanelUrl();
+    const port = new URL(base).port;
+    const apiUrl = `http://127.0.0.1:${port}/api/tool`;
+    const validHeaders = { 'Content-Type': 'application/json', 'X-AC-Token': panel.token };
+
+    const evilGet = await httpCall(base, { headers: { Host: `evil.example:${port}` } });
+    expect(evilGet.status).toBe(403);
+    expect(evilGet.text).toBe('Forbidden: invalid host');
+    expect(evilGet.headers['x-content-type-options']).toBe('nosniff');
+
+    const evilPost = await httpCall(apiUrl, {
+      method: 'POST',
+      headers: { ...validHeaders, Host: `evil.example:${port}` },
+      body: JSON.stringify({ name: 'app_get_state', arguments: {} }),
+    });
+    expect(evilPost.status).toBe(403);
+    expect(jsonBody(evilPost)).toEqual({ error: 'Forbidden: invalid host' });
+    expect(invoked).toEqual([]);
+
+    for (const host of [
+      `127.0.0.1:${port}`,
+      `localhost:${port}`,
+      `LOCALHOST:${port}`,
+      `[::1]:${port}`,
+    ]) {
+      const res = await httpCall(base, { headers: { Host: host } });
+      expect(res.status, host).toBe(200);
+    }
+
+    for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]) {
+      const res = await httpCall(apiUrl, {
+        method: 'POST',
+        headers: { ...validHeaders, Host: host },
+        body: JSON.stringify({ name: 'app_get_state', arguments: {} }),
+      });
+      expect(res.status, host).toBe(200);
+    }
+    expect(invoked).toHaveLength(3);
+  });
+
+  it('accepts IPv6 loopback Origin on POST /api/tool', async () => {
+    const panel = createPanel();
+    await panel.ensureStarted();
+    const port = new URL(panel.getPanelUrl()).port;
+    const apiUrl = `http://127.0.0.1:${port}/api/tool`;
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-AC-Token': panel.token,
+    };
+
+    const ipv6Origin = await httpCall(apiUrl, {
+      method: 'POST',
+      headers: { ...headers, Origin: `http://[::1]:${port}` },
+      body: JSON.stringify({ name: 'app_get_state', arguments: {} }),
+    });
+    expect(ipv6Origin.status).toBe(200);
+
+    const badIpv6Origin = await httpCall(apiUrl, {
+      method: 'POST',
+      headers: { ...headers, Origin: `http://[::1]:${Number(port) + 1}` },
+      body: JSON.stringify({ name: 'app_get_state', arguments: {} }),
+    });
+    expect(badIpv6Origin.status).toBe(403);
+    expect(jsonBody(badIpv6Origin).error).toMatch(/origin/i);
+  });
+
+  it('adds defensive security response headers to HTML, JSON, and text responses', async () => {
+    const panel = createPanel();
+    await panel.ensureStarted();
+    const base = panel.getPanelUrl();
+    const port = new URL(base).port;
+
+    const html = await httpCall(base);
+    expect(html.status).toBe(200);
+    expect(html.headers['x-content-type-options']).toBe('nosniff');
+    expect(html.headers['referrer-policy']).toBe('no-referrer');
+    expect(html.headers['x-frame-options']).toBe('DENY');
+
+    const forbidden = await httpCall(`http://127.0.0.1:${port}/?token=wrong`);
+    expect(forbidden.status).toBe(403);
+    expect(forbidden.headers['x-content-type-options']).toBe('nosniff');
+
+    const api = await httpCall(`http://127.0.0.1:${port}/api/tool`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-AC-Token': panel.token },
+      body: JSON.stringify({ name: 'app_get_state', arguments: {} }),
+    });
+    expect(api.status).toBe(200);
+    expect(api.headers['x-content-type-options']).toBe('nosniff');
+  });
+
   it('enforces token, Origin, app_* allowlist, route, and method checks on POST /api/tool', async () => {
     const invoked: Array<{ name: string; args: Record<string, unknown> }> = [];
     const panel = createPanel({
