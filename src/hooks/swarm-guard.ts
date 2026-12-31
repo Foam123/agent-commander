@@ -183,7 +183,7 @@ export function evaluateSwarmGuard(
 
 function normalizeForComparison(filePath: string): string {
   try {
-    const real = realpathSync(filePath);
+    const real = realpathSync.native(filePath);
     return process.platform === 'win32' ? real.toLowerCase() : real;
   } catch {
     const resolved = path.resolve(filePath);

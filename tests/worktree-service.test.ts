@@ -37,6 +37,7 @@ async function initRepo(): Promise<string> {
   await git(['init'], dir);
   await git(['config', 'user.name', 'Tester'], dir);
   await git(['config', 'user.email', 'tester@example.com'], dir);
+  await git(['config', 'core.autocrlf', 'false'], dir);
   await writeFile(path.join(dir, 'shared.txt'), 'line1\nline2\nline3\n', 'utf8');
   await writeFile(path.join(dir, 'base.txt'), 'base\n', 'utf8');
   await git(['add', '.'], dir);

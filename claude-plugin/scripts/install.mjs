@@ -269,7 +269,7 @@ function resolveRealPathForCompare(targetPath) {
   }
   let realBase = current;
   try {
-    realBase = realpathSync(current);
+    realBase = realpathSync.native(current);
   } catch {
     realBase = current;
   }

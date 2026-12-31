@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,7 +29,12 @@ function readmeText(overrides: Record<number, string> = {}): string {
 }
 
 function normalizeForTest(target: string): string {
-  const resolved = path.resolve(target);
+  let resolved = path.resolve(target);
+  try {
+    resolved = realpathSync.native(resolved);
+  } catch {
+    // Missing paths cannot be canonicalized; compare their absolute form.
+  }
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 

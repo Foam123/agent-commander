@@ -70,24 +70,24 @@ function stripJsMarkers(value: unknown): unknown {
   return value;
 }
 
+function getCommandBaseName(command: string): string {
+  return (command.trim().split(/[\\/]+/).pop() ?? '')
+    .replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
+    .toLowerCase();
+}
+
 export function isDshAcpCommand(config: AgentConfig): boolean {
   if (config.protocol !== 'acp') return false;
   if (config.args.some((arg) => arg === '--patch' || arg.startsWith('--patch='))) {
     return false;
   }
-  const baseName = path
-    .basename(config.command.trim())
-    .replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
-    .toLowerCase();
+  const baseName = getCommandBaseName(config.command);
   return config.id === 'dsh' || baseName === 'dsh';
 }
 
 export function isDshAgentConfig(config: AgentConfig): boolean {
   if (config.protocol !== 'acp') return false;
-  const baseName = path
-    .basename(config.command.trim())
-    .replace(/\.(?:exe|cmd|bat|ps1)$/i, '')
-    .toLowerCase();
+  const baseName = getCommandBaseName(config.command);
   return config.id === 'dsh' || baseName === 'dsh';
 }
 

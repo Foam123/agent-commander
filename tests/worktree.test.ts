@@ -41,6 +41,7 @@ async function initRepoWithCommit(): Promise<{ repoDir: string; worktreeBase: st
   await git(['init'], repoDir);
   await git(['config', 'user.name', 'Tester'], repoDir);
   await git(['config', 'user.email', 'tester@example.com'], repoDir);
+  await git(['config', 'core.autocrlf', 'false'], repoDir);
   await writeFile(path.join(repoDir, 'README.md'), 'hello\nline2\nline3\n', 'utf8');
   await git(['add', '.'], repoDir);
   await git(['commit', '-m', 'init'], repoDir);

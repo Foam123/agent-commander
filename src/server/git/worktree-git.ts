@@ -162,7 +162,7 @@ export function resolveRealOrNearest(targetPath: string): string {
 
   let realBase: string;
   try {
-    realBase = realpathSync(cursor);
+    realBase = realpathSync.native(cursor);
   } catch {
     realBase = cursor;
   }

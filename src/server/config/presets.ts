@@ -1519,8 +1519,20 @@ export function prepareSpawnInvocation(
   };
 }
 
+const JS_SCRIPT_FILE_PATTERN = /\.(?:mjs|cjs|js)$/i;
+
 async function isFileExecutable(filePath: string): Promise<boolean> {
+  if (!defaultIsRegularFile(filePath)) {
+    return false;
+  }
   try {
+    if (JS_SCRIPT_FILE_PATTERN.test(filePath)) {
+      await access(
+        filePath,
+        process.platform === 'win32' ? fsConstants.F_OK : fsConstants.R_OK,
+      );
+      return true;
+    }
     await access(filePath, process.platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {

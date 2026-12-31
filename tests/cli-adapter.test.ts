@@ -1256,7 +1256,7 @@ console.log(JSON.stringify({
       setEnv('PATHEXT', '.CMD;.EXE;.BAT;.COM');
     } else {
       const shPath = path.join(binDir, 'agent');
-      await writeFile(shPath, `#!/usr/bin/env node\nimport './mock-cursor-alias.mjs';\n`, 'utf8');
+      await writeFile(shPath, `#!${process.execPath}\nimport './mock-cursor-alias.mjs';\n`, 'utf8');
       await chmod(shPath, 0o755);
     }
 
