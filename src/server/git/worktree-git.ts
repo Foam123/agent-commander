@@ -138,7 +138,7 @@ export async function runGitWithStdin(
 }
 
 export function normalizePathForCompare(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
+  const resolved = resolveRealOrNearest(targetPath);
   const trimmed =
     resolved.length > path.parse(resolved).root.length
       ? resolved.replace(/[\\/]+$/, '')

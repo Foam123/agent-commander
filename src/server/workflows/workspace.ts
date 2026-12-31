@@ -10,6 +10,7 @@ import {
   inspectWorktreeDiff,
   removeWorktree,
 } from '../git/worktree.js';
+import { normalizePathForCompare } from '../git/worktree-git.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -212,13 +213,7 @@ async function runGitWithStdin(
 }
 
 function computeRepoHash(repoRoot: string): string {
-  const normalizedRoot = process.platform === 'win32' ? repoRoot.toLowerCase() : repoRoot;
-  return createHash('sha256').update(normalizedRoot).digest('hex').slice(0, 12);
-}
-
-function normalizePathForCompare(target: string): string {
-  const resolved = path.resolve(target);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return createHash('sha256').update(normalizePathForCompare(repoRoot)).digest('hex').slice(0, 12);
 }
 
 function unquoteGitPath(rawPath: string): string {

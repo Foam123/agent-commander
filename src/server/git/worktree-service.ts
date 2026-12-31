@@ -601,10 +601,20 @@ export class WorktreeService {
           continue;
         }
         if (!isPathInsideRoot(entry.worktreePath, this.host.worktreeBaseDir)) continue;
+        const relFromBase = path.relative(
+          resolveRealOrNearest(this.host.worktreeBaseDir),
+          resolveRealOrNearest(entry.worktreePath),
+        );
+        const rebasedWorktreePath =
+          relFromBase &&
+          !relFromBase.startsWith('..') &&
+          !path.isAbsolute(relFromBase)
+            ? path.resolve(this.host.worktreeBaseDir, relFromBase)
+            : entry.worktreePath;
         const normPath = normalizePathForCompare(entry.worktreePath);
         if (!byPath.has(normPath)) {
           orphanMap.set(normPath, {
-            worktreePath: entry.worktreePath,
+            worktreePath: rebasedWorktreePath,
             repoRoot,
             branch: entry.branch,
           });
