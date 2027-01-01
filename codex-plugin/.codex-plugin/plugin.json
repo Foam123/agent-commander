@@ -1,6 +1,6 @@
 {
   "name": "agent-commander",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "Orchestrate external coding agents (DSH, Qoder Desktop/CLI, Claude Code, Codex, OpenCode, Gemini CLI, CodeBuddy, Qwen Code, Kimi CLI, Cursor Agent, GitHub Copilot CLI) from OpenAI Codex with tiered permissions, Git worktree isolation, multi-node workflows, and a Localhost Web Control Panel.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json"
