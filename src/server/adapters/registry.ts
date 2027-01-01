@@ -1,5 +1,6 @@
 import type { AgentConfig, AgentRuntimeInfo } from '../../shared/types.js';
 import type { HostPlatform } from '../config/host-platform.js';
+import { applyModelGovernance } from '../config/model-governance.js';
 import type { ConfigStore } from '../config/store.js';
 import { AcpAdapter, isTransientProbeTimeoutError } from './acp-adapter.js';
 import { CliAdapter } from './cli-adapter.js';
@@ -21,6 +22,7 @@ export interface ListRuntimeInfoOptions {
   agentIds?: string[];
   backgroundProbe?: boolean;
   waitForProbeMs?: number;
+  includeHiddenModels?: boolean;
 }
 
 export const PROBE_CACHE_HEALTHY_TTL_MS = 300_000;
@@ -57,10 +59,12 @@ function adapterConfigsMatch(a: AgentConfig, b: AgentConfig): boolean {
   delete aComparable.defaultReasoningEffort;
   delete aComparable.verificationTier;
   delete aComparable.capabilities;
+  delete aComparable.modelGovernance;
   delete bComparable.defaultModel;
   delete bComparable.defaultReasoningEffort;
   delete bComparable.verificationTier;
   delete bComparable.capabilities;
+  delete bComparable.modelGovernance;
   return JSON.stringify(aComparable) === JSON.stringify(bComparable);
 }
 
@@ -204,6 +208,7 @@ export class AdapterRegistry {
     const settings = this.configStore.getSettings();
     const forceProbe = Boolean(options?.forceProbe);
     const deferProbes = Boolean(options?.backgroundProbe) && !forceProbe;
+    const includeHiddenModels = options?.includeHiddenModels === true;
     const targetIds =
       options?.agentIds && options.agentIds.length > 0 ? new Set(options.agentIds) : undefined;
     const now = Date.now();
@@ -214,7 +219,7 @@ export class AdapterRegistry {
         const prev = this.lastProbes.get(cfg.id);
         plans.push({
           kind: 'info',
-          info: this.buildRuntimeInfo(cfg, prev, false, true),
+          info: this.buildRuntimeInfo(cfg, prev, false, true, undefined, includeHiddenModels),
         });
         continue;
       }
@@ -245,7 +250,7 @@ export class AdapterRegistry {
         this.lastProbes.set(cfg.id, cached);
         plans.push({
           kind: 'info',
-          info: this.buildRuntimeInfo(cfg, cached, false, false),
+          info: this.buildRuntimeInfo(cfg, cached, false, false, undefined, includeHiddenModels),
         });
         continue;
       }
@@ -273,6 +278,7 @@ export class AdapterRegistry {
             true,
             false,
             adapter.getKnownInstallInfo?.(),
+            includeHiddenModels,
           ),
         });
         continue;
@@ -349,7 +355,16 @@ export class AdapterRegistry {
           const raceResult = raced[probeIndex];
           probeIndex += 1;
           if (raceResult?.kind === 'settled') {
-            results.push(this.buildRuntimeInfo(plan.cfg, raceResult.probe, false, false));
+            results.push(
+              this.buildRuntimeInfo(
+                plan.cfg,
+                raceResult.probe,
+                false,
+                false,
+                undefined,
+                includeHiddenModels,
+              ),
+            );
             continue;
           }
           const placeholder =
@@ -361,6 +376,7 @@ export class AdapterRegistry {
               true,
               false,
               plan.adapter.getKnownInstallInfo?.(),
+              includeHiddenModels,
             ),
           );
         }
@@ -377,7 +393,9 @@ export class AdapterRegistry {
         results.push(plan.info);
       } else {
         const probe = await plan.promise;
-        results.push(this.buildRuntimeInfo(plan.cfg, probe, false, false));
+        results.push(
+          this.buildRuntimeInfo(plan.cfg, probe, false, false, undefined, includeHiddenModels),
+        );
       }
     }
     return results;
@@ -440,7 +458,12 @@ export class AdapterRegistry {
     probing: boolean,
     disconnected: boolean,
     knownInstallInfo?: { installed: boolean; resolvedExecutable?: string },
+    includeHiddenModels = false,
   ): AgentRuntimeInfo {
+    const policy = this.configStore.getEffectiveModelGovernance?.(cfg.id) ?? {};
+    const governed = applyModelGovernance(cfg.id, probe?.models ?? [], policy, {
+      includeHidden: includeHiddenModels,
+    });
     return {
       id: cfg.id,
       name: cfg.name,
@@ -455,7 +478,7 @@ export class AdapterRegistry {
       resolvedExecutable:
         probe?.resolvedExecutable ?? knownInstallInfo?.resolvedExecutable,
       connected: disconnected ? false : probe?.connected ?? false,
-      models: probe?.models ?? [],
+      models: governed.models,
       currentModel: probe?.currentModel,
       reasoningOptions: probe?.reasoningOptions ?? [],
       currentReasoningEffort: probe?.currentReasoningEffort,
@@ -470,6 +493,12 @@ export class AdapterRegistry {
         ? { verificationTier: cfg.verificationTier }
         : {}),
       ...(cfg.capabilities?.length ? { capabilities: [...cfg.capabilities] } : {}),
+      ...(governed.hiddenCount > 0
+        ? { hiddenModelCount: governed.hiddenCount }
+        : {}),
+      ...(governed.blockedCount > 0
+        ? { blockedModelCount: governed.blockedCount }
+        : {}),
     };
   }
 

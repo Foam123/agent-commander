@@ -25,6 +25,7 @@ import {
   supportsAntigravityHostSubagent,
   type HostPlatform,
 } from '../config/host-platform.js';
+import { normalizeModelGovernancePolicy } from '../config/model-governance.js';
 import type { ConfigStore } from '../config/store.js';
 import type { DashboardStateOrUnchangedOptions, TaskManager } from '../tasks/manager.js';
 import { isAutoInlineImageArtifact } from '../tasks/artifacts.js';
@@ -827,6 +828,7 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
       const runtimeAgents = await registry.listRuntimeInfo({
         cwd: args.cwd,
         forceProbe: args.forceProbe,
+        includeHiddenModels: args.includeHiddenModels,
         ...(args.forceProbe ? {} : { waitForProbeMs: DEFAULT_LIST_AGENTS_PROBE_WAIT_MS }),
       });
       const allAgents = runtimeAgents.map((agent) => {
@@ -908,6 +910,10 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
             isTransientProbeTimeoutError(a.probeError);
           const warmingUpDispatchable = a.installed && a.enabled && Boolean(a.probing);
           return `- ${a.id} (${a.protocol}): installed=${a.installed} enabled=${a.enabled} models=${a.models.length}${
+            a.hiddenModelCount && a.hiddenModelCount > 0 ? ` hidden=${a.hiddenModelCount}` : ''
+          }${
+            a.blockedModelCount && a.blockedModelCount > 0 ? ` blocked=${a.blockedModelCount}` : ''
+          }${
             a.probing ? ' probing=true' : ''
           }${
             transientTimeoutDispatchable || warmingUpDispatchable ? ' dispatchable=true' : ''
@@ -1652,11 +1658,16 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         typeof args.defaultReasoningEffort === 'string' && args.defaultReasoningEffort.trim()
           ? args.defaultReasoningEffort.trim()
           : undefined;
+      const normalizedModelGovernance =
+        args.modelGovernance === null || args.modelGovernance === undefined
+          ? undefined
+          : normalizeModelGovernancePolicy(args.modelGovernance);
       const {
         usageRange: _usageRange,
         includeUsage: _includeUsage,
         defaultModel: _defaultModel,
         defaultReasoningEffort: _defaultReasoningEffort,
+        modelGovernance: _modelGovernance,
         ...agentInput
       } = args;
       await configStore.saveAgent({
@@ -1664,6 +1675,9 @@ export function createCommanderMcpServer(deps: CommanderServerDeps): McpServer {
         ...(normalizedDefaultModel !== undefined ? { defaultModel: normalizedDefaultModel } : {}),
         ...(normalizedDefaultReasoning !== undefined
           ? { defaultReasoningEffort: normalizedDefaultReasoning }
+          : {}),
+        ...(normalizedModelGovernance !== undefined
+          ? { modelGovernance: normalizedModelGovernance }
           : {}),
       });
       await registry.syncFromConfig();

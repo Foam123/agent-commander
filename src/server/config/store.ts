@@ -11,6 +11,8 @@ import type {
   CliPermissionTier,
   CommanderSettings,
   FallbackTarget,
+  ModelGovernanceConfig,
+  ModelGovernancePolicy,
   PermissionTier,
   SchedulingSettings,
   ToolProfile,
@@ -18,6 +20,15 @@ import type {
 } from '../../shared/types.js';
 import { atomicWriteJson, cleanupOrphanTmpFiles } from '../storage/atomic-fs.js';
 import { detectHostPlatform } from './host-platform.js';
+import {
+  getExternalModelGovernanceStamp,
+  loadExternalModelGovernance,
+  ModelGovernanceConfigSchema,
+  ModelGovernancePolicySchema,
+  normalizeModelGovernanceConfig,
+  normalizeModelGovernancePolicy,
+  resolveEffectiveAgentGovernance,
+} from './model-governance.js';
 import { BUILTIN_AGENT_PRESETS } from './presets.js';
 
 export { atomicWriteJson };
@@ -67,6 +78,7 @@ export const AgentConfigSchema = z.object({
   defaultReasoningEffort: z.string().optional(),
   verificationTier: PresetVerificationTierSchema.optional(),
   capabilities: z.array(AgentCapabilitySchema).optional(),
+  modelGovernance: ModelGovernancePolicySchema.optional(),
 });
 
 const nonNegativeFiniteNumber = z.number().finite().min(0);
@@ -156,6 +168,7 @@ const CommanderSettingsSchema = z.object({
   quotas: z.record(z.string(), AgentQuotaConfigSchema).optional(),
   scheduling: SchedulingSettingsSchema.optional(),
   worktreeDefaults: WorktreeDefaultsConfigSchema.optional(),
+  modelGovernance: ModelGovernanceConfigSchema.optional(),
 });
 
 export interface ResolveDefaultDataDirOptions {
@@ -327,6 +340,7 @@ export function cloneAgentConfig(agent: AgentConfig): AgentConfig {
     ...agent,
     ...(agent.fallbackCommands ? { fallbackCommands: [...agent.fallbackCommands] } : {}),
     ...(agent.capabilities ? { capabilities: [...new Set(agent.capabilities)] } : {}),
+    ...(agent.modelGovernance ? { modelGovernance: structuredClone(agent.modelGovernance) } : {}),
     args: [...agent.args],
     ...(agent.env ? { env: { ...agent.env } } : {}),
     ...(agent.cliOptions
@@ -417,6 +431,19 @@ function normalizeAgentModelFields(agent: AgentConfig): void {
   else delete agent.defaultReasoningEffort;
 }
 
+function normalizeAgentModelGovernanceField(agent: AgentConfig): void {
+  if (!agent.modelGovernance) {
+    delete agent.modelGovernance;
+    return;
+  }
+  const normalized = normalizeModelGovernancePolicy(agent.modelGovernance);
+  if (normalized) {
+    agent.modelGovernance = normalized;
+  } else {
+    delete agent.modelGovernance;
+  }
+}
+
 function reconcileDefaultModelFields(settings: CommanderSettings): void {
   for (const agent of settings.agents) {
     normalizeAgentModelFields(agent);
@@ -505,6 +532,7 @@ export interface SettingsUpdatePatch {
   toolProfile?: ToolProfile;
   scheduling?: SchedulingSettingsPatch;
   worktreeDefaults?: WorktreeDefaultsConfig | null;
+  modelGovernance?: ModelGovernanceConfig | null;
 }
 
 function cloneFallbackTarget(target: FallbackTarget): FallbackTarget {
@@ -611,15 +639,23 @@ export class ConfigStore {
       const parsedJson = JSON.parse(raw) as unknown;
       const validated = CommanderSettingsSchema.parse(parsedJson);
       const mergedAgents = mergeAgentsWithBuiltins(validated.agents);
+      for (const agent of mergedAgents) {
+        normalizeAgentModelGovernanceField(agent);
+      }
       const defaultAgentExists = mergedAgents.some((a) => a.id === validated.defaultAgentId);
       const quotas = validated.quotas;
       const scheduling = validated.scheduling;
       const worktreeDefaults = validated.worktreeDefaults;
+      const modelGovernance = validated.modelGovernance
+        ? normalizeModelGovernanceConfig(validated.modelGovernance)
+        : undefined;
+      const { modelGovernance: _rawModelGovernance, ...validatedRest } = validated;
       this.settings = {
-        ...validated,
+        ...validatedRest,
         ...(quotas ? { quotas } : {}),
         ...(scheduling ? { scheduling } : {}),
         ...(worktreeDefaults ? { worktreeDefaults } : {}),
+        ...(modelGovernance ? { modelGovernance } : {}),
         defaultAgentId: defaultAgentExists ? validated.defaultAgentId : 'dsh',
         agents: mergedAgents,
       };
@@ -651,6 +687,23 @@ export class ConfigStore {
     return found ? structuredClone(found) : undefined;
   }
 
+  getExternalModelGovernance(): ModelGovernanceConfig | undefined {
+    return loadExternalModelGovernance(this.dataDir);
+  }
+
+  getExternalModelGovernanceStamp(): string {
+    return getExternalModelGovernanceStamp(this.dataDir);
+  }
+
+  getEffectiveModelGovernance(agentId: string): ModelGovernancePolicy {
+    const agentConfig = this.settings.agents.find((agent) => agent.id === agentId)?.modelGovernance;
+    return resolveEffectiveAgentGovernance(agentId, {
+      settingsGlobal: this.settings.modelGovernance,
+      agentConfig,
+      external: this.getExternalModelGovernance(),
+    });
+  }
+
   async updateSettings(patch: SettingsUpdatePatch): Promise<CommanderSettings> {
     const scheduling =
       patch.scheduling !== undefined
@@ -669,7 +722,11 @@ export class ConfigStore {
         `defaultTaskTimeoutMs (${scheduling.defaultTaskTimeoutMs}ms) cannot exceed maxTaskTimeoutMs (${scheduling.maxTaskTimeoutMs}ms).`,
       );
     }
-    const nextAgents = this.settings.agents.map((agent) => cloneAgentConfig(agent));
+    const nextAgents = this.settings.agents.map((agent) => {
+      const cloned = cloneAgentConfig(agent);
+      normalizeAgentModelGovernanceField(cloned);
+      return cloned;
+    });
     const previousDefaultAgentId = this.settings.defaultAgentId;
     const nextDefaultAgentId = patch.defaultAgentId ?? previousDefaultAgentId;
     const next: CommanderSettings = {
@@ -754,6 +811,18 @@ export class ConfigStore {
       next.worktreeDefaults = mergedDefaults;
     }
 
+    if (patch.modelGovernance === null) {
+      delete next.modelGovernance;
+    } else if (patch.modelGovernance !== undefined) {
+      const parsedModelGovernance = ModelGovernanceConfigSchema.parse(patch.modelGovernance);
+      const normalizedModelGovernance = normalizeModelGovernanceConfig(parsedModelGovernance);
+      if (normalizedModelGovernance) {
+        next.modelGovernance = normalizedModelGovernance;
+      } else {
+        delete next.modelGovernance;
+      }
+    }
+
     this.settings = next;
     this.revision += 1;
     await this.save();
@@ -776,6 +845,7 @@ export class ConfigStore {
         : {}),
     };
     normalizeAgentModelFields(normalized);
+    normalizeAgentModelGovernanceField(normalized);
 
     const existingIdx = this.settings.agents.findIndex((a) => a.id === normalized.id);
     const agents = [...this.settings.agents];

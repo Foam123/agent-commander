@@ -1948,6 +1948,18 @@ body {
   font-weight: 400;
 }
 
+.ac-collapsed-group.ac-model-governance {
+  padding: 0;
+}
+
+.ac-model-governance-tip {
+  margin-top: 6px;
+}
+
+.ac-model-governance [data-form-container] {
+  margin-top: 8px;
+}
+
 .ac-empty--compact {
   padding: 12px;
   font-size: 12px;

@@ -10,6 +10,40 @@ export const DirtyWorkspacePolicySchema = z.enum(['ask', 'snapshot-dirty', 'head
 export const WorktreeMergeStrategySchema = z.enum(['apply', 'merge_commit', 'squash', 'keep_branch']);
 export const WorktreeSyncModeSchema = z.enum(['rebase', 'merge']);
 
+export const ModelGovernancePolicyInputSchema = z.object({
+  hiddenModels: z
+    .array(z.string())
+    .optional()
+    .describe('Model patterns hidden from default model lists while still executable when requested explicitly.'),
+  blockedModels: z
+    .array(z.string())
+    .optional()
+    .describe('Model patterns hidden from default lists and rejected at execution time.'),
+  pinnedModels: z
+    .array(z.string())
+    .optional()
+    .describe('Model patterns pinned to the top of model lists in priority order.'),
+  priority: z
+    .array(z.string())
+    .optional()
+    .describe('Read-only input alias for pinnedModels when pinnedModels is omitted.'),
+  modelTiers: z
+    .record(z.string(), z.string())
+    .optional()
+    .describe('Map of model patterns to short tier tags (e.g. fast, balanced, premium).'),
+  modelNotes: z
+    .record(z.string(), z.string())
+    .optional()
+    .describe('Map of model patterns to short local notes appended to model descriptions.'),
+});
+
+export const ModelGovernanceConfigInputSchema = ModelGovernancePolicyInputSchema.extend({
+  agents: z
+    .record(z.string(), ModelGovernancePolicyInputSchema)
+    .optional()
+    .describe('Optional per-agent governance overrides keyed by agent ID.'),
+});
+
 export const WorktreeDispatchOptionsSchema = z.object({
   baseRef: z.string().min(1).optional().describe('Optional base Git ref (branch, tag, or commit) to branch the worktree from.'),
   branchName: z.string().min(1).optional().describe('Optional custom Git branch name for the worktree.'),
@@ -50,6 +84,10 @@ export const ListAgentsInputSchema = z.object({
     .string()
     .optional()
     .describe('Optional agent ID filter for usage statistics when includeUsage=true.'),
+  includeHiddenModels: z
+    .boolean()
+    .optional()
+    .describe('Include models hidden or blocked by local model governance in returned agent model lists (flagged hidden/blocked).'),
 });
 
 export const DispatchTaskInputSchema = z.object({
@@ -266,6 +304,7 @@ export const AppUpdateSettingsInputSchema = z.object({
   defaultWaitMs: z.number().int().min(0).max(150000).optional(),
   toolProfile: ToolProfileInputSchema.optional(),
   worktreeDefaults: WorktreeDefaultsInputSchema.nullable().optional(),
+  modelGovernance: ModelGovernanceConfigInputSchema.nullable().optional(),
   usageRange: UsageTimeRangeSchema.optional(),
   includeUsage: z.boolean().optional(),
 });
@@ -284,6 +323,7 @@ export const AppSaveAgentInputSchema = z.object({
   enabled: z.boolean().default(true),
   defaultModel: z.string().nullable().optional(),
   defaultReasoningEffort: z.string().nullable().optional(),
+  modelGovernance: ModelGovernancePolicyInputSchema.nullable().optional(),
   cliOptions: z
     .object({
       promptVia: z.enum(['arg', 'stdin']),

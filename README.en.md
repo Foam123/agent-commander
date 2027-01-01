@@ -117,6 +117,30 @@ Community presets not individually verified on real local runtimes; specific CLI
 
 You can also register and edit custom ACP / CLI agents in the control panel.
 
+## Local Model Governance
+
+Local model governance curates local model lists and blocks specific models without editing agent definitions or clearing the probe cache:
+
+- **Configuration sources**: global `settings.modelGovernance` and per-agent `agent.modelGovernance` in `config.json`, plus an optional read-only `<dataDir>/model-governance.json` (`<dataDir>` is the Agent Commander data directory, e.g. `~/.gemini/antigravity/plugin_data/agent-commander/`). The external file is loaded and merged read-only with **zero network requests and zero disk writes**, making it safe for external scripts; rules take effect immediately **without clearing `probe-cache.json`** (the probe cache keeps raw model lists and governance is applied at read time).
+- **Rule fields**: `hiddenModels` (hidden from default lists but still runnable when explicitly requested), `blockedModels` (hidden and rejected with `model-blocked`), `pinnedModels` (pinned to the top in order), `modelTiers` (`model=tier`, e.g. `claude-opus-4-6=high`), and `modelNotes` (`model=note`, e.g. `claude-opus-4-6=AA:44 性价比主力`), with `*` / `?` wildcards and per-agent `agents` rules keyed by agent ID.
+- **Control Panel UI**: Configure global rules in the **Global Model Governance（全局模型治理）** card in the Agents tab (saving preserves existing `modelGovernance.agents` entries in `config.json`), and per-agent rules in the collapsible **Model Governance（模型治理）** section of each agent edit form. Model pickers show `★`, `[tier]`, and notes; agent cards show `已隐藏 N` / `已拉黑 M` badges.
+- **MCP access**: `list_agents({ includeHiddenModels: true })` returns hidden and blocked models with `hidden` / `blocked` flags; by default `list_agents` returns only visible models.
+
+Example `<dataDir>/model-governance.json`:
+
+```json
+{
+  "hiddenModels": ["*-paid", "claude-opus-4-6"],
+  "blockedModels": ["*-preview"],
+  "pinnedModels": ["claude-opus-4-6", "deepseek-reasoner"],
+  "modelTiers": { "claude-opus-4-6": "high", "deepseek-reasoner": "balanced" },
+  "modelNotes": { "claude-opus-4-6": "AA:44 性价比主力" },
+  "agents": {
+    "claude-acp": { "hiddenModels": ["claude-opus-4-6"] }
+  }
+}
+```
+
 ## Installation
 
 Choose a distribution from the [30-Second Version Selection Guide](#30-second-version-selection-guide) above, then follow the matching section below.

@@ -17,6 +17,7 @@ import { BUILTIN_AGENT_PRESETS } from '../src/server/config/presets.js';
 import type {
   AgentConfig,
   AgentQuotaConfig,
+  ModelOption,
   UsageLedgerEntry,
 } from '../src/shared/types.js';
 import {
@@ -3186,6 +3187,516 @@ describe('Powertools Companion Quota Protocol v1', () => {
       expect(pill.usedCredits).toBe(0);
       expect(pill.remainingFraction).toBe(1);
     }
+  });
+
+  it('applies model governance from config.json and model-governance.json in probe while keeping probe-cache raw and reflecting edits without re-probing', async () => {
+    const govRoot = path.join(tempDir, 'gov-probe');
+    const govDataDir = path.join(govRoot, 'mod-data');
+    const govCommanderDir = path.join(govRoot, 'commander-data');
+    await mkdir(govCommanderDir, { recursive: true });
+
+    const writeConfig = async (overrides?: Record<string, unknown>) => {
+      await writeFile(
+        path.join(govCommanderDir, 'config.json'),
+        JSON.stringify({
+          defaultAgentId: 'dsh',
+          agents: [makeAgent('dsh', 'DeepSeek Harness (DSH)'), makeAgent('claude-acp', 'Claude Code (ACP)')],
+          modelGovernance: {
+            hiddenModels: ['global-hidden'],
+            pinnedModels: ['global-pin'],
+            modelTiers: { 'gpt-5': 'premium' },
+            modelNotes: { 'gpt-5': 'config note' },
+            agents: {
+              dsh: {
+                hiddenModels: ['config-hidden'],
+                modelTiers: { 'dsh-model': 'fast' },
+                modelNotes: { 'dsh-model': 'config local note' },
+              },
+            },
+          },
+          ...overrides,
+        }),
+        'utf8',
+      );
+    };
+    const writeExternalGovernance = async (payload: Record<string, unknown>) => {
+      await writeFile(
+        path.join(govCommanderDir, 'model-governance.json'),
+        JSON.stringify(payload),
+        'utf8',
+      );
+    };
+    await writeConfig();
+    await writeExternalGovernance({
+      priority: ['ext-pin'],
+      hiddenModels: ['ext-hidden'],
+      modelTiers: { 'claude-sonnet': 'balanced' },
+      modelNotes: { 'claude-sonnet': 'external note' },
+      agents: {
+        dsh: {
+          pinnedModels: ['dsh-model'],
+          blockedModels: ['ext-blocked'],
+          hiddenModels: ['ext-agent-hidden'],
+          modelTiers: { 'dsh-model': 'external-tier' },
+          modelNotes: { 'dsh-model': 'external note' },
+        },
+      },
+    });
+
+    const dshModels: ModelOption[] = [
+      { value: 'unpinned-safe', name: 'Unpinned Safe', provider: 'p', description: 'Safe base' },
+      { value: 'dsh-model', name: 'DSH Model', provider: 'p', description: 'DSH base' },
+      { value: 'config-hidden', name: 'Config Hidden' },
+      { value: 'global-hidden', name: 'Global Hidden' },
+      { value: 'ext-hidden', name: 'External Hidden' },
+      { value: 'ext-agent-hidden', name: 'External Agent Hidden' },
+      { value: 'ext-blocked', name: 'External Blocked' },
+      { value: 'global-pin', name: 'Global Pin', provider: 'p', description: 'Pin base' },
+      { value: 'ext-pin', name: 'Ext Pin', provider: 'p', description: 'Ext pin base' },
+      { value: 'gpt-5', name: 'GPT-5', provider: 'openai', description: 'GPT base' },
+    ];
+    const claudeModels: ModelOption[] = [
+      { value: 'claude-sonnet', name: 'Sonnet', provider: 'anthropic', description: 'Claude base' },
+      { value: 'claude-other', name: 'Other', provider: 'anthropic', description: 'Other base' },
+    ];
+    let dshProbeCount = 0;
+    let claudeProbeCount = 0;
+    const deps = {
+      dataDir: govDataDir,
+      agentCommanderDataDir: govCommanderDir,
+      maxLiveProbes: 2,
+      detectCommandFn: async (cmd: string) => ({
+        installed: cmd === 'dsh' || cmd === 'claude-acp',
+        resolvedExecutable: `/usr/bin/${cmd}`,
+      }),
+      createAdapter: (cfg: AgentConfig) => {
+        if (cfg.id === 'dsh') {
+          return new MockAdapter(cfg, {
+            probe: async () => {
+              dshProbeCount += 1;
+              return {
+                installed: true,
+                connected: true,
+                models: dshModels,
+                currentModel: 'unpinned-safe',
+                reasoningOptions: [],
+                probedAt: Date.now(),
+              };
+            },
+          });
+        }
+        return new MockAdapter(cfg, {
+          probe: async () => {
+            claudeProbeCount += 1;
+            return {
+              installed: true,
+              connected: true,
+              models: claudeModels,
+              currentModel: 'claude-sonnet',
+              reasoningOptions: [],
+              probedAt: Date.now(),
+            };
+          },
+        });
+      },
+    };
+
+    const res1 = await runProbeAction({ action: 'probe' }, deps);
+    expect(res1.available).toBe(true);
+    expect(dshProbeCount).toBe(1);
+    expect(claudeProbeCount).toBe(1);
+
+    const slugs1 = (res1.models ?? []).map((m) => m.model);
+    expect(slugs1[0]).toBe('dsh/default');
+    const dshSlugs1 = slugs1.filter((slug) => slug.startsWith('dsh/'));
+    expect(dshSlugs1).toEqual([
+      'dsh/default',
+      'dsh/dsh-model',
+      'dsh/global-pin',
+      'dsh/ext-pin',
+      'dsh/unpinned-safe',
+      'dsh/gpt-5',
+    ]);
+    const entry1 = (slug: string) => res1.models?.find((m) => m.model === slug);
+    expect(entry1('dsh/dsh-model')?.description).toBe(
+      '[fast] config local note | DSH base',
+    );
+    expect(entry1('dsh/gpt-5')?.description).toBe('[premium] config note | GPT base');
+    expect(entry1('claude-acp/claude-sonnet')?.description).toBe(
+      '[balanced] external note | Claude base',
+    );
+    expect(entry1('dsh/unpinned-safe')?.description).toBe('Safe base');
+    expect(entry1('dsh/ext-blocked')).toBeUndefined();
+
+    const rawCachePath = path.join(govDataDir, 'probe-cache.json');
+    const rawCacheAfterFirst = JSON.parse(await readFile(rawCachePath, 'utf8')) as Record<
+      string,
+      { models: ModelOption[] }
+    >;
+    expect(rawCacheAfterFirst.dsh?.models.map((m) => m.value)).toEqual(
+      dshModels.map((m) => m.value),
+    );
+    expect(rawCacheAfterFirst.dsh?.models).toHaveLength(dshModels.length);
+    expect(
+      rawCacheAfterFirst.dsh?.models.every(
+        (m) =>
+          m.hidden === undefined &&
+          m.blocked === undefined &&
+          m.tier === undefined &&
+          m.note === undefined,
+      ),
+    ).toBe(true);
+    expect(rawCacheAfterFirst.dsh?.models.find((m) => m.value === 'dsh-model')?.description).toBe(
+      'DSH base',
+    );
+
+    await writeExternalGovernance({
+      priority: ['global-pin'],
+      hiddenModels: ['dsh-model'],
+      agents: {
+        dsh: {
+          blockedModels: ['ext-pin'],
+          modelTiers: { 'gpt-5': 'ext-fast' },
+          modelNotes: { 'gpt-5': 'ext updated note' },
+        },
+      },
+    });
+    const res2 = await runProbeAction({ action: 'probe' }, deps);
+    expect(dshProbeCount).toBe(1);
+    expect(claudeProbeCount).toBe(1);
+    expect((res2.models ?? []).filter((m) => m.model.startsWith('dsh/')).map((m) => m.model)).toEqual([
+      'dsh/default',
+      'dsh/global-pin',
+      'dsh/unpinned-safe',
+      'dsh/ext-hidden',
+      'dsh/ext-agent-hidden',
+      'dsh/ext-blocked',
+      'dsh/gpt-5',
+    ]);
+    const entry2 = (slug: string) => res2.models?.find((m) => m.model === slug);
+    expect(entry2('dsh/gpt-5')?.description).toBe(
+      '[ext-fast] ext updated note | GPT base',
+    );
+    expect(entry2('claude-acp/claude-sonnet')?.description).toBe('Claude base');
+    expect(entry2('dsh/dsh-model')).toBeUndefined();
+    expect(entry2('dsh/ext-pin')).toBeUndefined();
+
+    await writeConfig({
+      modelGovernance: {
+        hiddenModels: ['gpt-5'],
+        agents: {
+          dsh: {
+            modelTiers: { 'unpinned-safe': 'config-only' },
+            modelNotes: { 'unpinned-safe': 'config note' },
+          },
+        },
+      },
+    });
+    const res3 = await runProbeAction({ action: 'probe' }, deps);
+    expect(dshProbeCount).toBe(1);
+    expect(claudeProbeCount).toBe(1);
+    const entry3 = (slug: string) => res3.models?.find((m) => m.model === slug);
+    expect(entry3('dsh/unpinned-safe')?.description).toBe(
+      '[config-only] config note | Safe base',
+    );
+    expect(entry3('dsh/config-hidden')).toBeDefined();
+    expect(entry3('dsh/gpt-5')).toBeUndefined();
+    expect(entry3('dsh/dsh-model')).toBeUndefined();
+
+    const rawCacheAfterEdits = JSON.parse(await readFile(rawCachePath, 'utf8')) as Record<
+      string,
+      { models: ModelOption[] }
+    >;
+    expect(rawCacheAfterEdits.dsh?.models.map((m) => m.value)).toEqual(
+      dshModels.map((m) => m.value),
+    );
+    expect(
+      rawCacheAfterEdits.dsh?.models.every(
+        (m) => m.hidden === undefined && m.blocked === undefined && m.tier === undefined,
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects blockedModels in runExecAction with model-blocked while allowing explicit hiddenModels', async () => {
+    const execRoot = path.join(tempDir, 'gov-exec');
+    const execCommander = path.join(execRoot, 'commander');
+    const execMod = path.join(execRoot, 'mod');
+    const execWorkspace = path.join(execRoot, 'workspace');
+    await mkdir(execCommander, { recursive: true });
+    await mkdir(execWorkspace, { recursive: true });
+    const dshAgent: AgentConfig = { ...makeAgent('dsh', 'DeepSeek Harness (DSH)'), defaultModel: 'ext-blocked' };
+    await writeFile(
+      path.join(execCommander, 'config.json'),
+      JSON.stringify({
+        defaultAgentId: 'dsh',
+        agents: [dshAgent],
+        modelGovernance: {
+          hiddenModels: ['hidden-model'],
+          blockedModels: ['blocked-model'],
+          agents: { dsh: { blockedModels: ['dsh-config-blocked'] } },
+        },
+      }),
+      'utf8',
+    );
+    await writeFile(
+      path.join(execCommander, 'model-governance.json'),
+      JSON.stringify({
+        agents: { dsh: { blockedModels: ['ext-blocked', 'Friendly Blocked Name'] } },
+      }),
+      'utf8',
+    );
+
+    const blockedEvents: NdjsonEvent[] = [];
+    let blockedAdapterCreated = 0;
+    let blockedDetectCalls = 0;
+    const blockedRes = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'try blocked',
+        cwd: execWorkspace,
+        model: 'dsh/blocked-model',
+      },
+      {
+        dataDir: execMod,
+        agentCommanderDataDir: execCommander,
+        detectCommandFn: async () => {
+          blockedDetectCalls += 1;
+          return { installed: true };
+        },
+        createAdapter: (cfg) => {
+          blockedAdapterCreated += 1;
+          return new MockAdapter(cfg);
+        },
+        emit: (ev) => blockedEvents.push(ev),
+      },
+    );
+    expect(blockedRes).toEqual({ ok: false, exitCode: 1 });
+    const blockedError = blockedEvents.find((ev) => ev.type === 'error') as
+      | Extract<NdjsonEvent, { type: 'error' }>
+      | undefined;
+    expect(blockedError?.code).toBe('model-blocked');
+    expect(blockedError?.message).toContain('blocked-model');
+    expect(blockedError?.message).toContain('dsh');
+    expect(blockedAdapterCreated).toBe(0);
+    expect(blockedDetectCalls).toBe(0);
+    expect(existsSync(execMod)).toBe(false);
+    expect(existsSync(path.join(execCommander, 'usage-ledger.jsonl'))).toBe(false);
+    expect(existsSync(path.join(execCommander, 'sessions.json'))).toBe(false);
+
+    // Default model explicitly configured and blocked is rejected when no model is requested.
+    const defaultBlockedEvents: NdjsonEvent[] = [];
+    let defaultBlockedAdapterCreated = 0;
+    const defaultBlockedRes = await runExecAction(
+      { action: 'run', prompt: 'try blocked default', cwd: execWorkspace },
+      {
+        dataDir: execMod,
+        agentCommanderDataDir: execCommander,
+        detectCommandFn: async () => ({ installed: true }),
+        createAdapter: (cfg) => {
+          defaultBlockedAdapterCreated += 1;
+          return new MockAdapter(cfg);
+        },
+        emit: (ev) => defaultBlockedEvents.push(ev),
+      },
+    );
+    expect(defaultBlockedRes).toEqual({ ok: false, exitCode: 1 });
+    const defaultBlockedError = defaultBlockedEvents.find((ev) => ev.type === 'error') as
+      | Extract<NdjsonEvent, { type: 'error' }>
+      | undefined;
+    expect(defaultBlockedError?.code).toBe('model-blocked');
+    expect(defaultBlockedError?.message).toContain('ext-blocked');
+    expect(defaultBlockedAdapterCreated).toBe(0);
+
+    // Blocked via probe-cache raw model display name lookup.
+    const cachedMod = path.join(execRoot, 'mod-cached');
+    await mkdir(cachedMod, { recursive: true });
+    await writeFile(
+      path.join(cachedMod, 'probe-cache.json'),
+      JSON.stringify({
+        dsh: {
+          agentId: 'dsh',
+          installed: true,
+          models: [{ value: 'raw-paid', name: 'Friendly Blocked Name' }],
+          reasoningOptions: [],
+          probedAt: Date.now(),
+        },
+      }),
+      'utf8',
+    );
+    const cachedEvents: NdjsonEvent[] = [];
+    let cachedAdapterCreated = 0;
+    const cachedRes = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'try blocked cached display name',
+        cwd: execWorkspace,
+        model: 'dsh/raw-paid',
+      },
+      {
+        dataDir: cachedMod,
+        agentCommanderDataDir: execCommander,
+        detectCommandFn: async () => ({ installed: true }),
+        createAdapter: (cfg) => {
+          cachedAdapterCreated += 1;
+          return new MockAdapter(cfg);
+        },
+        emit: (ev) => cachedEvents.push(ev),
+      },
+    );
+    expect(cachedRes).toEqual({ ok: false, exitCode: 1 });
+    const cachedError = cachedEvents.find((ev) => ev.type === 'error') as
+      | Extract<NdjsonEvent, { type: 'error' }>
+      | undefined;
+    expect(cachedError?.code).toBe('model-blocked');
+    expect(cachedError?.message).toContain('Friendly Blocked Name');
+    expect(cachedAdapterCreated).toBe(0);
+
+    // Hidden-only model explicitly requested executes normally.
+    const seenModels: Array<string | undefined> = [];
+    let hiddenAdapterCreated = 0;
+    const hiddenEvents: NdjsonEvent[] = [];
+    const hiddenRes = await runExecAction(
+      {
+        action: 'run',
+        prompt: 'run hidden model',
+        cwd: execWorkspace,
+        model: 'dsh/hidden-model',
+        ephemeral: true,
+      },
+      {
+        dataDir: execMod,
+        agentCommanderDataDir: execCommander,
+        detectCommandFn: async () => ({ installed: true }),
+        emit: (ev) => hiddenEvents.push(ev),
+        createAdapter: (cfg) => {
+          hiddenAdapterCreated += 1;
+          return new MockAdapter(cfg, {
+            runTurn: async (req, cb) => {
+              seenModels.push(req.model);
+              cb.onSessionCreated?.('raw-hidden-model');
+              return {
+                sessionId: 'raw-hidden-model',
+                stopReason: 'end_turn',
+                outputText: 'hidden model ok',
+              };
+            },
+          });
+        },
+      },
+    );
+    expect(hiddenRes).toEqual({ ok: true, exitCode: 0 });
+    expect(hiddenAdapterCreated).toBe(1);
+    expect(seenModels).toEqual(['hidden-model']);
+    expect(hiddenEvents.some((ev) => ev.type === 'error')).toBe(false);
+    expect(hiddenEvents.some((ev) => ev.type === 'done')).toBe(true);
+  });
+
+  it('keeps read-only governance loading free of network requests and disk writes', async () => {
+    const roRoot = path.join(tempDir, 'gov-readonly');
+    const roCommander = path.join(roRoot, 'commander');
+    const roMod = path.join(roRoot, 'mod');
+    const roOnlyGovernance = path.join(roRoot, 'only-governance');
+    const roWorkspace = path.join(roRoot, 'workspace');
+    await mkdir(roCommander, { recursive: true });
+    await mkdir(roMod, { recursive: true });
+    await mkdir(roOnlyGovernance, { recursive: true });
+    await mkdir(roWorkspace, { recursive: true });
+
+    const configJson = JSON.stringify({
+      defaultAgentId: 'dsh',
+      agents: [makeAgent('dsh', 'DeepSeek Harness (DSH)')],
+      modelGovernance: {
+        hiddenModels: ['hidden-model'],
+        pinnedModels: ['pinned-model'],
+        modelTiers: { 'pinned-model': 'fast' },
+        modelNotes: { 'pinned-model': 'readonly note' },
+      },
+    });
+    const externalJson = JSON.stringify({
+      blockedModels: ['external-blocked'],
+      agents: { dsh: { pinnedModels: ['external-pinned'] } },
+    });
+    const probeCacheJson = JSON.stringify({
+      dsh: {
+        agentId: 'dsh',
+        installed: true,
+        models: [
+          { value: 'hidden-model', name: 'Hidden' },
+          { value: 'external-blocked', name: 'External Blocked' },
+          { value: 'pinned-model', name: 'Pinned', description: 'Pinned base' },
+          { value: 'external-pinned', name: 'External Pinned', description: 'Ext base' },
+          { value: 'plain-model', name: 'Plain', description: 'Plain base' },
+        ],
+        reasoningOptions: [],
+        probedAt: 1000,
+      },
+    });
+    await writeFile(path.join(roCommander, 'config.json'), configJson, 'utf8');
+    await writeFile(path.join(roCommander, 'model-governance.json'), externalJson, 'utf8');
+    await writeFile(path.join(roMod, 'probe-cache.json'), probeCacheJson, 'utf8');
+
+    const onlyGovJson = JSON.stringify({ hiddenModels: ['fallback-hidden'] });
+    await writeFile(
+      path.join(roOnlyGovernance, 'model-governance.json'),
+      onlyGovJson,
+      'utf8',
+    );
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (() => {
+      throw new Error('network access is forbidden in read-only governance tests');
+    }) as typeof fetch;
+    try {
+      const catalog = loadReadOnlyAgentConfigs({ agentCommanderDataDir: roCommander });
+      expect(catalog.modelGovernance?.hiddenModels).toEqual(['hidden-model']);
+      expect(catalog.externalModelGovernance?.blockedModels).toEqual(['external-blocked']);
+
+      const res = await runProbeAction(
+        { action: 'probe' },
+        {
+          dataDir: roMod,
+          agentCommanderDataDir: roCommander,
+          now: () => 2000,
+          detectCommandFn: async (cmd: string) => ({ installed: cmd === 'dsh' }),
+          createAdapter: () => {
+            throw new Error('live adapter must not be created when probe cache is fresh');
+          },
+        },
+      );
+      expect(res.available).toBe(true);
+      const slugs = (res.models ?? []).map((m) => m.model);
+      expect(slugs).toEqual([
+        'dsh/default',
+        'dsh/external-pinned',
+        'dsh/pinned-model',
+        'dsh/plain-model',
+      ]);
+      expect(res.models?.find((m) => m.model === 'dsh/pinned-model')?.description).toBe(
+        '[fast] readonly note | Pinned base',
+      );
+
+      const onlyGovCatalog = loadReadOnlyAgentConfigs({
+        agentCommanderDataDir: roOnlyGovernance,
+      });
+      expect(onlyGovCatalog.externalModelGovernance).toEqual({
+        hiddenModels: ['fallback-hidden'],
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(await readdir(roCommander)).toEqual(['config.json', 'model-governance.json']);
+    expect(await readFile(path.join(roCommander, 'config.json'), 'utf8')).toBe(configJson);
+    expect(await readFile(path.join(roCommander, 'model-governance.json'), 'utf8')).toBe(
+      externalJson,
+    );
+    expect(await readdir(roMod)).toEqual(['probe-cache.json']);
+    expect(await readFile(path.join(roMod, 'probe-cache.json'), 'utf8')).toBe(probeCacheJson);
+    expect(await readdir(roOnlyGovernance)).toEqual(['model-governance.json']);
+    expect(await readFile(path.join(roOnlyGovernance, 'model-governance.json'), 'utf8')).toBe(
+      onlyGovJson,
+    );
+    expect(await readdir(roWorkspace)).toEqual([]);
   });
 
   it('runs the quota CLI via tsx adapter-entry with stdin JSON, exit 0, single-line JSON stdout, and zero extra logs', async () => {

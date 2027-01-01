@@ -117,6 +117,30 @@
 
 此外，可在控制面板中自由注册和编辑自定义 ACP / CLI 外部 Agent。
 
+## 本地模型治理（Local Model Governance）
+
+可在不修改 Agent 定义、也不清理探测缓存的前提下，对本机模型列表进行统一治理（隐藏、拉黑、置顶、分档与备注）：
+
+- **配置来源**：`config.json` 中的全局 `settings.modelGovernance` 与 Per-Agent `agent.modelGovernance`，以及可选的只读 `<dataDir>/model-governance.json`（`<dataDir>` 为 Agent Commander 数据目录，例如 `~/.gemini/antigravity/plugin_data/agent-commander/`）。外部 `model-governance.json` 会被只读加载并自动合并，**零网络请求、零磁盘写入**，适合外部脚本维护；规则立即生效，**无需清除 `probe-cache.json`**（探测缓存始终保留原始模型列表，读取时再应用治理）。
+- **规则字段**：`hiddenModels`（仅从默认列表隐藏，显式指定仍可运行）、`blockedModels`（从列表隐藏并拒绝调用，返回 `model-blocked`）、`pinnedModels`（按顺序置顶）、`modelTiers`（`模型=分档`，如 `claude-opus-4-6=high`）、`modelNotes`（`模型=备注`，如 `claude-opus-4-6=AA:44 性价比主力`），支持 `*` / `?` 通配符与 `agents` 按 Agent ID 的专属规则。
+- **控制面板 UI**：在「Agent 与模型」分页的 **全局模型治理** 卡片中配置全局规则（保存时保留 `config.json` 中已有的 `modelGovernance.agents`）；在每个 Agent 的编辑表单中展开 **模型治理（隐藏 / 拉黑 / 置顶 / 分档备注，可选）** 配置专属规则。模型下拉列表会显示 `★`、`[分档]` 与备注，Agent 卡片会显示 `已隐藏 N` / `已拉黑 M` 徽标。
+- **MCP 查询**：`list_agents({ includeHiddenModels: true })` 会返回被隐藏或拉黑的模型并带 `hidden` / `blocked` 标记；默认仍只返回可见模型。
+
+示例 `<dataDir>/model-governance.json`：
+
+```json
+{
+  "hiddenModels": ["*-paid", "claude-opus-4-6"],
+  "blockedModels": ["*-preview"],
+  "pinnedModels": ["claude-opus-4-6", "deepseek-reasoner"],
+  "modelTiers": { "claude-opus-4-6": "high", "deepseek-reasoner": "balanced" },
+  "modelNotes": { "claude-opus-4-6": "AA:44 性价比主力" },
+  "agents": {
+    "claude-acp": { "hiddenModels": ["claude-opus-4-6"] }
+  }
+}
+```
+
 ## 安装方法
 
 按上方[30 秒版本选择表](#30-秒版本选择表)选定分发形态后，按对应小节安装。

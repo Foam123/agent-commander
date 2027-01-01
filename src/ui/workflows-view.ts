@@ -10,6 +10,9 @@ import type {
   CostInfo,
   DashboardState,
   FallbackTarget,
+  ModelGovernanceConfig,
+  ModelGovernancePolicy,
+  ModelOption,
   PendingApproval,
   PermissionTier,
   SchedulingSnapshot,
@@ -1709,6 +1712,140 @@ export function renderHostReasoningSelectContent(
   };
 }
 
+const MODEL_OPTION_NOTE_MAX_LEN = 48;
+
+function clipModelOptionNote(note: string, maxLen = MODEL_OPTION_NOTE_MAX_LEN): string {
+  const clean = note.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  let cut = clean.slice(0, Math.max(0, maxLen - 1));
+  if (/[\ud800-\udbff]$/.test(cut)) cut = cut.slice(0, -1);
+  return `${cut.trimEnd()}…`;
+}
+
+function formatModelOptionLabel(model: ModelOption): string {
+  const pinned = model.pinned === true;
+  const rawTier = typeof model.tier === 'string' ? model.tier.trim() : '';
+  const rawNote = typeof model.note === 'string' ? model.note.trim() : '';
+  if (!pinned && !rawTier && !rawNote) return model.name;
+  const tierTag = rawTier
+    ? /^\[[^\]]+\]$/.test(rawTier)
+      ? rawTier
+      : `[${rawTier}]`
+    : '';
+  const parts: string[] = [];
+  if (pinned) parts.push('★');
+  if (tierTag) parts.push(tierTag);
+  parts.push(model.name);
+  let label = parts.join(' ');
+  if (rawNote) label += ` — ${clipModelOptionNote(rawNote)}`;
+  return label;
+}
+
+export function formatModelPatternListInput(list?: string[]): string {
+  if (!Array.isArray(list)) return '';
+  return list
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function parseModelPatternListInput(raw: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of String(raw ?? '').split(/[\r\n,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function formatModelKeyValueMapInput(map?: Record<string, string>): string {
+  if (!map || typeof map !== 'object') return '';
+  const lines: string[] = [];
+  for (const [rawKey, rawValue] of Object.entries(map)) {
+    if (typeof rawValue !== 'string') continue;
+    const key = rawKey.trim();
+    const value = rawValue.trim();
+    if (!key || !value) continue;
+    lines.push(`${key}=${value}`);
+  }
+  return lines.join('\n');
+}
+
+export function parseModelKeyValueMapInput(
+  raw: string,
+  fieldLabel: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const lines = String(raw ?? '').split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (!line) continue;
+    const separatorIndex = line.indexOf('=');
+    const lineNumber = index + 1;
+    if (separatorIndex === -1) {
+      throw new Error(
+        `${fieldLabel}第 ${lineNumber} 行格式无效，应为 "模型=值"（例如 claude-opus-4-6=high）`,
+      );
+    }
+    const key = line.slice(0, separatorIndex).trim();
+    const value = line.slice(separatorIndex + 1).trim();
+    if (!key) {
+      throw new Error(`${fieldLabel}第 ${lineNumber} 行缺少模型名，应为 "模型=值"`);
+    }
+    if (!value) {
+      throw new Error(`${fieldLabel}第 ${lineNumber} 行缺少值，应为 "模型=值"`);
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+function hasConfiguredModelGovernance(policy?: ModelGovernancePolicy): boolean {
+  if (!policy) return false;
+  return Boolean(
+    policy.hiddenModels?.length ||
+      policy.blockedModels?.length ||
+      policy.pinnedModels?.length ||
+      (policy.modelTiers && Object.keys(policy.modelTiers).length > 0) ||
+      (policy.modelNotes && Object.keys(policy.modelNotes).length > 0),
+  );
+}
+
+function renderModelGovernanceFieldsHtml(policy?: ModelGovernancePolicy): string {
+  const hiddenModels = formatModelPatternListInput(policy?.hiddenModels);
+  const blockedModels = formatModelPatternListInput(policy?.blockedModels);
+  const pinnedModels = formatModelPatternListInput(policy?.pinnedModels);
+  const modelTiers = formatModelKeyValueMapInput(policy?.modelTiers);
+  const modelNotes = formatModelKeyValueMapInput(policy?.modelNotes);
+  return `
+    <div class="ac-grid">
+      <div class="ac-field" style="grid-column: 1 / -1;">
+        <label class="ac-label">隐藏模型列表（每行或逗号分隔，支持通配符如 *-paid；仅从列表隐藏，显式指定仍可运行）</label>
+        <textarea class="ac-textarea" name="hiddenModels" rows="2" placeholder="例如 *-paid, claude-opus-4-6">${escapeHtml(hiddenModels)}</textarea>
+      </div>
+      <div class="ac-field" style="grid-column: 1 / -1;">
+        <label class="ac-label">拉黑模型列表（每行或逗号分隔；既从列表隐藏又拒绝调用）</label>
+        <textarea class="ac-textarea" name="blockedModels" rows="2" placeholder="例如 *-preview, claude-opus-4-6">${escapeHtml(blockedModels)}</textarea>
+      </div>
+      <div class="ac-field" style="grid-column: 1 / -1;">
+        <label class="ac-label">置顶排序（按优先顺序每行一个模型，其余保持原序）</label>
+        <textarea class="ac-textarea" name="pinnedModels" rows="2" placeholder="按优先顺序每行一个，例如 claude-opus-4-6">${escapeHtml(pinnedModels)}</textarea>
+      </div>
+      <div class="ac-field" style="grid-column: 1 / -1;">
+        <label class="ac-label">模型分档映射（每行 模型=分档，如 claude-opus-4-6=high）</label>
+        <textarea class="ac-textarea" name="modelTiers" rows="2" placeholder="例如 claude-opus-4-6=high">${escapeHtml(modelTiers)}</textarea>
+      </div>
+      <div class="ac-field" style="grid-column: 1 / -1;">
+        <label class="ac-label">模型备注映射（每行 模型=备注，如 claude-opus-4-6=AA:44 性价比主力）</label>
+        <textarea class="ac-textarea" name="modelNotes" rows="2" placeholder="例如 claude-opus-4-6=AA:44 性价比主力">${escapeHtml(modelNotes)}</textarea>
+      </div>
+    </div>
+  `;
+}
+
 export function renderAgentForm(options: {
   show: boolean;
   editing?: AgentConfig | undefined;
@@ -1720,6 +1857,7 @@ export function renderAgentForm(options: {
   const editing = options.editing;
   const busyAction = options.busyAction;
   const formError = options.formError;
+  const agentModelGovernanceOpen = hasConfiguredModelGovernance(editing?.modelGovernance);
   const isEdit = Boolean(editing);
   const formKeySuffix = escapeHtml(editing?.id ?? 'new');
   const protocol = editing?.protocol ?? 'acp';
@@ -1858,6 +1996,13 @@ export function renderAgentForm(options: {
             }).join('')}
           </div>
         </div>
+        <details class="ac-collapsed-group" data-preserve-open data-key="agent-model-governance"${agentModelGovernanceOpen ? ' open' : ''}>
+          <summary class="ac-collapsed-group-summary">
+            <span class="ac-collapsed-group-title">模型治理（隐藏 / 拉黑 / 置顶 / 分档备注，可选）</span>
+            <span class="ac-muted">${agentModelGovernanceOpen ? '已配置 · 点击展开编辑' : '仅对本 Agent 生效 · 点击展开'}</span>
+          </summary>
+          ${renderModelGovernanceFieldsHtml(editing?.modelGovernance)}
+        </details>
         <div class="ac-control-group">
           <button type="button" class="ac-btn ac-btn--primary" data-action="submit-agent-form" ${busyAction ? 'disabled' : ''}>保存并探测</button>
           ${busyAction ? '<span class="ac-muted ac-form-busy">保存中…</span>' : ''}
@@ -1868,7 +2013,7 @@ export function renderAgentForm(options: {
   `;
 }
 
-function renderGroupedModelOptions(
+export function renderGroupedModelOptions(
   models: AgentRuntimeInfo['models'],
   selectedModel?: string,
 ): string {
@@ -1885,7 +2030,7 @@ function renderGroupedModelOptions(
       const optionsHtml = items
         .map(
           (m) =>
-            `<option value="${escapeHtml(m.value)}" ${selectedModel === m.value ? 'selected' : ''}>${escapeHtml(m.name)}</option>`,
+            `<option value="${escapeHtml(m.value)}" ${selectedModel === m.value ? 'selected' : ''}>${escapeHtml(formatModelOptionLabel(m))}</option>`,
         )
         .join('');
       return provider
@@ -1959,8 +2104,10 @@ export interface AgentsTabViewOptions {
   searchQuery?: string | undefined;
   experimentalExpanded?: boolean | undefined;
   schedulingFormKey?: number | undefined;
+  governanceFormKey?: number | undefined;
   agentFormError?: string | undefined;
   schedulingFormError?: string | undefined;
+  governanceFormError?: string | undefined;
 }
 
 export function renderAgentsTabView(
@@ -2090,6 +2237,8 @@ export function renderAgentsTabView(
               .join('')}
             ${a.probing ? '<span class="ac-badge ac-badge--info ac-badge--probing">探测中…</span>' : ''}
             ${a.models.length > 0 ? `<span class="ac-badge">${a.models.length} 模型</span>` : ''}
+            ${a.hiddenModelCount && a.hiddenModelCount > 0 ? `<span class="ac-badge" title="本地模型治理已隐藏的列表模型数">已隐藏 ${a.hiddenModelCount}</span>` : ''}
+            ${a.blockedModelCount && a.blockedModelCount > 0 ? `<span class="ac-badge ac-badge--warn" title="本地模型治理已拉黑并禁止调用的模型数">已拉黑 ${a.blockedModelCount}</span>` : ''}
             ${providers.map((p) => `<span class="ac-badge ac-badge--info">${escapeHtml(p)}</span>`).join('')}
             ${
               a.quotaStatus && a.quotaStatus.level !== 'ok'
@@ -2225,6 +2374,13 @@ export function renderAgentsTabView(
         schedulingFormKey: options.schedulingFormKey ?? 0,
         ...(options.schedulingFormError !== undefined
           ? { schedulingFormError: options.schedulingFormError }
+          : {}),
+      })}
+
+      ${renderModelGovernanceCard(state, busyAction, {
+        governanceFormKey: options.governanceFormKey ?? 0,
+        ...(options.governanceFormError !== undefined
+          ? { governanceFormError: options.governanceFormError }
           : {}),
       })}
 
@@ -2434,6 +2590,56 @@ export function renderSchedulingSettingsCard(
   `;
 }
 
+export interface ModelGovernanceCardOptions {
+  governanceFormKey?: number | undefined;
+  governanceFormError?: string | undefined;
+}
+
+export function renderModelGovernanceCard(
+  state: DashboardState,
+  busyAction: boolean,
+  options: ModelGovernanceCardOptions = {},
+): string {
+  const governance = state.settings.modelGovernance;
+  const governanceFormKey = options.governanceFormKey ?? 0;
+  const governanceFormError = options.governanceFormError;
+  const hiddenCount = governance?.hiddenModels?.length ?? 0;
+  const blockedCount = governance?.blockedModels?.length ?? 0;
+  const pinnedCount = governance?.pinnedModels?.length ?? 0;
+  const tierCount = governance?.modelTiers ? Object.keys(governance.modelTiers).length : 0;
+  const noteCount = governance?.modelNotes ? Object.keys(governance.modelNotes).length : 0;
+  const agentRuleCount = governance?.agents ? Object.keys(governance.agents).length : 0;
+  const summaryParts: string[] = [];
+  if (hiddenCount > 0) summaryParts.push(`隐藏 ${hiddenCount}`);
+  if (blockedCount > 0) summaryParts.push(`拉黑 ${blockedCount}`);
+  if (pinnedCount > 0) summaryParts.push(`置顶 ${pinnedCount}`);
+  if (tierCount > 0) summaryParts.push(`分档 ${tierCount}`);
+  if (noteCount > 0) summaryParts.push(`备注 ${noteCount}`);
+  if (agentRuleCount > 0) summaryParts.push(`Agent 专属 ${agentRuleCount}`);
+  const summaryText = summaryParts.length > 0 ? summaryParts.join(' · ') : '未配置';
+
+  return `
+    <div class="ac-card ac-model-governance-card" data-key="model-governance-card">
+      <details class="ac-collapsed-group ac-model-governance" data-preserve-open data-key="model-governance">
+        <summary class="ac-collapsed-group-summary">
+          <span class="ac-collapsed-group-title">全局模型治理（隐藏 / 拉黑 / 置顶 / 分档备注）</span>
+          <span class="ac-badge">${escapeHtml(summaryText)}</span>
+        </summary>
+        <div class="ac-muted ac-model-governance-tip">ⓘ 对所有 Agent 全局生效，并自动合并只读的 &lt;dataDir&gt;/model-governance.json（零网络、不写磁盘，适合外部脚本维护）；清空全部字段后保存可清除全局规则，不会覆盖 config.json 中按 Agent 配置的专属规则。</div>
+        <div id="model-governance-form" class="ac-list" style="gap:8px;" data-form-container="model-governance-form" data-preserve-inputs data-key="model-governance-form:${escapeHtml(String(governanceFormKey))}" role="region">
+          ${renderModelGovernanceFieldsHtml(governance)}
+          <div class="ac-control-group">
+            <button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-model-governance-form" ${busyAction ? 'disabled' : ''}>保存全局模型治理</button>
+            ${busyAction ? '<span class="ac-muted ac-form-busy">保存中…</span>' : ''}
+            <span class="ac-muted">保存后立即生效并持久化到 config.json (app_update_settings)</span>
+            ${governanceFormError ? `<div class="ac-form-error" role="alert">${escapeHtml(governanceFormError)}</div>` : ''}
+          </div>
+        </div>
+      </details>
+    </div>
+  `;
+}
+
 export interface FormFieldReader {
   get(name: string): unknown;
   getAll(name: string): unknown[];
@@ -2504,6 +2710,39 @@ export function collectFormFields(container: ParentNode): FormFieldReader {
       return values.has(name);
     },
   };
+}
+
+function readModelGovernanceFromFormFields(fd: FormFieldReader): {
+  policy: ModelGovernancePolicy;
+  hasEntries: boolean;
+} {
+  const hiddenModels = parseModelPatternListInput(String(fd.get('hiddenModels') ?? ''));
+  const blockedModels = parseModelPatternListInput(String(fd.get('blockedModels') ?? ''));
+  const pinnedModels = parseModelPatternListInput(String(fd.get('pinnedModels') ?? ''));
+  const modelTiers = parseModelKeyValueMapInput(String(fd.get('modelTiers') ?? ''), '模型分档映射');
+  const modelNotes = parseModelKeyValueMapInput(String(fd.get('modelNotes') ?? ''), '模型备注映射');
+  const policy: ModelGovernancePolicy = {};
+  if (hiddenModels.length > 0) policy.hiddenModels = hiddenModels;
+  if (blockedModels.length > 0) policy.blockedModels = blockedModels;
+  if (pinnedModels.length > 0) policy.pinnedModels = pinnedModels;
+  if (Object.keys(modelTiers).length > 0) policy.modelTiers = modelTiers;
+  if (Object.keys(modelNotes).length > 0) policy.modelNotes = modelNotes;
+  return { policy, hasEntries: Object.keys(policy).length > 0 };
+}
+
+export function buildGlobalModelGovernancePayload(
+  fd: FormFieldReader,
+  existing?: ModelGovernanceConfig,
+): Record<string, unknown> {
+  const { policy, hasEntries } = readModelGovernanceFromFormFields(fd);
+  const existingAgents =
+    existing?.agents && Object.keys(existing.agents).length > 0 ? existing.agents : undefined;
+  if (!hasEntries && !existingAgents) {
+    return { modelGovernance: null };
+  }
+  const nextGovernance: Record<string, unknown> = { ...policy };
+  if (existingAgents) nextGovernance.agents = existingAgents;
+  return { modelGovernance: nextGovernance };
 }
 
 export function buildSchedulingUpdatePayload(fd: FormFieldReader): Record<string, unknown> {
@@ -2630,6 +2869,7 @@ export function buildAgentSavePayload(
       (entry): entry is AgentCapability =>
         entry === 'computer-use' || entry === 'vision' || entry === 'browser',
     );
+  const modelGovernanceFields = readModelGovernanceFromFormFields(fd);
 
   const payload: Record<string, unknown> = {
     id,
@@ -2645,6 +2885,12 @@ export function buildAgentSavePayload(
     ...(existing?.description ? { description: existing.description } : {}),
     ...(existing?.env ? { env: existing.env } : {}),
   };
+
+  if (modelGovernanceFields.hasEntries) {
+    payload.modelGovernance = modelGovernanceFields.policy;
+  } else if (existing?.modelGovernance) {
+    payload.modelGovernance = null;
+  }
 
   if (protocol === 'cli') {
     const promptVia = String(fd.get('promptVia') ?? 'arg') as 'arg' | 'stdin';

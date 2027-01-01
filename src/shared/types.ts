@@ -18,6 +18,18 @@ export type TaskMode = 'default' | 'computer-use';
 
 export type ExclusiveResource = 'desktop';
 
+export interface ModelGovernancePolicy {
+  hiddenModels?: string[];
+  blockedModels?: string[];
+  pinnedModels?: string[];
+  modelTiers?: Record<string, string>;
+  modelNotes?: Record<string, string>;
+}
+
+export interface ModelGovernanceConfig extends ModelGovernancePolicy {
+  agents?: Record<string, ModelGovernancePolicy>;
+}
+
 export interface TaskArtifact {
   artifactId: string;
   kind: 'image';
@@ -85,6 +97,7 @@ export interface AgentConfig {
   defaultReasoningEffort?: string;
   verificationTier?: PresetVerificationTier;
   capabilities?: AgentCapability[];
+  modelGovernance?: ModelGovernancePolicy;
 }
 
 export interface ModelOption {
@@ -92,6 +105,11 @@ export interface ModelOption {
   name: string;
   provider?: string;
   description?: string;
+  tier?: string;
+  note?: string;
+  pinned?: boolean;
+  hidden?: boolean;
+  blocked?: boolean;
 }
 
 export interface ReasoningOption {
@@ -131,6 +149,8 @@ export interface AgentRuntimeInfo {
   defaultReasoningEffort?: string;
   verificationTier?: PresetVerificationTier;
   capabilities?: AgentCapability[];
+  hiddenModelCount?: number;
+  blockedModelCount?: number;
 }
 
 export interface CommanderSettings {
@@ -148,6 +168,7 @@ export interface CommanderSettings {
   quotas?: Record<string, AgentQuotaConfig>;
   scheduling?: SchedulingSettings;
   worktreeDefaults?: WorktreeDefaultsConfig;
+  modelGovernance?: ModelGovernanceConfig;
 }
 
 export interface ToolActivity {

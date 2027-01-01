@@ -15,15 +15,23 @@ import type {
 import { APP_VERSION } from '../src/shared/version.js';
 import {
   buildAgentSavePayload,
+  buildGlobalModelGovernancePayload,
   buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
   collectFormFields,
+  formatModelKeyValueMapInput,
+  formatModelPatternListInput,
   isAttentionTask,
   isAttentionWorkflow,
+  parseModelKeyValueMapInput,
+  parseModelPatternListInput,
+  renderAgentForm,
   renderAgentsTabView,
   renderBoardToolbar,
+  renderGroupedModelOptions,
   renderHeaderView,
   renderHostReasoningSelectContent,
+  renderModelGovernanceCard,
   renderSchedulingSettingsCard,
   renderTaskCard,
   renderWorkflowsSection,
@@ -1586,6 +1594,370 @@ describe('buildQuotaUpdatePayload', () => {
     }
 
     expect(() => buildQuotaUpdatePayload(new FormData())).toThrow('Agent ID 不能为空');
+  });
+});
+
+describe('local model governance UI', () => {
+  it('renders pinned, tier, and clipped note labels while keeping plain model names exact', () => {
+    const models: AgentRuntimeInfo['models'] = [
+      { value: 'plain-1', name: 'Plain Model', provider: 'P1' },
+      { value: 'pinned-1', name: 'Pinned Model', provider: 'P1', pinned: true },
+      { value: 'tier-1', name: 'Tier Model', provider: 'P1', tier: 'high' },
+      { value: 'bracket-1', name: 'Bracket Model', provider: 'P1', tier: '[premium]' },
+      {
+        value: 'note-1',
+        name: 'Note Model',
+        provider: 'P1',
+        pinned: true,
+        tier: 'fast',
+        note: 'AA:44 性价比主力',
+      },
+      {
+        value: 'clip-1',
+        name: 'Clip Model',
+        provider: 'P1',
+        note: '很长的备注'.repeat(15),
+      },
+    ];
+    const html = renderGroupedModelOptions(models, 'tier-1');
+    expect(html).toContain('<option value="plain-1" >Plain Model</option>');
+    expect(html).toContain('<option value="pinned-1" >★ Pinned Model</option>');
+    expect(html).toContain('<option value="tier-1" selected>[high] Tier Model</option>');
+    expect(html).toContain('<option value="bracket-1" >[premium] Bracket Model</option>');
+    expect(html).not.toContain('[[premium]]');
+    expect(html).toContain(
+      '<option value="note-1" >★ [fast] Note Model — AA:44 性价比主力</option>',
+    );
+    const clipMatch = html.match(/<option value="clip-1"[^>]*>([^<]*)<\/option>/);
+    expect(clipMatch).not.toBeNull();
+    const clipLabel = clipMatch![1]!;
+    expect(clipLabel.startsWith('Clip Model — ')).toBe(true);
+    const clippedNote = clipLabel.slice('Clip Model — '.length);
+    expect(clippedNote.length).toBeLessThanOrEqual(48);
+    expect(clippedNote.endsWith('…')).toBe(true);
+  });
+
+  it('renders hidden and blocked governance badges on agent cards only when counts are positive', () => {
+    const state = makeState({
+      agents: [
+        makeAgent({
+          id: 'dsh',
+          name: 'DSH',
+          installed: true,
+          connected: true,
+          models: [
+            { value: 'm1', name: 'M1', pinned: true, tier: 'high', note: 'AA:44 主力' },
+            { value: 'm2', name: 'M2' },
+          ],
+          hiddenModelCount: 2,
+          blockedModelCount: 1,
+        }),
+        makeAgent({
+          id: 'clean-agent',
+          name: 'Clean Agent',
+          installed: true,
+          connected: true,
+        }),
+      ],
+      settings: {
+        agents: [
+          makeAgentConfig({ id: 'dsh', name: 'DSH' }),
+          makeAgentConfig({ id: 'clean-agent', name: 'Clean Agent', builtin: false }),
+        ],
+      },
+    });
+    const html = renderAgentsTabView(state, { busyAction: false });
+    expect(html).toContain(
+      '<span class="ac-badge" title="本地模型治理已隐藏的列表模型数">已隐藏 2</span>',
+    );
+    expect(html).toContain(
+      '<span class="ac-badge ac-badge--warn" title="本地模型治理已拉黑并禁止调用的模型数">已拉黑 1</span>',
+    );
+    expect(html).not.toContain('已隐藏 0');
+    expect(html).not.toContain('已拉黑 0');
+    expect(html).toContain('>★ [high] M1 — AA:44 主力</option>');
+    expect(html).toContain('>M2</option>');
+  });
+
+  it('formats and parses governance pattern lists and key-value maps', () => {
+    expect(formatModelPatternListInput([' *-paid ', 'claude-opus-4-6', ''])).toBe(
+      '*-paid\nclaude-opus-4-6',
+    );
+    expect(formatModelPatternListInput()).toBe('');
+    expect(parseModelPatternListInput(' *-paid, claude-opus-4-6\n*-paid ,, \n')).toEqual([
+      '*-paid',
+      'claude-opus-4-6',
+    ]);
+    expect(parseModelPatternListInput('')).toEqual([]);
+
+    expect(
+      formatModelKeyValueMapInput({
+        'claude-opus-4-6': 'high',
+        'deepseek-reasoner': 'AA:44 性价比主力',
+      }),
+    ).toBe('claude-opus-4-6=high\ndeepseek-reasoner=AA:44 性价比主力');
+    expect(formatModelKeyValueMapInput()).toBe('');
+    expect(
+      parseModelKeyValueMapInput(
+        'claude-opus-4-6=high\n\n deepseek-reasoner = AA:44 性价比主力 \nopaque=a=b',
+        '模型备注映射',
+      ),
+    ).toEqual({
+      'claude-opus-4-6': 'high',
+      'deepseek-reasoner': 'AA:44 性价比主力',
+      opaque: 'a=b',
+    });
+    expect(parseModelKeyValueMapInput('', '模型分档映射')).toEqual({});
+    expect(() => parseModelKeyValueMapInput('claude-opus-4-6', '模型分档映射')).toThrow(
+      '模型分档映射第 1 行格式无效',
+    );
+    expect(() => parseModelKeyValueMapInput('=high', '模型分档映射')).toThrow(
+      '模型分档映射第 1 行缺少模型名',
+    );
+    expect(() => parseModelKeyValueMapInput('claude-opus-4-6=  ', '模型分档映射')).toThrow(
+      '模型分档映射第 1 行缺少值',
+    );
+    expect(() => parseModelKeyValueMapInput('ok=1\nbad-line', '模型备注映射')).toThrow(
+      '模型备注映射第 2 行格式无效',
+    );
+  });
+
+  it('renders the collapsible per-agent model governance section and auto-opens it when configured', () => {
+    const editing = makeAgentConfig({
+      id: 'dsh',
+      name: 'DSH',
+      modelGovernance: {
+        hiddenModels: ['*-paid'],
+        blockedModels: ['blocked-model'],
+        pinnedModels: ['pinned-model'],
+        modelTiers: { 'pinned-model': 'high' },
+        modelNotes: { 'pinned-model': 'AA:44 性价比主力' },
+      },
+    });
+    const html = renderAgentForm({ show: true, editing, busyAction: false });
+    const detailsTag = html.match(/<details[^>]*data-key="agent-model-governance"[^>]*>/);
+    expect(detailsTag).not.toBeNull();
+    expect(detailsTag![0]).toContain('class="ac-collapsed-group"');
+    expect(detailsTag![0]).toContain('data-preserve-open');
+    expect(/\sopen(?=[\s>])/.test(detailsTag![0])).toBe(true);
+    expect(html).toContain('模型治理（隐藏 / 拉黑 / 置顶 / 分档备注，可选）');
+    for (const name of [
+      'hiddenModels',
+      'blockedModels',
+      'pinnedModels',
+      'modelTiers',
+      'modelNotes',
+    ]) {
+      expect(html).toMatch(new RegExp(`<textarea class="ac-textarea" name="${name}" rows="2"`));
+    }
+    expect(html).toContain('>*-paid</textarea>');
+    expect(html).toContain('>blocked-model</textarea>');
+    expect(html).toContain('>pinned-model</textarea>');
+    expect(html).toContain('>pinned-model=high</textarea>');
+    expect(html).toContain('>pinned-model=AA:44 性价比主力</textarea>');
+
+    const collapsedHtml = renderAgentForm({
+      show: true,
+      editing: makeAgentConfig({ id: 'dsh', name: 'DSH' }),
+      busyAction: false,
+    });
+    const collapsedTag = collapsedHtml.match(
+      /<details[^>]*data-key="agent-model-governance"[^>]*>/,
+    );
+    expect(collapsedTag).not.toBeNull();
+    expect(/\sopen(?=[\s>])/.test(collapsedTag![0])).toBe(false);
+    expect(renderAgentForm({ show: false, busyAction: false })).toBe('');
+  });
+
+  it('parses, validates, and clears per-agent modelGovernance in buildAgentSavePayload', () => {
+    const fd = new FormData();
+    fd.set('id', 'dsh');
+    fd.set('name', 'DSH');
+    fd.set('protocol', 'acp');
+    fd.set('command', 'dsh');
+    fd.set('hiddenModels', '*-paid\n  claude-opus-4-6 , *-paid\n');
+    fd.set('blockedModels', 'blocked-model, *-preview');
+    fd.set('pinnedModels', 'pinned-model\nsecond-model');
+    fd.set('modelTiers', 'claude-opus-4-6=high\npinned-model=[premium]');
+    fd.set('modelNotes', 'claude-opus-4-6=AA:44 性价比主力\npinned-model=note:with:colons');
+
+    const payload = buildAgentSavePayload(fd);
+    expect(payload.modelGovernance).toEqual({
+      hiddenModels: ['*-paid', 'claude-opus-4-6'],
+      blockedModels: ['blocked-model', '*-preview'],
+      pinnedModels: ['pinned-model', 'second-model'],
+      modelTiers: { 'claude-opus-4-6': 'high', 'pinned-model': '[premium]' },
+      modelNotes: {
+        'claude-opus-4-6': 'AA:44 性价比主力',
+        'pinned-model': 'note:with:colons',
+      },
+    });
+
+    const partialFd = new FormData();
+    partialFd.set('id', 'dsh');
+    partialFd.set('name', 'DSH');
+    partialFd.set('protocol', 'acp');
+    partialFd.set('command', 'dsh');
+    partialFd.set('pinnedModels', 'only-pin');
+    expect(buildAgentSavePayload(partialFd).modelGovernance).toEqual({
+      pinnedModels: ['only-pin'],
+    });
+
+    const emptyFd = new FormData();
+    emptyFd.set('id', 'dsh');
+    emptyFd.set('name', 'DSH');
+    emptyFd.set('protocol', 'acp');
+    emptyFd.set('command', 'dsh');
+    expect(buildAgentSavePayload(emptyFd)).not.toHaveProperty('modelGovernance');
+    const cleared = buildAgentSavePayload(
+      emptyFd,
+      makeAgentConfig({
+        id: 'dsh',
+        name: 'DSH',
+        modelGovernance: { hiddenModels: ['old'] },
+      }),
+    );
+    expect(cleared.modelGovernance).toBeNull();
+
+    const badFd = new FormData();
+    badFd.set('id', 'dsh');
+    badFd.set('name', 'DSH');
+    badFd.set('protocol', 'acp');
+    badFd.set('command', 'dsh');
+    badFd.set('modelTiers', 'missing-separator');
+    expect(() => buildAgentSavePayload(badFd)).toThrow('模型分档映射第 1 行格式无效');
+
+    const badNotesFd = new FormData();
+    badNotesFd.set('id', 'dsh');
+    badNotesFd.set('name', 'DSH');
+    badNotesFd.set('protocol', 'acp');
+    badNotesFd.set('command', 'dsh');
+    badNotesFd.set('modelNotes', 'model=');
+    expect(() => buildAgentSavePayload(badNotesFd)).toThrow('模型备注映射第 1 行缺少值');
+  });
+
+  it('renders the global model governance card, summary counts, fields, errors, and reset keys', () => {
+    const state = makeState({
+      settings: {
+        modelGovernance: {
+          hiddenModels: ['*-paid'],
+          blockedModels: ['blocked-model'],
+          pinnedModels: ['pinned-model'],
+          modelTiers: { 'pinned-model': 'high' },
+          modelNotes: { 'pinned-model': 'AA:44 性价比主力' },
+          agents: { dsh: { hiddenModels: ['dsh-only-paid'] } },
+        },
+      },
+    });
+    const html = renderModelGovernanceCard(state, false);
+    const detailsTag = html.match(/<details[^>]*data-key="model-governance"[^>]*>/);
+    expect(detailsTag).not.toBeNull();
+    expect(detailsTag![0]).toContain('data-preserve-open');
+    expect(html).toContain('全局模型治理（隐藏 / 拉黑 / 置顶 / 分档备注）');
+    expect(html).toContain('隐藏 1 · 拉黑 1 · 置顶 1 · 分档 1 · 备注 1 · Agent 专属 1');
+    expect(html).toContain('&lt;dataDir&gt;/model-governance.json');
+    expect(html).toContain('零网络');
+    expect(html).toContain(
+      '<div id="model-governance-form" class="ac-list" style="gap:8px;" data-form-container="model-governance-form" data-preserve-inputs data-key="model-governance-form:0" role="region">',
+    );
+    expect(html).toMatch(
+      /<button type="button" class="ac-btn ac-btn--primary ac-btn--sm" data-action="submit-model-governance-form"[^>]*>保存全局模型治理<\/button>/,
+    );
+    expect(html).toContain('>*-paid</textarea>');
+    expect(html).toContain('>blocked-model</textarea>');
+    expect(html).toContain('>pinned-model</textarea>');
+    expect(html).toContain('>pinned-model=high</textarea>');
+    expect(html).toContain('>pinned-model=AA:44 性价比主力</textarea>');
+
+    const configured = renderModelGovernanceCard(state, false, {
+      governanceFormKey: 4,
+      governanceFormError: '模型分档映射第 1 行格式无效',
+    });
+    expect(configured).toContain('data-key="model-governance-form:4"');
+    expect(configured).toContain(
+      '<div class="ac-form-error" role="alert">模型分档映射第 1 行格式无效</div>',
+    );
+
+    const busyHtml = renderModelGovernanceCard(makeState(), true);
+    expect(busyHtml).toContain('未配置');
+    expect(busyHtml).toMatch(
+      /data-action="submit-model-governance-form" disabled>保存全局模型治理<\/button>/,
+    );
+    expect(busyHtml).toContain('<span class="ac-muted ac-form-busy">保存中…</span>');
+
+    const tabHtml = renderAgentsTabView(state, {
+      busyAction: false,
+      governanceFormKey: 7,
+      governanceFormError: '全局错误',
+    });
+    expect(tabHtml.indexOf('data-key="sched-settings-card"')).toBeGreaterThan(-1);
+    expect(tabHtml.indexOf('data-key="model-governance-card"')).toBeGreaterThan(
+      tabHtml.indexOf('data-key="sched-settings-card"'),
+    );
+    expect(tabHtml).toContain('data-key="model-governance-form:7"');
+    expect(tabHtml).toContain('<div class="ac-form-error" role="alert">全局错误</div>');
+
+    const mainSource = readFileSync(resolve('src/ui/main.ts'), 'utf8');
+    expect(mainSource).toContain("'submit-model-governance-form': 'model-governance-form'");
+    expect(mainSource).toContain('buildGlobalModelGovernancePayload(');
+    expect(mainSource).toContain('governanceFormResetSeq += 1');
+  });
+
+  it('builds global modelGovernance payloads while preserving existing agents and clearing when empty', () => {
+    const existingAgents = {
+      dsh: { hiddenModels: ['dsh-hidden'], modelTiers: { fast: 'low' } },
+    };
+    const fd = new FormData();
+    fd.set('hiddenModels', '*-paid, claude-opus-4-6');
+    fd.set('blockedModels', 'blocked-model');
+    fd.set('pinnedModels', 'pinned-model');
+    fd.set('modelTiers', 'pinned-model=high');
+    fd.set('modelNotes', 'pinned-model=AA:44 性价比主力');
+
+    expect(
+      buildGlobalModelGovernancePayload(fd, {
+        hiddenModels: ['old-hidden'],
+        agents: existingAgents,
+      }),
+    ).toEqual({
+      modelGovernance: {
+        hiddenModels: ['*-paid', 'claude-opus-4-6'],
+        blockedModels: ['blocked-model'],
+        pinnedModels: ['pinned-model'],
+        modelTiers: { 'pinned-model': 'high' },
+        modelNotes: { 'pinned-model': 'AA:44 性价比主力' },
+        agents: existingAgents,
+      },
+    });
+
+    const emptyFd = new FormData();
+    expect(buildGlobalModelGovernancePayload(emptyFd)).toEqual({ modelGovernance: null });
+    expect(buildGlobalModelGovernancePayload(emptyFd, { hiddenModels: ['old'] })).toEqual({
+      modelGovernance: null,
+    });
+    expect(
+      buildGlobalModelGovernancePayload(emptyFd, {
+        hiddenModels: ['old'],
+        agents: existingAgents,
+      }),
+    ).toEqual({ modelGovernance: { agents: existingAgents } });
+    expect(buildGlobalModelGovernancePayload(emptyFd, { agents: {} })).toEqual({
+      modelGovernance: null,
+    });
+
+    const onlyNotesFd = new FormData();
+    onlyNotesFd.set('modelNotes', 'model-a=note:with:colons');
+    expect(buildGlobalModelGovernancePayload(onlyNotesFd)).toEqual({
+      modelGovernance: { modelNotes: { 'model-a': 'note:with:colons' } },
+    });
+
+    const badTierFd = new FormData();
+    badTierFd.set('modelTiers', 'model-a');
+    expect(() => buildGlobalModelGovernancePayload(badTierFd)).toThrow('模型分档映射第 1 行格式无效');
+
+    const badNoteFd = new FormData();
+    badNoteFd.set('modelNotes', '=value');
+    expect(() => buildGlobalModelGovernancePayload(badNoteFd)).toThrow('模型备注映射第 1 行缺少模型名');
   });
 });
 

@@ -43,10 +43,46 @@
 
 - **不修改客户端与 Powertools 本体**：不触碰 `app.asar`，不写入或修改 `~/.gemini/config/plugins/agy-powertools/`，不读取 Powertools 配置文件或系统凭据管理器/钥匙串。
 - **本地读写路径披露**：
-  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`；若两处均无配置文件，则继续检查 `usage-ledger.jsonl` 所在目录）；用于只读同步用户自定义 Agent 列表、启用状态与 `quotas`、每个 Agent 的 `defaultModel` / `defaultReasoningEffort`（在 `<agent>/default` 调用与 ACP 探测时自动生效），以及只读合并 `usage-ledger.jsonl`（`action: "quota"` 等只读查询不会创建任何目录或文件）。
+  - 只读（可选）：优先读取 `~/.gemini/antigravity/plugin_data/agent-commander/config.json`，不存在时回退至 `~/.gemini/config/plugin-data/agent-commander/config.json`（两处均兼容旧版 `settings.json`；若两处均无配置文件，则继续检查 `usage-ledger.jsonl` 所在目录）；用于只读同步用户自定义 Agent 列表、启用状态与 `quotas`、每个 Agent 的 `defaultModel` / `defaultReasoningEffort` 与 `modelGovernance`（在 `<agent>/default` 调用与 ACP 探测时自动生效），以及只读合并同目录下可选的 `model-governance.json` 本地模型治理规则与 `usage-ledger.jsonl`（`action: "quota"` 等只读查询不会创建任何目录或文件）。
   - 读写（仅本伴生插件私有目录）：`~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`（保存 `probe-cache.json` 模型缓存、`sessions.json` 会话映射、隐私用量账本 `usage-ledger.jsonl`，以及由完整版 Agent Commander 在配额编辑/重置时写入的非敏感刷新信号 `settings.json`；`ephemeral: true` 调用时严格零落盘）。
 - **子进程与联网范围**：仅以 `shell: false` 启动用户本机已安装且显式启用的 ACP/CLI 程序（如 `dsh`、`qodercli`、`claude`、`codex`、`gemini`、`codebuddy`、`qwen`、`kimi`、`cursor-agent`/`agent`、`copilot`、`opencode`、`agy`、`kiro-cli`、`junie`、`goose`、`auggie`、`vibe-acp`、`cline`、`droid`、`amp`、`devin`、`openhands`、`aider`、`cn`、`crush`、`trae-cli`）；本插件自身**不发起任何隐式外连、远程下载或热更新**。`action: "quota"` 严格只读本地配置与账本，**零网络请求、零子进程调用**（不探测命令、不创建适配器、不启动任何 ACP/CLI 进程）。
 - **无头权限边界与可选强制权限开关**：默认忠实遵循 Powertools 钳制后的 4 档权限（`read-only` / `workspace-write` / `workspace-exec` / `full-access`）；在非 `full-access` 下对工作区外写入、敏感路径（`.env`、`.ssh`、`.git/hooks`、`~/.gemini/antigravity` 等）与高危命令一律硬拒绝。当用户在完整版 Agent Commander 设置中显式开启「强制遵循 Settings 权限（`enforceSettingsPermission: true`，默认关闭）」时，伴生适配器会在首次运行与会话续跑时直接锁定使用 `config.json` 中的 `defaultPermission`；如配置了 `scheduling` 总超时上限或按 Agent 的无输出看门狗（`perAgentIdleTimeoutMs`），也会同步作为内层保护生效。
+
+### 本地模型治理（只读、零网络、零磁盘写入）
+
+本伴生插件在 `probe` 与执行阶段只读同步本地模型治理规则：来源包括 `config.json` 中的全局 `modelGovernance` 与 Per-Agent `modelGovernance`，以及可选的 `<dataDir>/model-governance.json`（`<dataDir>` 即 Agent Commander 数据目录，例如 `~/.gemini/antigravity/plugin_data/agent-commander/model-governance.json`）。所有治理规则**零网络请求、零磁盘写入**（不创建目录或文件，也不修改 `config.json` 或 `model-governance.json`），并**在下次 `probe` 或执行时立即生效，无需清除 `probe-cache.json`**（探测缓存始终保留原始模型列表，仅在读取时应用治理规则）。
+
+支持字段：
+
+- `hiddenModels`：从默认模型列表与模型选择器中隐藏（支持 `*` / `?` 通配符，如 `*-paid`）；显式指定该模型仍可运行。
+- `blockedModels`：既从列表隐藏，又在执行阶段拒绝调用（返回 `model-blocked`）。
+- `pinnedModels`：按数组顺序置顶模型列表，其余模型保持原序（兼容只读别名 `priority`）。
+- `modelTiers`：`模型=分档` 映射（如 `claude-opus-4-6=high`），在模型名称与描述中显示 `[high]`。
+- `modelNotes`：`模型=备注` 映射（如 `claude-opus-4-6=AA:44 性价比主力`），在模型名称与描述中显示备注。
+- `agents`：按 Agent ID 配置专属规则，与全局规则分层合并生效。
+
+示例 `<dataDir>/model-governance.json`：
+
+```json
+{
+  "hiddenModels": ["*-paid"],
+  "blockedModels": ["*-preview"],
+  "pinnedModels": ["claude-opus-4-6", "deepseek-reasoner"],
+  "modelTiers": {
+    "claude-opus-4-6": "high",
+    "deepseek-reasoner": "balanced"
+  },
+  "modelNotes": {
+    "claude-opus-4-6": "AA:44 性价比主力",
+    "deepseek-reasoner": "长上下文主力"
+  },
+  "agents": {
+    "claude-acp": {
+      "hiddenModels": ["claude-opus-4-6"]
+    }
+  }
+}
+```
 
 ### 用量、配额与本地账本
 
@@ -107,10 +143,46 @@ This companion mod only bridges external agents into Agy Powertools. We **strong
 
 - **Zero tampering**: Never modifies `app.asar`, never edits files inside `agy-powertools/`, and never reads Powertools settings or OS keyring credentials.
 - **Local paths**:
-  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory; if neither has a config file, the directory holding `usage-ledger.jsonl` is checked as a fallback); read-only syncs custom agent presets, enabled flags, `quotas`, `defaultPermission` / `enforceSettingsPermission` (opt-in, off by default; when enabled, locks initial and resumed companion turns to `defaultPermission`), optional `scheduling` timeout/idle-watchdog settings, per-agent `defaultModel` / `defaultReasoningEffort` (honored automatically on `<agent>/default` turns and ACP probing), and merges `usage-ledger.jsonl` read-only (`action: "quota"` and other read-only queries never create directories or files).
+  - Read-only (optional): prefers `~/.gemini/antigravity/plugin_data/agent-commander/config.json`, falling back to `~/.gemini/config/plugin-data/agent-commander/config.json` (with legacy `settings.json` fallback in either directory; if neither has a config file, the directory holding `usage-ledger.jsonl` is checked as a fallback); read-only syncs custom agent presets, enabled flags, `quotas`, `defaultPermission` / `enforceSettingsPermission` (opt-in, off by default; when enabled, locks initial and resumed companion turns to `defaultPermission`), optional `scheduling` timeout/idle-watchdog settings, per-agent `defaultModel` / `defaultReasoningEffort` and `modelGovernance` (honored automatically on `<agent>/default` turns and ACP probing), optional local model governance from `<dataDir>/model-governance.json`, and merges `usage-ledger.jsonl` read-only (`action: "quota"` and other read-only queries never create directories or files).
   - Read/write (private mod data only): `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/` (`probe-cache.json`, `sessions.json`, the private `usage-ledger.jsonl`, and the non-sensitive refresh signal `settings.json` written by the full Agent Commander plugin on quota edits/resets; zero disk writes when `ephemeral: true`).
 - **Process & network scope**: Spawns only locally installed, enabled ACP/CLI executables (such as `agy`, `dsh`, `qodercli`) with `shell: false`. Performs zero remote code downloads or hidden outbound connections of its own. `action: "quota"` is strictly local read-only config + ledger access with **zero network requests and zero child processes** (it never invokes command detection, creates adapters, or spawns ACP/CLI executables).
 - **Uninstall**: Disable the adapter toggle in Powertools Settings and delete `~/.gemini/config/plugins/agy-powertools-mods-agent-commander/` (and optionally `~/.gemini/antigravity/plugin_data/agy-powertools-mods-agent-commander/`).
+
+### Local Model Governance (Read-Only, Zero Network, Zero Disk Writes)
+
+This companion mod syncs local model governance rules read-only during `probe` and execution: from global and per-agent `modelGovernance` in `config.json`, plus the optional `<dataDir>/model-governance.json` (`<dataDir>` is the Agent Commander data directory, e.g. `~/.gemini/antigravity/plugin_data/agent-commander/model-governance.json`). Governance performs **zero network requests and zero disk writes** (it never creates directories or files and never modifies `config.json` or `model-governance.json`), and **takes effect immediately on the next `probe` or execution without clearing `probe-cache.json`** (the probe cache always keeps raw model lists; governance is applied at read time).
+
+Supported fields:
+
+- `hiddenModels`: Hides models from default lists and model pickers (supports `*` / `?` wildcards such as `*-paid`); hidden models still run when explicitly requested.
+- `blockedModels`: Hides models from default lists and rejects execution (`model-blocked`).
+- `pinnedModels`: Pins models to the top in array order while keeping the remaining order unchanged (read-only alias `priority` is also accepted).
+- `modelTiers`: `model=tier` map (e.g. `claude-opus-4-6=high`) rendered as `[high]` in model names and descriptions.
+- `modelNotes`: `model=note` map (e.g. `claude-opus-4-6=AA:44 性价比主力`) rendered in model names and descriptions.
+- `agents`: Per-agent rules keyed by agent ID, merged with global rules.
+
+Example `<dataDir>/model-governance.json`:
+
+```json
+{
+  "hiddenModels": ["*-paid"],
+  "blockedModels": ["*-preview"],
+  "pinnedModels": ["claude-opus-4-6", "deepseek-reasoner"],
+  "modelTiers": {
+    "claude-opus-4-6": "high",
+    "deepseek-reasoner": "balanced"
+  },
+  "modelNotes": {
+    "claude-opus-4-6": "AA:44 性价比主力",
+    "deepseek-reasoner": "长上下文主力"
+  },
+  "agents": {
+    "claude-acp": {
+      "hiddenModels": ["claude-opus-4-6"]
+    }
+  }
+}
+```
 
 ### Usage, Quotas & Local Ledger
 

@@ -20,6 +20,7 @@ import type {
 import { APP_VERSION } from '../shared/version.js';
 import {
   buildAgentSavePayload,
+  buildGlobalModelGovernancePayload,
   buildQuotaUpdatePayload,
   buildSchedulingUpdatePayload,
   collectFormFields,
@@ -48,7 +49,11 @@ interface WebBridgeConfig {
   initialTab?: WebBridgeInitialTab;
 }
 
-type ManagedFormId = 'agent-form' | 'quota-form' | 'scheduling-form';
+type ManagedFormId =
+  | 'agent-form'
+  | 'quota-form'
+  | 'scheduling-form'
+  | 'model-governance-form';
 
 declare global {
   interface Window {
@@ -114,6 +119,7 @@ let resizeTimer: number | undefined;
 let lastReportedHeight = 0;
 let usageFetchInFlight = false;
 let schedulingFormResetSeq = 0;
+let governanceFormResetSeq = 0;
 const formErrors: Partial<Record<ManagedFormId, string>> = {};
 let standalonePreview = false;
 let webBridge: WebBridgeConfig | undefined;
@@ -959,11 +965,15 @@ function renderAgentsTab(state: DashboardState): string {
     searchQuery: agentSearchQuery,
     experimentalExpanded: experimentalAgentsExpanded,
     schedulingFormKey: schedulingFormResetSeq,
+    governanceFormKey: governanceFormResetSeq,
     ...(formErrors['agent-form'] !== undefined
       ? { agentFormError: formErrors['agent-form'] }
       : {}),
     ...(formErrors['scheduling-form'] !== undefined
       ? { schedulingFormError: formErrors['scheduling-form'] }
+      : {}),
+    ...(formErrors['model-governance-form'] !== undefined
+      ? { governanceFormError: formErrors['model-governance-form'] }
       : {}),
   });
 }
@@ -1692,11 +1702,17 @@ async function clearHistory(scope: 'all' | 'failed'): Promise<void> {
   });
 }
 
-const MANAGED_FORM_IDS = new Set<string>(['agent-form', 'quota-form', 'scheduling-form']);
+const MANAGED_FORM_IDS = new Set<string>([
+  'agent-form',
+  'quota-form',
+  'scheduling-form',
+  'model-governance-form',
+]);
 const SUBMIT_ACTION_FORM_IDS: Record<string, ManagedFormId> = {
   'submit-agent-form': 'agent-form',
   'submit-quota-form': 'quota-form',
   'submit-scheduling-form': 'scheduling-form',
+  'submit-model-governance-form': 'model-governance-form',
 };
 const NON_SUBMITTING_INPUT_TYPES = new Set([
   'button',
@@ -1789,6 +1805,34 @@ function handleFormSubmit(formId: string, container: HTMLElement): void {
           schedulingFormResetSeq += 1;
           await applyMutationState(sc);
           setToast('已保存调度并发与容错配置');
+        },
+        (message) => {
+          formErrors[managedFormId] = message;
+        },
+      );
+      return;
+    }
+
+    if (managedFormId === 'model-governance-form') {
+      const payload = buildGlobalModelGovernancePayload(
+        fields,
+        currentState?.settings.modelGovernance,
+      );
+      void runAction(
+        async () => {
+          const sc = await callFormServer(managedFormId, 'app_update_settings', {
+            ...payload,
+            ...usageQueryArgs(),
+          });
+          if (!sc) return;
+          delete formErrors[managedFormId];
+          governanceFormResetSeq += 1;
+          await applyMutationState(sc);
+          setToast(
+            payload.modelGovernance === null
+              ? '已清除全局模型治理配置'
+              : '已保存全局模型治理配置',
+          );
         },
         (message) => {
           formErrors[managedFormId] = message;

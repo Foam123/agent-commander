@@ -5,6 +5,7 @@ import type {
   AgentConfig,
   AgentQuotaConfig,
   AgentQuotaStatus,
+  ModelGovernancePolicy,
   ModelOption,
   QuotaAlertLevel,
   ReasoningOption,
@@ -19,6 +20,11 @@ import { APP_VERSION } from '../shared/version.js';
 import { AcpAdapter } from '../server/adapters/acp-adapter.js';
 import { CliAdapter } from '../server/adapters/cli-adapter.js';
 import type { AdapterProbeResult, ExternalAgentAdapter } from '../server/adapters/types.js';
+import {
+  applyModelGovernance,
+  isModelBlockedByGovernance,
+  resolveEffectiveAgentGovernance,
+} from '../server/config/model-governance.js';
 import { type CommandDetectionResult, detectCommand } from '../server/config/presets.js';
 import {
   evaluateCompanionPermission,
@@ -471,6 +477,7 @@ function buildProbeEntriesForAgent(
     'models' | 'currentModel' | 'reasoningOptions' | 'currentReasoningEffort' | 'error'
   > | null,
   quotaStatus?: AgentQuotaStatus,
+  policy?: ModelGovernancePolicy,
 ): ProbeModelEntry[] {
   const entries: ProbeModelEntry[] = [];
   const shortLabel = formatAgentShortLabel(config);
@@ -501,7 +508,14 @@ function buildProbeEntriesForAgent(
     ...(defaultEffort ? { defaultEffort } : {}),
   });
 
-  for (const opt of probeData?.models ?? []) {
+  const governedModels = applyModelGovernance(
+    config.id,
+    probeData?.models ?? [],
+    policy ?? {},
+    { maxDescriptionLen: 200 },
+  ).models;
+
+  for (const opt of governedModels) {
     const slug = encodeAgentModelSlug(config.id, opt);
     if (!isValidCompanionModelSlug(slug)) continue;
     const desc = sanitizeCompanionLabel(opt.description || opt.provider || '', 200);
@@ -627,10 +641,16 @@ export async function runProbeAction(
     const quotaStatus = quotaConfig
       ? usageLedger.evaluateAgentQuota(config.id, quotaConfig, now())
       : undefined;
+    const governancePolicy = resolveEffectiveAgentGovernance(config.id, {
+      settingsGlobal: catalog.modelGovernance,
+      agentConfig: config.modelGovernance,
+      external: catalog.externalModelGovernance,
+    });
     const entries = buildProbeEntriesForAgent(
       config,
       resolvedProbeById.get(config.id) ?? null,
       quotaStatus,
+      governancePolicy,
     );
     for (const entry of entries) {
       if (models.length >= COMPANION_MAX_MODELS) break;
@@ -809,6 +829,31 @@ export async function runExecAction(
       'unsupported-protocol',
       `Agent "${targetConfig.id}" uses protocol "host": host-protocol agents run via Agent Commander MCP host handoffs rather than the Powertools external adapter.`,
     );
+  }
+
+  const effectivePolicy = resolveEffectiveAgentGovernance(targetConfig.id, {
+    settingsGlobal: catalog.modelGovernance,
+    agentConfig: targetConfig.modelGovernance,
+    external: catalog.externalModelGovernance,
+  });
+  const effectiveRequestedModel = requestedModel ?? targetConfig.defaultModel;
+  if (effectivePolicy.blockedModels?.length && effectiveRequestedModel) {
+    const rawProbeEntries = await probeCache
+      .getAllRaw()
+      .catch(() => new Map<string, CachedProbeEntry>());
+    const cachedProbe = rawProbeEntries.get(targetConfig.id);
+    const governanceCheck = isModelBlockedByGovernance(
+      targetConfig.id,
+      effectiveRequestedModel,
+      effectivePolicy,
+      cachedProbe?.models,
+    );
+    if (governanceCheck.blocked) {
+      return fail(
+        'model-blocked',
+        `Model "${effectiveRequestedModel}" is blocked by local model governance for agent "${targetConfig.id}" (matched "${governanceCheck.matchedPattern}").`,
+      );
+    }
   }
 
   const detection = await detectCommandFn(

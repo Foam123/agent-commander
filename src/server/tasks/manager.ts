@@ -36,6 +36,7 @@ import {
   resolveAgentDefaultModel,
   type ConfigStore,
 } from '../config/store.js';
+import { isModelBlockedByGovernance } from '../config/model-governance.js';
 import {
   inspectWorktreeDiff,
   type MergeWorktreeResult,
@@ -796,6 +797,7 @@ export class TaskManager {
     return [
       this.stateRevision,
       this.configStore.getRevision?.() ?? 0,
+      this.configStore.getExternalModelGovernanceStamp?.() ?? 'none',
       this.registry.getProbeRevision?.() ?? 0,
       this.usageLedger.getRevision?.() ?? 0,
       input.probingAgents ? 1 : 0,
@@ -884,6 +886,18 @@ export class TaskManager {
     const agentDefaults = resolveAgentDefaultModel(settings, agentId);
     const requestedModel = input.model ?? agentDefaults.defaultModel;
     const requestedReasoning = input.reasoningEffort ?? agentDefaults.defaultReasoningEffort;
+    const modelGovernance = this.configStore.getEffectiveModelGovernance?.(agentId) ?? {};
+    const governanceCheck = isModelBlockedByGovernance(
+      agentId,
+      requestedModel,
+      modelGovernance,
+      adapter.getCachedProbe?.()?.models,
+    );
+    if (governanceCheck.blocked) {
+      throw new Error(
+        `Model "${requestedModel}" is blocked by local model governance for agent "${agentId}" (matched "${governanceCheck.matchedPattern}").`,
+      );
+    }
     const mode: TaskMode | undefined =
       input.mode === 'computer-use' ? 'computer-use' : undefined;
     const exclusiveResources: ExclusiveResource[] | undefined =

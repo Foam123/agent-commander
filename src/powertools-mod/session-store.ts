@@ -6,11 +6,18 @@ import path from 'node:path';
 import type {
   AgentConfig,
   AgentQuotaConfig,
+  ModelGovernanceConfig,
   ModelOption,
   PermissionTier,
   ReasoningOption,
   SchedulingSettings,
 } from '../shared/types.js';
+import {
+  loadExternalModelGovernance,
+  ModelGovernanceConfigSchema,
+  normalizeModelGovernanceConfig,
+  normalizeModelGovernancePolicy,
+} from '../server/config/model-governance.js';
 import { BUILTIN_AGENT_PRESETS } from '../server/config/presets.js';
 import {
   AgentConfigSchema,
@@ -176,6 +183,8 @@ export interface LoadedAgentCatalog {
   enforceSettingsPermission?: boolean;
   scheduling?: SchedulingSettings;
   quotas?: Record<string, AgentQuotaConfig>;
+  modelGovernance?: ModelGovernanceConfig;
+  externalModelGovernance?: ModelGovernanceConfig;
 }
 
 function parseReadOnlyQuotas(raw: unknown): Record<string, AgentQuotaConfig> {
@@ -204,6 +213,7 @@ export function loadReadOnlyAgentConfigs(options?: {
   const configFile = path.join(dataDir, 'config.json');
   const legacySettingsFile = path.join(dataDir, 'settings.json');
   const targetFile = existsSync(configFile) ? configFile : legacySettingsFile;
+  const externalModelGovernance = loadExternalModelGovernance(dataDir, { silent: true });
 
   const fallbackAgents = sortAgentsByCompanionPriority(BUILTIN_AGENT_PRESETS.map(cloneAgentConfig));
   if (!existsSync(targetFile)) {
@@ -213,6 +223,7 @@ export function loadReadOnlyAgentConfigs(options?: {
       defaultPermission: 'workspace-write',
       enforceSettingsPermission: false,
       quotas: {},
+      ...(externalModelGovernance ? { externalModelGovernance } : {}),
     };
   }
 
@@ -226,13 +237,23 @@ export function loadReadOnlyAgentConfigs(options?: {
       agents?: unknown;
       quotas?: unknown;
       scheduling?: unknown;
+      modelGovernance?: unknown;
     };
     const parsedAgents: AgentConfig[] = [];
     if (Array.isArray(raw?.agents)) {
       for (const item of raw.agents) {
         const res = AgentConfigSchema.safeParse(item);
         if (res.success) {
-          parsedAgents.push(res.data);
+          const agent = res.data;
+          if (agent.modelGovernance) {
+            const normalizedGovernance = normalizeModelGovernancePolicy(agent.modelGovernance);
+            if (normalizedGovernance) {
+              agent.modelGovernance = normalizedGovernance;
+            } else {
+              delete agent.modelGovernance;
+            }
+          }
+          parsedAgents.push(agent);
         }
       }
     }
@@ -276,6 +297,10 @@ export function loadReadOnlyAgentConfigs(options?: {
         : 'workspace-write';
     const enforceSettingsPermission = raw?.enforceSettingsPermission === true;
     const parsedScheduling = SchedulingSettingsSchema.safeParse(raw?.scheduling);
+    const parsedGovernance = ModelGovernanceConfigSchema.safeParse(raw?.modelGovernance);
+    const modelGovernance = parsedGovernance.success
+      ? normalizeModelGovernanceConfig(parsedGovernance.data)
+      : undefined;
     return {
       agents: merged,
       defaultAgentId,
@@ -283,6 +308,8 @@ export function loadReadOnlyAgentConfigs(options?: {
       enforceSettingsPermission,
       ...(parsedScheduling.success ? { scheduling: parsedScheduling.data } : {}),
       quotas,
+      ...(modelGovernance ? { modelGovernance } : {}),
+      ...(externalModelGovernance ? { externalModelGovernance } : {}),
     };
   } catch {
     return {
@@ -291,6 +318,7 @@ export function loadReadOnlyAgentConfigs(options?: {
       defaultPermission: 'workspace-write',
       enforceSettingsPermission: false,
       quotas: {},
+      ...(externalModelGovernance ? { externalModelGovernance } : {}),
     };
   }
 }
